@@ -19,10 +19,7 @@ Design decisions, each probed against the live APE before being written:
   guessed at).
 - **Every individual is introduced by a noun with a variable apposition**
   ("a man X1", "there is a man X1") and referenced as the bare variable
-  afterwards. Appositions survive every embedding APE was probed with,
-  while "there is … and …" under ``It is false that`` LOSES the second
-  conjunct from the negation scope — which is why a multi-clause negated
-  box is rewritten (below) rather than rendered as a conjunction.
+  afterwards. Appositions survive every embedding APE was probed with.
 - **The first unary condition over a referent is its noun; every further
   unary becomes a predicative clause** ("X1 is a rich."). Predicative
   indefinites come back as a fresh referent plus an equality — Z3-equal to
@@ -30,10 +27,21 @@ Design decisions, each probed against the live APE before being written:
   unary predicate avoids noun/adjective ambiguity in the generated
   lexicon. The only adjectives the generator emits are the comparatives
   (``Tall_comp_than`` → "taller than"), which have no noun form.
-- **A negated box that needs more than one clause is rewritten**:
-  ``¬∃R(C₁ ∧ … ∧ Cₙ)`` becomes ``∀R_front(C₁ ∧ … ∧ Cₙ₋₁ → ¬∃R_back Cₙ)``
-  — an if-then whose consequent is a one-clause negation. The rewrite is a
-  classical equivalence, and the round trip re-checks it per DRS.
+- **Scope is written with the words ACE has for it.** ``and`` binds more
+  strongly than ``or``, that more strongly than ``, and``, and that more
+  strongly than ``, or``: ``A ∧ (B ∨ C)`` is "A, and B or C", four levels in
+  all. "it is false that" reaches one clause and every further one that starts
+  with another ``that``: ``¬(A ∨ B)`` is "it is false that A or that B". An
+  if-then has no closing word, so whatever follows it belongs to its
+  consequent, and it goes last. A nesting these words cannot tell apart is
+  refused (:func:`_coordinate`).
+- **A sentence that negates more than one clause is an if-then**:
+  ``¬∃R(C₁ ∧ … ∧ Cₙ)`` becomes ``∀R_front(C₁ ∧ … ∧ Cₙ₋₁ → ¬∃R_back Cₙ)``,
+  a classical equivalence. Inside another sentence the negation keeps its
+  form ("it is false that A and that B").
+- **Every condition is said or refused.** At the end of a box each of its
+  conditions has to have been put into the text; one that found no place is
+  refused by name, never left out.
 - **Surface forms are mechanical and lexicon-defined, not English.** The
   third-person singular and the plural add ``s``/``es``/``ies``, the
   comparative adds ``er``/``r``/``ier``, underscores become hyphens
@@ -51,7 +59,9 @@ What is refused, by name (:class:`AceVerbalizationError`): a referent with
 no noun, a value constant outside the right-hand side of an equality, a
 constant or predicate whose name is not invertible (the surface must map
 back to the SAME kit symbol through the mapping's own name rules — checked
-programmatically per name, never assumed), binary predicates over
+programmatically per name and over all names of the text, never assumed; a
+word APE reads as grammar in that place, like the verb ``be`` or the name
+``nobody``, is no name), ``Of`` on an event, binary predicates over
 individuals other than ``Of``/``*_comp_than`` (an ACE verb always carries
 an event, so a 2-place kit atom cannot survive the trip as a 2-place
 atom), events used as participants, groups outside the three probed shapes
@@ -63,11 +73,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
 from ..drt.export import drs_to_fol
 from ..drt.nodes import DRS, Card, Condition, Eq, Impl, Neg, Or, Part, Pred
-from .mapping import _kit_predicate, _named_constant, ace_to_drs
+from .mapping import (
+    _degree_name, _named_constant, _number_constant, _predicate_names,
+    _string_constant, _Symbol, ace_to_drs,
+)
 from .reverse_modal import ModalBox, ModalImpl
 from .runner import AceError
 from ..fol._truth_constants import truth_constants_in
@@ -168,9 +181,26 @@ def _vowel_start(word: str) -> bool:
     return bool(word) and word[0].lower() in "aeiou"
 
 
+#: The words that APE reads as part of ACE's grammar although the user lexicon has them, so a
+#: name spelled like one does not come back. Found by putting every function word of APE
+#: (``prolog/lexicon/functionwords.pl``) into the texts of this module, in every part of
+#: speech: the others (``own``, ``more``, ``two``, …) come back as the content words they are.
+_PRONOUNS = frozenset("""everybody everyone everything nobody noone nothing
+                         somebody someone something""".split())
+_GRAMMAR_WORDS = {
+    "noun": _PRONOUNS,
+    # the copula, whatever verb it is a form of
+    "verb": _PRONOUNS | {"be", "is", "are"},
+    "adverb": _PRONOUNS,
+    "preposition": _PRONOUNS | {"and"},
+    "adjective": frozenset(),
+    # "There is …", and the pronouns that look for an antecedent
+    "name": _PRONOUNS | {"he", "she", "it", "you", "there"},
+}
+
 _COMP_SUFFIX = "_comp_than"
 _REFERENT_RE = re.compile(r"^[a-z][0-9]*$")
-_INT_CONST = re.compile(r"^c_(\d+)$")
+_INT_CONST = re.compile(r"^c_([0-9]+)$")
 
 
 def _is_event(name: str) -> bool:
@@ -185,27 +215,35 @@ def _is_group(name: str) -> bool:
 # Lexicon collector
 # ---------------------------------------------------------------------------
 
+def _content_word(part: str, surface: str, name: str) -> str:
+    """``surface``, unless ACE has a meaning of its own for that word."""
+    if surface.lower() in _GRAMMAR_WORDS[part]:
+        raise AceVerbalizationError(
+            f"drs_to_ace: {name!r} is not invertible — {surface!r} is a word of ACE's "
+            "grammar with a meaning of its own, so it cannot stand for a name")
+    return surface
+
+
 class _Lexicon:
     def __init__(self) -> None:
         self.entries: Set[str] = set()
+        #: each word used, as the mapping counts symbols, and the kit predicate it stands for
+        self._symbols: Dict[_Symbol, str] = {}
 
-    @staticmethod
-    def _logical(kit_name: str) -> str:
-        logical = kit_name[0].lower() + kit_name[1:]
-        if _kit_predicate(logical) != kit_name:
+    def _word(self, part: str, kit_name: str, degree: str = "pos") -> Tuple[str, str]:
+        """The logical symbol and the base surface of ``kit_name`` in this part of speech."""
+        base = kit_name if degree == "pos" else kit_name[:-len(degree) - 1]
+        logical = base[0].lower() + base[1:]
+        if _degree_name(logical, degree) != kit_name:
             raise AceVerbalizationError(
                 f"drs_to_ace: predicate {kit_name!r} is not invertible — "
                 f"the round trip would rename it to "
-                f"{_kit_predicate(logical)!r}")
-        return logical
-
-    @staticmethod
-    def _surface(logical: str) -> str:
-        return logical.replace("_", "-")
+                f"{_degree_name(logical, degree)!r}")
+        self._symbols[part, logical, degree] = kit_name
+        return logical, _content_word(part, logical.replace("_", "-"), kit_name)
 
     def noun(self, kit_name: str, plural: bool = False) -> str:
-        logical = self._logical(kit_name)
-        base = self._surface(logical)
+        logical, base = self._word("noun", kit_name)
         if plural:
             form = _s_form(base)
             self.entries.add(
@@ -215,37 +253,33 @@ class _Lexicon:
         return base
 
     def verb(self, kit_name: str, participants: int, plural: bool) -> str:
-        logical = self._logical(kit_name)
-        base = self._surface(logical)
+        logical, base = self._word("verb", kit_name)
         kind = {1: "iv", 2: "tv", 3: "dv"}.get(participants)
         if kind is None:
             raise AceVerbalizationError(
                 f"drs_to_ace: verb {kit_name!r} with {participants} "
                 "participants — ACE verbs take one to three")
         prep = ", to" if kind == "dv" else ""
-        form = base if plural else _s_form(base)
+        form = _content_word("verb", base if plural else _s_form(base), kit_name)
         mode = "infpl" if plural else "finsg"
         self.entries.add(
             f"{kind}_{mode}({_atom(form)}, {_atom(logical)}{prep}).")
         return form
 
     def comparative(self, kit_name: str) -> str:
-        logical = self._logical(kit_name[:-len(_COMP_SUFFIX)])
-        base = self._surface(logical)
+        logical, base = self._word("adjective", kit_name, _COMP_SUFFIX[1:])
         form = _er_form(base)
         self.entries.add(f"adj_itr({_atom(base)}, {_atom(logical)}).")
         self.entries.add(f"adj_itr_comp({_atom(form)}, {_atom(logical)}).")
         return form
 
     def adverb(self, kit_name: str) -> str:
-        logical = self._logical(kit_name)
-        base = self._surface(logical)
+        logical, base = self._word("adverb", kit_name)
         self.entries.add(f"adv({_atom(base)}, {_atom(logical)}).")
         return base
 
     def preposition(self, kit_name: str) -> str:
-        logical = self._logical(kit_name)
-        base = self._surface(logical)
+        logical, base = self._word("preposition", kit_name)
         self.entries.add(f"prep({_atom(base)}, {_atom(logical)}).")
         return base
 
@@ -256,11 +290,19 @@ class _Lexicon:
                 f"drs_to_ace: constant {constant!r} is not invertible — "
                 f"the round trip would rename it to "
                 f"{_named_constant(surface)!r}")
+        _content_word("name", surface, constant)
         self.entries.add(
             f"pn_sg({_atom(surface)}, {_atom(surface)}, neutr).")
         return surface
 
     def text(self) -> str:
+        """The entries, once every word comes back as its own kit predicate."""
+        for symbol, back in _predicate_names(self._symbols).items():
+            if back != self._symbols[symbol]:
+                raise AceVerbalizationError(
+                    f"drs_to_ace: predicate {self._symbols[symbol]!r} is not invertible — "
+                    f"beside the other words of this text its {symbol[0]} would come back "
+                    f"as {back!r}")
         return "\n".join(sorted(self.entries))
 
 
@@ -346,13 +388,122 @@ def _card_words(card: Card) -> str:
 class _Np:
     kind: str                      # "individual" | "plural" | "coord" | "each"
     noun: Optional[str] = None     # kit name of the introducing noun
-    extras: List[str] = field(default_factory=list)
+
     of_target: Optional[str] = None
     card: Optional[Card] = None
     members: List[str] = field(default_factory=list)   # kit constants
     duplex: Optional[Impl] = None
     var: Optional[str] = None      # "X1" once realized
     introduced: bool = False
+    states: List[Condition] = field(default_factory=list)   # what its introduction says
+
+
+# ---------------------------------------------------------------------------
+# Scope: clauses and the words that hold them together
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Not:
+    """The negation of a conjunction of clauses."""
+    clauses: Tuple["_Clause", ...]
+
+
+@dataclass(frozen=True)
+class _If:
+    antecedent: Tuple["_Clause", ...]
+    consequent: Tuple["_Clause", ...]
+
+
+@dataclass(frozen=True)
+class _Either:
+    left: Tuple["_Clause", ...]
+    right: Tuple["_Clause", ...]
+
+
+#: A clause: its text, or a structure of clauses whose scope is still to be written.
+_Clause = Union[str, _Not, _If, _Either]
+
+
+@dataclass(frozen=True)
+class _Said:
+    """A stretch of text and how it can be continued.
+
+    ``level`` is the loosest connective in it that is not closed off by an "if … then" or
+    a repeated "that": 0 none, 1 ``and``, 2 ``or``, 3 ``, and``, 4 ``, or``. ``open_if``
+    is True when it ends in the consequent of an if-then, which takes in every clause
+    that follows; ``open_not`` when it ends in a negation, which takes in every clause
+    that follows with a ``that`` of its own.
+    """
+    text: str
+    level: int = 0
+    open_if: bool = False
+    open_not: bool = False
+
+
+def _coordinate(parts: List[_Said], word: str, that: str) -> _Said:
+    """``parts`` joined by ``word``, with a comma where their own connectives need one.
+
+    A part that would take in its successor goes last (a conjunction and a disjunction
+    may be reordered: such a part introduces no referent the others use)."""
+    if len(parts) == 1:
+        return parts[0]
+    takes_in = (lambda part: part.open_not) if that else (lambda part: part.open_if)
+    parts = sorted(parts, key=takes_in)
+    if takes_in(parts[-2]):
+        raise AceVerbalizationError(
+            f"drs_to_ace: two clauses joined by {word!r} both take in what follows them "
+            f"({parts[-2].text!r} and {parts[-1].text!r}) — ACE has no word that closes "
+            "the first")
+    inner = max(part.level for part in parts)
+    level = 1 if word == "and" else 2
+    if inner >= level:
+        level += 2
+    if inner >= level:
+        raise AceVerbalizationError(
+            f"drs_to_ace: {word!r} around {parts[0].text!r} needs a connective looser than "
+            "the ', and' or ', or' inside, and ACE has none")
+    joint = f", {word} " if level > 2 else f" {word} "
+    return _Said(joint.join(part.text for part in parts), level,
+                 parts[-1].open_if, parts[-1].open_not)
+
+
+def _say(clause: _Clause, that: str = "") -> _Said:
+    """The text of one clause. ``that`` is "that " for the clauses of a negation, which
+    each say it again, and empty elsewhere."""
+    if isinstance(clause, str):
+        return _Said(that + clause)
+    if isinstance(clause, _Either):
+        return _coordinate([_say_all(clause.left, that), _say_all(clause.right, that)],
+                           "or", that)
+    if isinstance(clause, _If):
+        consequent = _say_all(clause.consequent)
+        return _Said(f"{that}if {_say_all(clause.antecedent).text} then {consequent.text}",
+                     0, True, consequent.open_not)
+    try:
+        body = _say_all(clause.clauses, "that ")
+    except AceVerbalizationError:
+        if len(clause.clauses) == 1:
+            raise
+        return _say(_negation_as_conditional(clause), that)
+    return _Said(f"{that}it is false {body.text}", 0, body.open_if, True)
+
+
+def _say_all(clauses: Tuple[_Clause, ...], that: str = "") -> _Said:
+    """The conjunction of ``clauses`` (see :func:`_say` for ``that``)."""
+    return _coordinate([_say(clause, that) for clause in clauses], "and", that)
+
+
+def _negation_as_conditional(negation: _Not) -> _If:
+    """``¬(C₁ ∧ … ∧ Cₙ)`` as ``C₁ ∧ … ∧ Cₙ₋₁ → ¬Cₙ``."""
+    return _If(negation.clauses[:-1], (_Not(negation.clauses[-1:]),))
+
+
+def _sentence(clause: _Clause) -> str:
+    """One clause as a sentence of the text."""
+    if isinstance(clause, _Not) and len(clause.clauses) > 1:
+        clause = _negation_as_conditional(clause)
+    text = _say(clause).text
+    return text[0].upper() + text[1:] + "."
 
 
 # ---------------------------------------------------------------------------
@@ -369,8 +520,7 @@ def drs_to_ace(drs: DRS) -> AceText:
     drs.validate()
     v = _Verbalizer(drs)
     clauses = _box_clauses(drs, v, env={}, depth=0)
-    sentences = [c[0].upper() + c[1:] + "." for c in clauses]
-    return AceText(text=" ".join(sentences), ulex=v.lexicon.text())
+    return AceText(text=" ".join(_sentence(c) for c in clauses), ulex=v.lexicon.text())
 
 
 class _Verbalizer:
@@ -402,23 +552,28 @@ class _Verbalizer:
     def constant_value(self, name: str) -> str:
         """A constant on the right of an equality: value or proper name."""
         m = _INT_CONST.match(name)
-        if m:
+        if m and _number_constant(int(m.group(1))) == name:
             return m.group(1)
         if name.startswith("c_"):
             tail = name[2:]
-            if re.match(r"^m\d", tail) or re.match(r"^\d+p\d", tail):
+            if re.match(r"^m[0-9]", tail) or re.match(r"^[0-9]+p[0-9]", tail):
                 raise AceVerbalizationError(
                     f"drs_to_ace: value constant {name!r} — negative and "
                     "real values are outside the measured corpus")
             # The string form: string('Tail') → c_Tail closes the loop
             # even when the constant was born as a protected proper name
-            # (c_E1) — the renamer gives both the same kit spelling.
+            # (c_E1) — the renamer gives both the same kit spelling. Digits
+            # that are no numeral's (c_007) came from a string as well.
+            if _string_constant(tail) != name:
+                raise AceVerbalizationError(
+                    f"drs_to_ace: value constant {name!r} is not invertible — the string "
+                    f"{tail!r} would come back as {_string_constant(tail)!r}")
             return f'"{tail}"'
         return self.lexicon.proper_name(name)
 
 
 def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
-                 depth: int, modality: Optional[str] = None) -> List[str]:
+                 depth: int, modality: Optional[str] = None) -> Tuple[_Clause, ...]:
     """One box → its clause list. ``env`` is MUTATED (introductions land in
     it); callers that need scope isolation pass a copy — see
     :func:`_complex_clause`, where an if-then shares one env between
@@ -445,8 +600,13 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
     individuals = [r for r in box.referents
                    if not _is_event(r) and not _is_group(r)]
 
+    # What the text says, by the identity of the condition: checked against the box at the end.
+    said: Set[int] = set()
+
+    def say(*conditions: Condition) -> None:
+        said.update(id(c) for c in conditions)
+
     # -- groups: classify each declared group into one of the three shapes
-    consumed: Set[int] = set()
     for g in groups:
         g_cards = [c for c in cards if c.ref == g]
         g_parts = [p for p in parts if p.group == g]
@@ -457,8 +617,9 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
                 f"drs_to_ace: group {g!r} needs exactly one Card condition")
         card = g_cards[0]
         np = _Np(kind="?", card=card)
+        say(card, *g_parts)
         if duplex is not None:
-            consumed.add(id(duplex))
+            say(duplex)
             np.duplex = duplex
             dup_var = _membership_duplex(duplex, g)
             cons = duplex.consequent
@@ -493,24 +654,19 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
                     f"drs_to_ace: group {g!r} lists a referent as member "
                     "— only constant members are in the measured fragment")
         env[g] = np
-    for p in parts:
-        if p.group not in env or env[p.group].kind not in ("coord", "each"):
+    for c in cards + parts:
+        if id(c) not in said:
             raise AceVerbalizationError(
-                f"drs_to_ace: {p.to_box_notation()} outside a declared "
-                "group's cluster")
-    for c in cards:
-        if c.ref not in env or env[c.ref].kind == "individual":
-            raise AceVerbalizationError(
-                f"drs_to_ace: {c.to_box_notation()} outside a declared "
-                "group's cluster")
+                f"drs_to_ace: {c.to_box_notation()} outside the cluster of a "
+                "group this box declares")
 
-    # -- individuals: nouns, extras, of-attachments
+    # -- individuals: nouns, of-attachments
     for r in individuals:
         unaries = [p for p in preds if p.args == (r,)]
         np = _Np(kind="individual")
         if unaries:
             np.noun = unaries[0].name
-            np.extras = [p.name for p in unaries[1:]]
+            np.states.append(unaries[0])
         env[r] = np
     for p in preds:
         if (p.name == "Of" and len(p.args) == 2
@@ -526,6 +682,7 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
                     f"drs_to_ace: {anchor!r} carries more than one Of "
                     "relation — outside the measured fragment")
             env[anchor].of_target = p.args[1]
+            env[anchor].states.append(p)
     # A noun-less individual can still ride on an equality: the mapping's
     # copula rule produces exactly this shape for comparatives —
     # Eq(john, x1) ∧ Tall_comp_than(x1, mary) — where x1 exists only to be
@@ -536,6 +693,10 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
     for r in individuals:
         if env[r].noun is not None:
             continue
+        if env[r].of_target is not None:
+            raise AceVerbalizationError(
+                f"drs_to_ace: {env[r].states[0].to_box_notation()} — {r!r} has no noun, and "
+                "'of' needs one to stand behind")
         alias = None
         for eq in eqs:
             if id(eq) in consumed_eqs:
@@ -546,6 +707,7 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
             if not v.is_ref(other) or env.get(other, _Np("?")).noun is not None:
                 alias = other
                 consumed_eqs.add(id(eq))
+                say(eq)
                 break
         if alias is None:
             raise AceVerbalizationError(
@@ -553,16 +715,19 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
                 "condition) and no equality to ride on — nothing to "
                 "introduce it with. Events must be named e*, groups g*.")
         env[r].kind = "alias"
-        env[r].of_target = None
         env[r].noun = alias  # stores the aliased NAME, not a noun
         env[r].introduced = True
 
     # -- classify the event-anchored and remaining predicates
     verb_preds: Dict[str, List[Pred]] = {e: [] for e in events}
     comparatives: List[Pred] = []
-    predicative_consts: List[Pred] = []
+    predicatives: List[Pred] = []
     for p in preds:
         if p.args and _is_event(p.args[0]):
+            if p.name == "Of":
+                raise AceVerbalizationError(
+                    f"drs_to_ace: {p.to_box_notation()} — ACE reads 'of' as a relation of "
+                    "the noun before it, never of the verb")
             if p.args[0] not in verb_preds:
                 raise AceVerbalizationError(
                     f"drs_to_ace: event {p.args[0]!r} is not declared in "
@@ -574,11 +739,15 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
             continue
         if p.name == "Of" and len(p.args) == 2:
             continue  # attached above
-        if len(p.args) == 1 and not v.is_ref(p.args[0]):
-            predicative_consts.append(p)   # Man(john) → "John is a man."
-            continue
         if len(p.args) == 1:
-            continue  # nouns/extras, consumed above
+            if _is_group(p.args[0]) and v.is_ref(p.args[0]):
+                raise AceVerbalizationError(
+                    f"drs_to_ace: {p.to_box_notation()} — a noun says something of each "
+                    "member of a group, never of the group")
+            np = env.get(p.args[0])
+            if np is None or all(p is not stated for stated in np.states):
+                predicatives.append(p)     # Man(john) → "John is a man."
+            continue
         raise AceVerbalizationError(
             f"drs_to_ace: {p.to_box_notation()} — a {len(p.args)}-place "
             "predicate over individuals has no event, and an ACE verb "
@@ -600,6 +769,7 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
         np = env[r]
         np.var = v.fresh_var()
         np.introduced = True
+        say(*np.states)
         if np.kind == "plural":
             noun = v.lexicon.noun(np.noun, plural=True)
             return f"{_card_words(np.card)} {noun} {np.var}"
@@ -637,6 +807,7 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
 
     def verb_clause(e: str) -> str:
         ordered = verb_preds[e]
+        say(*ordered)
         verb = next(p for p in ordered if len(p.args) >= 2)
         participants = verb.args[1:]
         if len(participants) > 3:
@@ -671,7 +842,7 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
         return " ".join(words)
 
     # -- assemble the clause list -----------------------------------------
-    clauses: List[str] = []
+    clauses: List[_Clause] = []
 
     # 1. plural groups always introduce first ("there are …")
     for g in groups:
@@ -724,45 +895,47 @@ def _box_clauses(box: DRS, v: _Verbalizer, env: Dict[str, _Np],
                 f"drs_to_ace: coordination group {g!r} is not the "
                 "participant of any verb — nothing carries it")
 
-    # 5. predicative clauses for extra unaries and constant facts
-    for r in individuals:
-        for extra in env[r].extras:
-            noun = v.lexicon.noun(extra)
-            det = "an" if _vowel_start(noun) else "a"
-            clauses.append(f"{env[r].var} is {det} {noun}")
-    for p in predicative_consts:
+    # 5. predicative clauses: a further unary of a referent, a unary of a
+    #    referent of an outer box, and facts about constants
+    for p in sorted(predicatives, key=lambda p: not v.is_ref(p.args[0])):
+        subject = np_use(p.args[0])
         noun = v.lexicon.noun(p.name)
         det = "an" if _vowel_start(noun) else "a"
-        clauses.append(f"{v.constant_np(p.args[0])} is {det} {noun}")
+        clauses.append(f"{subject} is {det} {noun}")
+        say(p)
 
     # 6. equalities and comparatives (every referent is introduced by now)
-    def np_or_name(name: str) -> str:
-        return np_use(name) if v.is_ref(name) else v.constant_np(name)
-
     for eq in eqs:
         if id(eq) in consumed_eqs:
             continue
+        say(eq)
         left, right = eq.a, eq.b
         if not v.is_ref(left) and v.is_ref(right):
             left, right = right, left   # values read best on the right
         right_text = (np_use(right) if v.is_ref(right)
                       else v.constant_value(right))
-        clauses.append(f"{np_or_name(left)} is {right_text}")
+        clauses.append(f"{np_use(left)} is {right_text}")
     for p in comparatives:
-        clauses.append(f"{np_or_name(p.args[0])} is "
+        clauses.append(f"{np_use(p.args[0])} is "
                        f"{v.lexicon.comparative(p.name)} than "
-                       f"{np_or_name(p.args[1])}")
+                       f"{np_use(p.args[1])}")
+        say(p)
 
     # 7. complex conditions
     for cond in complexes:
-        if id(cond) in consumed:
+        if id(cond) in said:
             continue
         clauses.append(_complex_clause(cond, v, env, depth))
+        say(cond)
 
     if not clauses:
         raise AceVerbalizationError(
             "drs_to_ace: the box has no conditions to verbalize")
-    return clauses
+    for cond in box.conditions:
+        if id(cond) not in said:
+            raise AceVerbalizationError(
+                f"drs_to_ace: {cond.to_box_notation()} found no place in the text")
+    return tuple(clauses)
 
 
 def _each_of_clause(g: str, np: _Np, v: _Verbalizer) -> str:
@@ -814,7 +987,7 @@ def _each_of_clause(g: str, np: _Np, v: _Verbalizer) -> str:
 
 
 def _complex_clause(cond: Condition, v: _Verbalizer, env: Dict[str, _Np],
-                    depth: int) -> str:
+                    depth: int) -> _Clause:
     """One embedded box structure as ONE clause. Scope handling probed:
     an if-then SHARES one env copy between antecedent and consequent (the
     antecedent's referents stay visible after "then"), or-branches and
@@ -824,59 +997,16 @@ def _complex_clause(cond: Condition, v: _Verbalizer, env: Dict[str, _Np],
             "drs_to_ace: complex conditions nested deeper than the probed "
             "fragment (one embedded level)")
     if isinstance(cond, Neg):
-        mark = v._var_n
-        inner = _box_clauses(cond.drs, v, dict(env), depth + 1)
-        if len(inner) == 1:
-            return "it is false that " + inner[0]
-        v._var_n = mark   # the discarded attempt must not burn variables
-        return _rewrite_neg(cond, v, env, depth)
+        return _Not(_box_clauses(cond.drs, v, dict(env), depth + 1))
     if isinstance(cond, Impl):
         shared = dict(env)
         ante = _box_clauses(cond.antecedent, v, shared, depth + 1)
-        cons = _box_clauses(cond.consequent, v, shared, depth + 1)
-        return "if " + " and ".join(ante) + " then " + " and ".join(cons)
+        return _If(ante, _box_clauses(cond.consequent, v, shared, depth + 1))
     if isinstance(cond, Or):
-        left = _box_clauses(cond.left, v, dict(env), depth + 1)
-        right = _box_clauses(cond.right, v, dict(env), depth + 1)
-        return " and ".join(left) + " or " + " and ".join(right)
+        return _Either(_box_clauses(cond.left, v, dict(env), depth + 1),
+                       _box_clauses(cond.right, v, dict(env), depth + 1))
     raise AceVerbalizationError(
         f"drs_to_ace: condition {type(cond).__name__} is not verbalizable")
-
-
-def _rewrite_neg(cond: Neg, v: _Verbalizer, env: Dict[str, _Np],
-                 depth: int) -> str:
-    """``¬∃R(C₁ ∧ … ∧ Cₙ)`` → "if C₁ … Cₙ₋₁ then it is false that Cₙ" —
-    the probed way to keep every conjunct inside the negation's scope
-    (a "that A and B" surface drops B out of the negation). The split is
-    a classical equivalence; the round trip re-checks it per DRS."""
-    box = cond.drs
-    conds = list(box.conditions)
-    back_i = None
-    for i in range(len(conds) - 1, -1, -1):
-        c = conds[i]
-        if isinstance(c, (Card, Part)):
-            continue   # group infrastructure must stay with its group
-        if isinstance(c, Impl) and any(
-                _membership_duplex(c, g) is not None
-                for g in box.referents):
-            continue
-        back_i = i
-        break
-    if back_i is None:
-        raise AceVerbalizationError(
-            "drs_to_ace: negated box holds only group infrastructure — "
-            "not in the measured fragment")
-    back = conds[back_i]
-    front = conds[:back_i] + conds[back_i + 1:]
-    front_names: Set[str] = set()
-    for c in front:
-        front_names |= _cond_names(c)
-    back_only = tuple(r for r in box.referents
-                      if r in _cond_names(back) and r not in front_names)
-    front_refs = tuple(r for r in box.referents if r not in back_only)
-    rewritten = Impl(DRS(front_refs, tuple(front)),
-                     DRS((), (Neg(DRS(back_only, (back,))),)))
-    return _complex_clause(rewritten, v, env, depth)
 
 
 def formula_to_ace(formula) -> AceText:
@@ -905,6 +1035,9 @@ def formula_to_ace(formula) -> AceText:
 def ace_round_trip(drs: DRS, *, timeout: float = 30.0) -> AceRoundTrip:
     """DRS → ACE → APE → DRS, judged by Z3 — the machine self-check.
 
+    The two formulas have to be equivalent as they stand, over the same symbols: a
+    predicate or constant that came back under another name is a difference.
+
     Needs a live APE (:func:`~unicode_logic_kit.ace.runner.ape_available`).
     Raises :class:`AceVerbalizationError` when the DRS is outside the
     verbalizable fragment, and propagates the mapping's own errors if the
@@ -917,7 +1050,7 @@ def ace_round_trip(drs: DRS, *, timeout: float = 30.0) -> AceRoundTrip:
     back = ace_to_drs(verbal.text, ulex=verbal.ulex or None, timeout=timeout)
     ours = drs_to_fol(drs)
     theirs = drs_to_fol(back)
-    result = equivalent(ours, theirs)
+    result = equivalent(ours, theirs, method="solver")
     detail = "" if result.equivalent else (
         f"forward: {ours.to_unicode_str()}  back: {theirs.to_unicode_str()}")
     return AceRoundTrip(verbalization=verbal, back=back,
@@ -943,7 +1076,7 @@ def _modal_referents_shell(modal) -> DRS:
     return DRS(tuple(sorted(refs)), ())
 
 
-def _one_clause(box: DRS, clauses: List[str], where: str) -> str:
+def _one_clause(box: DRS, clauses: Tuple[_Clause, ...], where: str) -> _Clause:
     """The only shape measured live under a modal auxiliary: the box's sole
     clause must be the EVENT-ANCHORED verb clause the modality actually
     attaches to. ``modality`` only ever reaches the text through
@@ -989,8 +1122,7 @@ def modal_drs_to_ace(modal) -> AceText:
             modal.drs,
             _box_clauses(modal.drs, v, {}, depth=0, modality=modal.modality),
             "under its modality")
-        sentence = clause[0].upper() + clause[1:] + "."
-        return AceText(text=sentence, ulex=v.lexicon.text())
+        return AceText(text=_sentence(clause), ulex=v.lexicon.text())
     if isinstance(modal, ModalImpl):
         v = _Verbalizer(_modal_referents_shell(modal))
         shared: Dict[str, _Np] = {}
@@ -1000,9 +1132,7 @@ def modal_drs_to_ace(modal) -> AceText:
             _box_clauses(modal.consequent, v, shared, depth=1,
                         modality=modal.modality),
             "in a duplex consequent")
-        sentence = ("if " + " and ".join(ante) + " then " + cons)
-        sentence = sentence[0].upper() + sentence[1:] + "."
-        return AceText(text=sentence, ulex=v.lexicon.text())
+        return AceText(text=_sentence(_If(ante, (cons,))), ulex=v.lexicon.text())
     raise TypeError(
         f"modal_drs_to_ace: expected a DRS/ModalBox/ModalImpl, got "
         f"{type(modal).__name__}")
@@ -1032,9 +1162,10 @@ def modal_formula_to_ace(formula) -> AceText:
 class ModalAceRoundTrip:
     """One closed (or failed) loop for the modal route: formula → ACE →
     APE → formula, judged by :func:`~unicode_logic_kit.eval.equivalence.equivalent`
-    (NOT raw Z3 directly — a modal ``Node``'s own ``to_z3`` refuses by
-    design; ``equivalent`` already routes a modal pair through
-    ``modal_decide``/``qml_equivalent``, see that module)."""
+    with ``method="solver"``, so over the same symbols (NOT raw Z3 directly —
+    a modal ``Node``'s own ``to_z3`` refuses by design; ``equivalent`` already
+    routes a modal pair through ``modal_decide``/``qml_equivalent``, see that
+    module)."""
 
     verbalization: AceText
     back: "unicode_logic_kit.ace.AceFormula"
@@ -1062,7 +1193,7 @@ def modal_ace_round_trip(formula, *, timeout: float = 30.0) -> ModalAceRoundTrip
     verbal = modal_formula_to_ace(formula)
     back = ace_to_formula(verbal.text, ulex=verbal.ulex or None,
                           timeout=timeout)
-    result = equivalent(formula, back.formula)
+    result = equivalent(formula, back.formula, method="solver")
     detail = "" if result.equivalent else (
         f"forward: {formula.to_unicode_str()}  "
         f"back: {back.formula.to_unicode_str()}")
