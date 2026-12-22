@@ -19,7 +19,7 @@ from unicode_logic_kit.hol.intuitionistic import (
 )
 
 BOX, IMP = r"\<^bold>\<box>", r"\<^bold>\<rightarrow>"
-PROVED, REFUTED, OPEN = "by (metis r_refl r_trans", "NOT intuitionistically valid", "UNDECIDED"
+PROVED, REFUTED, OPEN = "by ((metis r_refl r_trans; fail)", "NOT intuitionistically valid", "UNDECIDED"
 
 
 def P(*names):
