@@ -1,4 +1,4 @@
-"""The core facade: seven verbs for NL→logic pipelines.
+"""The core facade: the verbs of an NL→logic pipeline.
 
 ``unicode_logic_kit.api`` bundles the whole toolkit behind a small, stable
 vocabulary designed so that an LLM verification loop can consume every answer
@@ -7,6 +7,7 @@ without extra parsing:
     from unicode_logic_kit import api
 
     api.parse_any(text)          # dialect detection + tolerant parsing
+    api.parse_term(text, "alc")  # the text of a term of one named logic
     api.check(formula)           # well-formedness + optional signature check
     api.equivalent(f, g)         # graded equivalence (structural → solver)
     api.prove(f)                 # backend chain → one Verdict with provenance
@@ -34,7 +35,7 @@ import re
 import sys
 import threading
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple, TypeVar, Union
 
 from .fol.nodes import Node, And
 from .atp.protocol import (
@@ -48,7 +49,7 @@ from .comorphism import DEFAULT_REGISTRY, TranslationResult
 
 __all__ = [
     "ParseResult", "CheckResult", "RepairStep",
-    "parse_any", "check", "equivalent", "prove", "countermodel",
+    "parse_any", "parse_term", "check", "equivalent", "prove", "countermodel",
     "repair", "translate",
     "EquivalenceResult", "Verdict", "TranslationResult", "CountermodelResult",
 ]
@@ -99,11 +100,13 @@ class ParseResult:
     ``dialect`` names what succeeded (a unicode mode name, or ``"tptp"`` /
     ``"tptp_bare"`` / ``"latex"`` / ``"prover9"`` / ``"smtlib"``); ``errors``
     records every failed attempt as ``{"dialect": ..., "message": ...}`` so a
-    repair loop can see exactly what each parser objected to.
+    repair loop can see exactly what each parser objected to. ``formula`` is a
+    ``Node``, except where :func:`parse_term` reads a logic whose terms are not
+    formulas (a description-logic concept, a DRS, a CASL text).
     """
 
     ok: bool
-    formula: Optional[Node] = None
+    formula: Optional[Any] = None
     dialect: Optional[str] = None
     errors: Tuple[dict, ...] = ()
 
@@ -114,15 +117,23 @@ class ParseResult:
         return {
             "ok": self.ok,
             "dialect": self.dialect,
-            "formula": self.formula.to_dict() if self.formula is not None else None,
+            "formula": (self.formula.to_dict() if hasattr(self.formula, "to_dict")
+                        else None if self.formula is None else repr(self.formula)),
             "errors": list(self.errors),
         }
 
 
 def _try(fn, dialect: str, errors: list) -> Optional[ParseResult]:
-    """Run one parse attempt; success → ParseResult, failure → recorded."""
+    """Run one parse attempt; success → ParseResult, failure → recorded.
+
+    A ``RecursionError`` is no failure of the text: the interpreter's limit ran out
+    before the parser had read it. It is raised, for :func:`_read_deep` to repeat the
+    attempt where there is room for it.
+    """
     try:
         node = fn()
+    except RecursionError:
+        raise
     except Exception as exc:                      # each parser has its own error types
         errors.append({"dialect": dialect, "message": str(exc)})
         return None
@@ -162,21 +173,65 @@ def _unicode_ladder(text: str, errors: list) -> ParseResult:
     return ParseResult(ok=False, errors=tuple(errors))
 
 
+#: The dialects of :func:`parse_any` that are no mode of the kit's own syntax.
+_OTHER_HINTS = ("unicode", "tptp", "tptp_bare", "latex", "prover9", "smtlib")
+
+
+def _check_hint(hint: Optional[str]) -> None:
+    """``ValueError`` for a dialect hint that names no dialect (``None`` means detection)."""
+    if hint is None or (isinstance(hint, str) and (hint in _UNICODE_HINTS or hint in _OTHER_HINTS)):
+        return
+    raise ValueError(
+        f"parse_any: unknown hint {hint!r} (unicode modes "
+        f"{sorted(_UNICODE_HINTS)}, or 'unicode'/'tptp'/'tptp_bare'/"
+        f"'latex'/'prover9'/'smtlib')")
+
+
+def _read_deep(text: str, dialect: str, read: Callable[[], ParseResult]) -> ParseResult:
+    """``read()``, repeated where a deeply nested text can be read when it cannot be read here.
+
+    The nesting of a text is known once it is read, so the length of the text, which its
+    nesting cannot exceed, sizes the worker (:func:`_call_deep`). A text that is too deep
+    for the worker too is a failed parse that says so.
+    """
+    try:
+        return read()
+    except RecursionError:
+        pass
+    try:
+        return _call_deep(min(len(text), _DEEP_MAX_LEVELS), read)
+    except RecursionError:
+        return ParseResult(ok=False, errors=({
+            "dialect": dialect,
+            "message": f"the text ({len(text)} characters) is nested more deeply than the "
+                       f"parser can follow within the interpreter's recursion limit "
+                       f"({sys.getrecursionlimit()}); it was not read"},))
+
+
 def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
     """Parse ``text`` in whatever dialect it appears to be written.
 
     Detection order: SMT-LIB (``(assert`` …) → annotated TPTP (``fof(...)``) →
     LaTeX (``\\forall`` …) → the kit's own unicode surface syntax (mode ladder,
     classical first) → for pure-ASCII leftovers, bare TPTP (``![X]: ...``) and
-    Prover9. Nothing raises: failure returns ``ok=False`` with every attempt's
-    error message, ready for a repair loop.
+    Prover9. No text raises: failure returns ``ok=False`` with every attempt's
+    error message, ready for a repair loop. A text nested too deeply for the
+    interpreter's recursion limit is read on a worker thread sized for it, as
+    :func:`prove` decides such a formula.
 
     ``hint`` pins the dialect instead of detecting: a unicode mode name
     (``"fol"``, ``"modal"``, …), ``"unicode"`` (the whole mode ladder), or
     ``"tptp"`` / ``"tptp_bare"`` / ``"latex"`` / ``"prover9"`` / ``"smtlib"``.
+    Any other ``hint`` is a ``ValueError``.
     Multiple SMT-LIB assertions fold into their conjunction; a multi-formula
     TPTP problem is refused (use ``load_tptp_problem``).
     """
+    _check_hint(hint)
+    return _read_deep(text, hint or "unicode", lambda: _parse_any(text, hint))
+
+
+def _parse_any(text: str, hint: Optional[str]) -> ParseResult:
+    """The body of :func:`parse_any`, for a hint that names a dialect."""
     errors: list = []
 
     if hint is not None:
@@ -201,14 +256,9 @@ def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
             from .fol.latex_input import parse_latex
             result = _try(lambda: parse_latex(text), "latex", errors)
             return result or ParseResult(ok=False, errors=tuple(errors))
-        if hint == "prover9":
-            from .fol.prover9_input import parse_prover9
-            result = _try(lambda: parse_prover9(text), "prover9", errors)
-            return result or ParseResult(ok=False, errors=tuple(errors))
-        raise ValueError(
-            f"parse_any: unknown hint {hint!r} (unicode modes "
-            f"{sorted(_UNICODE_HINTS)}, or 'unicode'/'tptp'/'tptp_bare'/"
-            f"'latex'/'prover9'/'smtlib')")
+        from .fol.prover9_input import parse_prover9
+        result = _try(lambda: parse_prover9(text), "prover9", errors)
+        return result or ParseResult(ok=False, errors=tuple(errors))
 
     # detect_dialects nominates candidates in order (always ending in
     # "unicode", the mode-ladder catch-all); each one is tried and a parse
@@ -232,6 +282,149 @@ def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
         if result is not None:
             return result
     raise AssertionError("detect_dialects always ends in 'unicode'")
+
+
+#: The logics whose terms detection would read as something else, with the dialects their
+#: terms are read in, in order. ``P ⊕ Q`` is a classical exclusive or in the ``fol`` mode,
+#: which detection tries first, and a strong Łukasiewicz disjunction in the fuzzy modes
+#: (``msfl`` takes only sorted quantifiers, ``fl`` only unsorted ones, hence both);
+#: ``=(x, y)`` is an equation there and a dependence atom in team semantics.
+_SOURCE_DIALECTS = {"fuzzy": ("fl", "msfl"), "team": ("dependence",)}
+
+
+def parse_term(text: str, logic: str, *, dialect: Optional[str] = None) -> ParseResult:
+    """Parse ``text`` as a term of ``logic``, a label of the translation graph.
+
+    The logic of a term decides how its text is read, and this is the one place that
+    decides it (the command line's ``translate`` and the MCP tool both read their term
+    here). The result's ``formula`` is what :func:`translate` takes for that logic:
+
+    - ``"alc"``: a description-logic concept (``Human ⊓ ∃hasChild.Doctor``);
+    - ``"drs"``: a discourse representation in the box notation (``[x | Farmer(x)]``);
+    - ``"casl"``: the CASL text itself, which the ``hets:<Name>`` edges take;
+    - ``"fuzzy"`` and ``"team"``: a formula in the dialects of that logic only, because a
+      classical reading of the same text would be another formula;
+    - any other label: a formula, read as :func:`parse_any` reads it. For ``"modal"`` and
+      ``"qml"`` a text that no dialect reads is tried with sorted quantifiers and sorted
+      constants under modal operators (``□∀x:Human P(x)``), which no dialect of
+      :func:`parse_any` has.
+
+    ``dialect`` pins the dialect of a formula, as the ``hint`` of :func:`parse_any` does; a
+    concept, a DRS and a CASL text have one notation each and do not read it.
+    """
+    _check_hint(dialect)
+    if logic == "casl":
+        return ParseResult(ok=True, formula=text, dialect="casl")
+
+    def attempt(name: str, parse: Callable[[], Any]) -> ParseResult:
+        errors: list = []
+        return _try(parse, name, errors) or ParseResult(ok=False, errors=tuple(errors))
+
+    if logic == "alc":
+        from .dl import parse_concept
+        return _read_deep(text, "alc", lambda: attempt("alc", lambda: parse_concept(text)))
+    if logic == "drs":
+        from .drt import parse_drs
+        return _read_deep(text, "drs_box", lambda: attempt("drs_box", lambda: parse_drs(text)))
+    failed: list = []
+    for hint in (dialect,) if dialect is not None else _SOURCE_DIALECTS.get(logic, (None,)):
+        result = parse_any(text, hint=hint)
+        if result.ok:
+            return result
+        failed.extend(result.errors)
+    if logic in ("modal", "qml") and dialect is None:
+        from .fol.msflparser import MSFLParser
+        result = _read_deep(text, "modal", lambda: attempt(
+            "modal", lambda: MSFLParser(many_sorted=True, modal=True).parse(text)))
+        if result.ok:
+            return result                            # a failure keeps what detection reported
+    return ParseResult(ok=False, errors=tuple(failed))
+
+
+# ---------------------------------------------------------------------------
+# Text that is handed back and read again
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Texts:
+    """The texts of the formulas of one answer (:func:`_readable_texts`).
+
+    ``renamed`` maps a name in the texts to the name it stands for in the formulas, for each
+    symbol that had to be renamed. ``dialect`` is the dialect to read the texts with, ``None``
+    where detection reads them. ``reads_back`` is False when no spelling reads back as the
+    formulas: the texts are then the plain printing, for a reader's eye only.
+    """
+
+    texts: Tuple[str, ...]
+    renamed: Dict[str, str]
+    dialect: Optional[str]
+    reads_back: bool
+
+    def notes(self) -> dict:
+        """What a reader of the texts has to know besides them: nothing, in the usual case."""
+        out: dict = {}
+        if self.renamed:
+            out["renamed"] = dict(self.renamed)
+        if self.dialect is not None:
+            out["read_with"] = self.dialect
+        if not self.reads_back:
+            out["reads_back"] = False
+        return out
+
+
+def _readable_texts(formulas: Sequence[Node]) -> _Texts:
+    """Texts of ``formulas`` that :func:`parse_any` reads back as the same formulas.
+
+    The printing of a node is not always such a text: a predicate that starts in lower case
+    (an OWL role ``hasChild``) reads as a function, a lower-case propositional letter reads as
+    a nominal under a modal operator, which is another formula, and a connective can belong to
+    several dialects. So each text is read again before it is handed out, and the first of
+    these spellings under which every formula of the answer comes back as itself is taken:
+
+    1. the printing, with bound variables renamed (``q0``, ``q1``, …) where the grammar refuses
+       their names, which changes no meaning;
+    2. the same, read with one named dialect, which the answer then states;
+    3. the printing after :func:`~unicode_logic_kit.fol.sanitize.sanitize_all` has given every
+       symbol a name the grammar reads, one name per symbol over all formulas of the answer,
+       with the renamed symbols stated.
+
+    A constant with no text at all (an empty name, a control character) is the printer's
+    ``ValueError``.
+    """
+    from .eval.canonical import _alpha_normalize
+    from .fol._free_parameters import free_parameter_names
+    from .fol.sanitize import sanitize_all
+
+    def read_back(nodes, hint) -> Optional[Tuple[str, ...]]:
+        texts = []
+        for node in nodes:
+            for spelling in (node, _alpha_normalize(node)):
+                text = spelling.to_unicode_str()
+                read = parse_any(text, hint=hint)
+                if read.ok and read.formula == spelling:
+                    texts.append(text)
+                    break
+            else:
+                return None
+        return tuple(texts)
+
+    printed = tuple(node.to_unicode_str() for node in formulas)
+    for hint in (None, *_UNICODE_HINTS):
+        texts = read_back(formulas, hint)
+        if texts is not None:
+            return _Texts(texts, {}, hint, True)
+    legal, mapping = sanitize_all(formulas)
+    free = set(free_parameter_names(list(formulas)))
+    renamed = {new: old                            # a bound name needs no note
+               for kind, table in vars(mapping).items()
+               if isinstance(table, dict) and kind != "parameter"
+               for old, new in table.items()
+               if old != new and (kind != "variable" or old in free)}
+    for hint in (None, *_UNICODE_HINTS):
+        texts = read_back(legal, hint)
+        if texts is not None:
+            return _Texts(texts, renamed, hint, True)
+    return _Texts(printed, {}, None, False)
 
 
 # ---------------------------------------------------------------------------

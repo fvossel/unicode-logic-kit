@@ -80,9 +80,6 @@ from .atp.protocol import BackendUnavailable
 # Map each --mode value to the MSFLParser constructor kwargs it selects. Every
 # entry here must be a legal (non-conflicting) combination on its own — see
 # MSFLParser's own mutual-exclusivity rules (module docstring / __init__).
-# Reused (read-only) by the subcommand dispatcher below: its keys double as
-# the set of dialect-hint names that :func:`~unicode_logic_kit.api.parse_any`
-# also accepts verbatim (see ``_dialect_hint_for_source``).
 _MODE_KWARGS = {
     "fol":          {},
     "msfol":        {"many_sorted": True},
@@ -185,10 +182,6 @@ def _run_legacy(argv) -> int:
 
 _SUBCOMMANDS = ("check", "equiv", "prove", "countermodel", "repair", "translate")
 
-# api.translate's logic labels that do not coincide with a parse_any dialect
-# hint of the same name (see _dialect_hint_for_source).
-_LOGIC_TO_DIALECT_HINT = {"team": "dependence"}
-
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     """Add the three flags shared by every subcommand (see module docstring)."""
@@ -211,7 +204,11 @@ def _parse_or_raise(text: str, dialect):
     unlike ``check``/``repair``, which treat a parse failure as their own
     diagnosis rather than a hard error (see module docstring).
     """
-    result = api.parse_any(text, hint=dialect)
+    return _parsed_or_raise(text, api.parse_any(text, hint=dialect))
+
+
+def _parsed_or_raise(text: str, result):
+    """The formula of a :class:`~unicode_logic_kit.api.ParseResult`, ``ValueError`` on failure."""
     if not result.ok:
         message = (result.errors[-1]["message"] if result.errors
                    else f"no parser accepted {text!r}")
@@ -423,40 +420,34 @@ def _cmd_repair(argv) -> int:
 
 # -- translate -------------------------------------------------------------- #
 
-def _dialect_hint_for_source(from_logic: str, explicit):
-    """Resolve the parse_any hint for translate's source term.
+def _print_translated(result) -> None:
+    """Print a translation as the pair it is: the image and, one line each, its side axioms.
 
-    An explicit ``--dialect`` always wins. Otherwise: a ``from_logic`` that
-    names one of the kit's own unicode modes IS its own parse_any hint
-    (``"modal"``, ``"fol"``, …); ``"team"`` (the comorphism registry's label
-    for dependence-logic sentences) maps to the ``"dependence"`` mode, since
-    the two use different names for the same surface grammar and, unlike
-    ``modal``/``fol``, auto-detection cannot disambiguate a dependence atom
-    ``=(x,y)`` from a plain FOL equality atom of the same shape. Any other
-    label (``"alc"`` is handled separately before this is called; ``"eso"``
-    has no surface syntax of its own) falls back to auto-detection.
+    The image alone answers another question, so the axioms are never left out. The formulas
+    are written as texts the other subcommands read back as the same formulas, with a line for
+    each symbol that needed another name (:func:`unicode_logic_kit.api._readable_texts`). A
+    term that is no formula (a DRS, a description-logic concept) has its own printer.
     """
-    if explicit is not None:
-        return explicit
-    if from_logic in _MODE_KWARGS:
-        return from_logic
-    return _LOGIC_TO_DIALECT_HINT.get(from_logic)
+    from .fol.nodes import Node
 
-
-def _render_translated(obj) -> str:
-    """Render a translation result for the human-readable summary.
-
-    Every default-registry target (``fol``, ``modal``, ``eso``) is a
-    :class:`~unicode_logic_kit.fol.nodes.Node` (``to_unicode_str``); ALC
-    :class:`~unicode_logic_kit.dl.concepts.Concept` only ever appears as a
-    SOURCE in the default registry, but ``to_unicode``/``str`` cover it too
-    should a future edge target ``alc``.
-    """
-    if hasattr(obj, "to_unicode_str"):
-        return obj.to_unicode_str()
-    if hasattr(obj, "to_unicode"):
-        return obj.to_unicode()
-    return str(obj)
+    terms = (result.result, *result.axioms)
+    texts = api._readable_texts([term for term in terms if isinstance(term, Node)])
+    written = iter(texts.texts)
+    lines = [next(written) if isinstance(term, Node)
+             else term.to_unicode() if hasattr(term, "to_unicode") else str(term)
+             for term in terms]
+    print("result: " + lines[0])
+    for line in lines[1:]:
+        print("axiom: " + line)
+    if result.axioms:
+        print("the result answers a question only together with the axiom(s): pass each as a "
+              "--premise")
+    for new, old in texts.renamed.items():
+        print(f"renamed: {new} stands for {old}")
+    if texts.dialect is not None:
+        print(f"read with: --dialect {texts.dialect}")
+    if not texts.reads_back:
+        print("this text is for display only, it does not read back as the formula: use --json")
 
 
 def _cmd_translate(argv) -> int:
@@ -466,7 +457,8 @@ def _cmd_translate(argv) -> int:
     parser.add_argument("formula", metavar="FORMULA")
     parser.add_argument(
         "--from", dest="from_logic", required=True, metavar="L1",
-        help="source logic label (e.g. 'fol', 'modal', 'alc', 'team')")
+        help="source logic label (e.g. 'fol', 'modal', 'qml', 'alc', 'drs', 'fuzzy', 'team'); "
+             "it also decides how FORMULA is read (api.parse_term)")
     parser.add_argument(
         "--to-logic", dest="to_logic", required=True, metavar="L2",
         help="target logic label (e.g. 'fol', 'modal', 'eso') — NOT --to, "
@@ -474,12 +466,9 @@ def _cmd_translate(argv) -> int:
     _add_common(parser)
     args = parser.parse_args(argv)
 
-    if args.from_logic == "alc":
-        from .dl.parser import parse_concept
-        term = parse_concept(args.formula)
-    else:
-        dialect = _dialect_hint_for_source(args.from_logic, args.dialect)
-        term = _parse_or_raise(args.formula, dialect)
+    # The source logic decides how the text is read, in the one place the MCP tool asks too.
+    term = _parsed_or_raise(
+        args.formula, api.parse_term(args.formula, args.from_logic, dialect=args.dialect))
 
     result = api.translate(term, args.from_logic, args.to_logic)
 
@@ -494,7 +483,7 @@ def _cmd_translate(argv) -> int:
         ])
         if result.note:
             print(f"note: {result.note}")
-        print("result: " + _render_translated(result.result))
+        _print_translated(result)
 
     return 0
 

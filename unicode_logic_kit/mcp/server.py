@@ -89,7 +89,12 @@ ProbLog-style queries under distribution semantics. Formulas are passed
 as plain text; results are structured JSON. In the unicode syntax a
 constant whose name is one letter, starts upper-case or holds a space or
 punctuation is written in single quotes ('k2', 'Alice', 'John Doe'), and
-every tool takes that text back as it gives it.
+every tool takes that text back as it gives it. A predicate or function has
+no quoted form, so a name the syntax cannot read (an OWL role hasChild) is
+renamed in the text and listed under "renamed", new name to old: use the new
+name in every further text about the same symbol. "read_with" beside a text
+names the dialect= it has to be passed with, and "reads_back": false marks a
+text that is for display only.
 
 Self-correction loop: every parse failure comes back as {"ok": false,
 "argument": ..., "errors": [...], "spec_topic": ...}. Call get_syntax_spec
@@ -369,14 +374,30 @@ def _normalize_converses(converses: List[dict]):
 # Tool implementations (plain functions; registered in create_server)
 # --------------------------------------------------------------------------
 
+def _with_text(node) -> dict:
+    """``{"unicode": text}`` of a formula that is handed back, plus what its reader must know.
+
+    The text is one that the other tools read as the same formula
+    (:func:`unicode_logic_kit.api._readable_texts`): ``renamed`` lists the symbols that have
+    another name in it, ``read_with`` the dialect to pass with it, and ``reads_back`` is
+    ``False`` for a formula that has no such text. In the usual case none of the three is there.
+    """
+    texts = api._readable_texts([node])
+    return {"unicode": texts.texts[0], **texts.notes()}
+
+
 @_answers_deep_input
 def parse_formula(text: str, dialect: Optional[str] = None) -> dict:
-    """Parse formula text (dialect auto-detected) to the kit's JSON AST."""
+    """Parse formula text (dialect auto-detected) to the kit's JSON AST.
+
+    ``unicode`` is the formula as text the other tools read; see ``translate`` for
+    ``renamed`` / ``read_with`` / ``reads_back`` beside it.
+    """
     parsed = api.parse_any(text, hint=dialect)
     result = parsed.to_dict()
     if parsed.ok:
         # The unicode rendering is what an LLM wants to read back.
-        result["unicode"] = parsed.formula.to_unicode_str()
+        result.update(_with_text(parsed.formula))
     else:
         result["argument"] = "text"
     return result
@@ -533,17 +554,6 @@ def repair_formula(text: str, dialect: Optional[str] = None,
 _TRANSLATE_OPTIONS = ("frame", "systems", "temporal_closure", "signature",
                       "mode", "bridges")
 
-#: Source logics whose text must NOT go through ``parse_any``'s classical-first
-#: mode ladder, because an earlier mode reads the same string as a DIFFERENT
-#: formula: 'P ⊕ Q' is classical Xor in the ``fol`` mode and a strong
-#: Łukasiewicz disjunction in the fuzzy ones, so a fuzzy term parsed by the
-#: ladder would be translated as the classical formula it is not. The dialects
-#: are tried in order and used only when the caller gave no ``dialect`` of
-#: their own; the two fuzzy modes are disjoint (``msfl`` accepts only SORTED
-#: quantifiers, ``fl`` only unsorted ones), hence both.
-_SOURCE_DIALECTS = {"fuzzy": ("fl", "msfl")}
-
-
 def _translate_options(frame, systems, temporal_closure, signature, mode,
                        bridges) -> dict:
     """The per-edge options that were actually given, shaped for the registry.
@@ -604,110 +614,45 @@ def _translate_options(frame, systems, temporal_closure, signature, mode,
     return options
 
 
-def _text_of(node) -> str:
-    """The unicode rendering of ``node``, in a form the OTHER tools can read.
+def _translated_texts(result) -> dict:
+    """The text half of ``translate``'s answer: ``unicode`` / ``box`` and ``axioms_unicode``.
 
-    Every tool here takes formula TEXT, so a translated formula and its side
-    axioms are only usable as premises if their text parses again, and as the
-    same formula. A constant always does: the printer writes it in single
-    quotes whenever its bare name would read as something else (``'a'``,
-    ``'k2'``, ``'Alice'``, ``'John Doe'``), so a constant of any name that has
-    a text reads back as itself. A name that is not a constant's is printed as
-    it is, and the text grammar can still refuse or misread it: the bound
-    variables the translations mint are legal names since 0.30.0, but a
-    variable the CALLER names ``hasChild`` is a binder the grammar refuses (a
-    binder is one letter and digits), and a predicate that starts lower-case
-    (an OWL-style role ``hasChild(x, y)``) reads as a function application,
-    which is no formula. Rendered as it is, the result can look right and
-    ``prove`` rejects it. So the node is rendered as the kit prints it and,
-    failing that, with its bound variables alpha-renamed to ``q0``, ``q1``, …
-    — a renaming that changes no meaning, and the one thing that mends the
-    first case — and the first spelling that reads back as EXACTLY the same
-    formula wins. Failing both, the first that parses at all (a FREE variable
-    named like a constant, ``hasChild``, reads back as that constant, and
-    alpha-renaming leaves a free name alone), and failing that the plain
-    printing; the ``result`` / ``axioms`` ASTs next to it stay the authority.
-    A rendering that already reads back is left exactly as the kit prints it.
-
-    Raises:
-        ValueError: ``node`` holds a constant that has no text (an empty name,
-            or a name with a control character): the printer refuses it by
-            name, and ``translate`` answers that as a structured error.
+    The formulas of one answer (the image and its side axioms) speak about the same symbols,
+    so they are written together: a symbol that has to be renamed has one new name in all of
+    them. A term that is no formula is written by its own printer (a DRS as its box), and an
+    axiom without a text form is its ``repr``, as in ``to_dict``.
     """
-    from ..eval.canonical import _alpha_normalize
+    from ..fol.nodes import Node
 
-    spellings = (node, _alpha_normalize(node))
-    texts = [spelling.to_unicode_str() for spelling in spellings]
-    readings: dict = {}
+    formulas = [term for term in (result.result, *result.axioms) if isinstance(term, Node)]
+    texts = api._readable_texts(formulas)
+    written = iter(texts.texts)
 
-    def reads(i: int, exact: bool) -> bool:
-        if i not in readings:
-            readings[i] = api.parse_any(texts[i])
-        reading = readings[i]
-        return reading.ok and (not exact or reading.formula == spellings[i])
+    def text_of(term) -> Optional[str]:
+        if isinstance(term, Node):
+            return next(written)
+        return term.to_unicode() if hasattr(term, "to_unicode") else None      # a dl.Concept
 
-    for exact in (True, False):
-        for i in range(len(spellings)):
-            if reads(i, exact):
-                return texts[i]
-    return texts[0]
-
-
-def _text_of_term(value) -> Optional[str]:
-    """``unicode`` text for a Node or a DL concept, else ``None``."""
-    if hasattr(value, "to_unicode_str"):
-        return _text_of(value)
-    if hasattr(value, "to_unicode"):               # dl.Concept spelling
-        return value.to_unicode()
-    return None
+    out: dict = {}
+    text = text_of(result.result)
+    if text is not None:
+        out["unicode"] = text
+    elif hasattr(result.result, "to_box_notation"):               # drt.DRS
+        out["box"] = result.result.to_box_notation()
+    # Parallel to ``axioms``: same length, same order.
+    out["axioms_unicode"] = [text_of(a) or repr(a) for a in result.axioms]
+    return {**out, **texts.notes()}
 
 
 def _parse_term(term: str, from_logic: str, dialect: Optional[str]):
-    """``(payload, None)`` or ``(None, error_dict)`` for the source logic's
-    own term type (see :func:`translate` for the list)."""
-    if from_logic == "casl":
-        return term, None
-    if from_logic == "alc":
-        from ..dl import ConceptSyntaxError, parse_concept
-
-        try:
-            return parse_concept(term), None
-        except ConceptSyntaxError as exc:
-            return None, {"ok": False, "argument": "term",
-                          "errors": [{"dialect": "alc", "message": str(exc)}]}
-    if from_logic == "drs":
-        from .. import drt
-
-        try:
-            return drt.parse_drs(term), None
-        except (drt.DRSSyntaxError, ValueError) as exc:
-            return None, {"ok": False, "argument": "term",
-                          "errors": [{"dialect": "drs_box",
-                                      "message": str(exc)}]}
-    hints = (dialect,) if dialect else _SOURCE_DIALECTS.get(from_logic, (None,))
-    failures: list = []
-    for hint in hints:
-        node, err = _parse(term, hint, argument="term")
-        if err is None:
-            return node, None
-        failures.append(err)
-    err = failures[0]
-    if len(failures) > 1:            # keep every attempted dialect's diagnosis
-        errors = [e for failure in failures for e in failure["errors"]]
-        err = {"ok": False, "argument": "term", "errors": errors,
-               "spec_topic": _spec_topic_for(errors)}
-    if from_logic == "qml" and dialect is None:
-        # Quantified modal logic over SORTED quantifiers ('□∀x:Human …') is
-        # something the qml edge translates, but no single parse_any mode
-        # reads modal operators and sorts together — so only after the whole
-        # ladder has failed, and only for this source logic, try that one
-        # combination. A failure keeps the ladder's diagnostics.
-        from ..fol.msflparser import MSFLParser
-
-        try:
-            return MSFLParser(many_sorted=True, modal=True).parse(term), None
-        except Exception:                         # noqa: BLE001 - parser errors
-            pass
+    """``(payload, None)`` or ``(None, error_dict)`` for the source logic's own term type
+    (:func:`unicode_logic_kit.api.parse_term` decides how a text of that logic is read)."""
+    parsed = api.parse_term(term, from_logic, dialect=dialect)
+    if parsed.ok:
+        return parsed.formula, None
+    err = {"ok": False, "argument": "term", "errors": list(parsed.errors)}
+    if from_logic not in ("alc", "drs"):
+        err["spec_topic"] = _spec_topic_for(err["errors"])
     return None, err
 
 
@@ -754,13 +699,23 @@ def translate(term: str, from_logic: str, to_logic: str,
     terms are discourse-representation boxes in the compact box notation
     (``[x | Farmer(x), Runs(x)]``, as ``drs_to_fol`` takes); ``"fuzzy"`` terms
     are read in the Łukasiewicz dialect (so ``⊕`` is the strong disjunction,
-    not Xor); every other source logic parses the term as a formula via
-    ``parse_any`` (``"qml"`` additionally reads sorted quantifiers under
-    modal operators). Node/Concept results gain a ``"unicode"`` rendering; a
-    DRS result gains ``"box"``, its box notation. Bound variables the
-    translations name in a way the text grammar rejects are renamed ``q0``,
-    ``q1``, … in the text renderings only, so every text here can be passed
-    back to the other tools.
+    not Xor) and ``"team"`` terms in the dependence dialect (so ``=(x, y)`` is
+    a dependence atom, not an equality); every other source logic parses the
+    term as a formula via ``parse_any`` (``"modal"`` and ``"qml"`` additionally
+    read sorted quantifiers and constants under modal operators). Node/Concept
+    results gain a ``"unicode"`` rendering; a DRS result gains ``"box"``, its
+    box notation.
+
+    Every text here can be passed back to the other tools and is read as the
+    formula of the AST beside it. A bound variable whose name the text grammar
+    rejects is written ``q0``, ``q1``, …. A SYMBOL whose name it cannot read as
+    what it is (the role ``hasChild``, a lower-case concept name, which a modal
+    formula would read as a nominal) gets a readable name in ``unicode`` and
+    ``axioms_unicode``, and ``renamed`` maps that name to the one in the ASTs:
+    ``{"HasChild": "hasChild"}``. Write further formulas about the symbol with the
+    new name. ``read_with`` (rare) is the ``dialect`` to pass with the texts, and
+    ``reads_back: false`` (rarer) says that no text of the formula reads back:
+    it is for display, use the AST.
 
     Options are forwarded to the edges on the path that declare them and
     omitted ones keep the edge's default: ``frame`` (modal system, default
@@ -790,16 +745,7 @@ def translate(term: str, from_logic: str, to_logic: str,
     except (ValueError, TypeError, NotImplementedError) as exc:
         return _error(exc)
     try:
-        rendered = result.to_dict()
-        text = _text_of_term(result.result)
-        if text is not None:
-            rendered["unicode"] = text
-        elif hasattr(result.result, "to_box_notation"):           # drt.DRS
-            rendered["box"] = result.result.to_box_notation()
-        # Parallel to ``axioms`` (same length, same order); an axiom with no text
-        # form falls back to the repr that ``to_dict`` already gave it.
-        rendered["axioms_unicode"] = [_text_of_term(a) or repr(a)
-                                      for a in result.axioms]
+        rendered = {**result.to_dict(), **_translated_texts(result)}
     except (ValueError, NotImplementedError) as exc:
         # A result with no faithful text (a concept whose name reads back as another
         # concept, see ``Concept.to_unicode``) is a refusal, not a crash.
@@ -860,6 +806,9 @@ def normalize(text: str, form: str = "nnf",
     terms). The ``semantics`` key states which of those relations the result
     bears to the input, and ``is_horn`` reports whether the input's clausal
     form is Horn (``None`` where that computation is not applicable).
+    ``unicode`` is a text the other tools read as ``formula``; an introduced
+    atom whose name they could not read is renamed in it, see ``translate`` for
+    ``renamed`` / ``read_with`` / ``reads_back``.
     """
     from ..fol import normalforms
     from ..eval import canonicalize as _canonicalize
@@ -879,15 +828,18 @@ def normalize(text: str, form: str = "nnf",
             f"normalize: unknown form {form!r} (one of {sorted(transforms)})"))
     try:
         result = transforms[form](node)
+        written = _with_text(result)
     except (ValueError, TypeError, NotImplementedError) as exc:
         return _error(exc)
     try:
         horn = normalforms.is_horn(node)
+    except RecursionError:               # asked again where there is room for it
+        raise
     except Exception:
         horn = None                      # presentational extra, never fatal
     return {"ok": True, "form": form,
             "semantics": _NORMALIZE_SEMANTICS[form],
-            "unicode": result.to_unicode_str(),
+            **written,
             "formula": result.to_dict(),
             "is_horn": horn}
 
@@ -916,7 +868,9 @@ def render(text: str, to: str = "tptp",
     the LaTeX text of such a formula does not read back as that constant
     (``P(k2)`` is the variable ``k2``), and the LaTeX reader refuses a quote:
     pass the ``unicode`` text on. A target that cannot spell a name (TPTP and
-    Prover9 for ``John Doe``) refuses it as a structured error.
+    Prover9 for ``John Doe``) refuses it as a structured error. A predicate
+    whose name the ``unicode`` syntax cannot read is renamed there, with the same
+    ``renamed`` / ``read_with`` / ``reads_back`` notes as in ``translate``.
 
     ``tptp`` also refuses a formula in which two DISTINCT names of one kind
     would be written as the same TPTP word (the constants ``θ`` and ``theta``,
@@ -930,9 +884,11 @@ def render(text: str, to: str = "tptp",
     node, err = _parse(text, dialect)
     if err is not None:
         return err
+    notes: dict = {}
     try:
         if to == "unicode":
-            rendered = node.to_unicode_str()
+            texts = api._readable_texts([node])
+            rendered, notes = texts.texts[0], texts.notes()
         elif to == "tptp":
             rendered = node.to_tptp()
         elif to == "prover9":
@@ -956,7 +912,7 @@ def render(text: str, to: str = "tptp",
                 f"'json', 'latex', 'prover9', 'smtlib', 'tptp', 'unicode'])"))
     except (ValueError, TypeError, NotImplementedError) as exc:
         return _error(exc)
-    return {"ok": True, "to": to, "rendered": rendered}
+    return {"ok": True, "to": to, "rendered": rendered, **notes}
 
 
 @_answers_deep_input
@@ -1266,7 +1222,9 @@ def drs_to_fol(text: str, format: str = "box",
 
     ``format="box"`` parses the compact box notation
     (``[x, y | Farmer(x), Donkey(y), Owns(x, y)] -> [ | Beats(x, y)]``),
-    ``format="sbn"`` the documented Parallel-Meaning-Bank SBN subset.
+    ``format="sbn"`` the documented Parallel-Meaning-Bank SBN subset (the
+    answer then has ``sbn_names``: which predicate and constant each SBN token
+    became, ``{"predicates": {"farmer.n.01": "FarmerN01"}, "constants": {}}``).
     ``resolve_pronouns=True`` runs accessibility-respecting anaphora
     resolution first (PRONOUN-marked referents; ambiguity/no-candidate
     failures surface as structured errors) and reports each resolution.
@@ -1275,15 +1233,16 @@ def drs_to_fol(text: str, format: str = "box",
     """
     from .. import drt
 
+    names = None
     if format == "box":
-        parse, error_type = drt.parse_drs, drt.DRSSyntaxError
+        read, error_type = (lambda: (drt.parse_drs(text), None)), drt.DRSSyntaxError
     elif format == "sbn":
-        parse, error_type = drt.parse_sbn, drt.SBNSyntaxError
+        read, error_type = (lambda: drt.parse_sbn(text)), drt.SBNSyntaxError
     else:
         return _error(ValueError(
             f"drs_to_fol: unknown format {format!r} (one of ['box', 'sbn'])"))
     try:
-        box = parse(text)
+        box, names = read()
     except (error_type, ValueError) as exc:
         return {"ok": False, "argument": "text",
                 "errors": [{"dialect": f"drs_{format}", "message": str(exc)}]}
@@ -1298,10 +1257,11 @@ def drs_to_fol(text: str, format: str = "box",
         resolutions = [r.to_dict() for r in report.resolutions]
     try:
         node = drt.drs_to_fol(box)
+        result = {"ok": True, **_with_text(node), "formula": node.to_dict()}
     except (ValueError, NotImplementedError) as exc:
         return _error(exc)
-    result = {"ok": True, "unicode": node.to_unicode_str(),
-              "formula": node.to_dict()}
+    if names is not None:
+        result["sbn_names"] = names.to_dict()
     if resolutions is not None:
         result["resolutions"] = resolutions
     return result
