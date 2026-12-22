@@ -1839,6 +1839,7 @@ def to_thf_modal(formula: Node, mode: str = "constant", frame: str = "K") -> str
     lines += _thf_signature(formula, names)
     lines.append(_THF_DEFS)
     if _has_identity(formula):
+        lines.append("thf(meq_decl, type, ( meq : ( $i > $i > mu > $o ) )).")
         lines.append(_THF_RIGID_EQ_DEF)
     lines.append("thf(nonempty_dom, axiom, ( ! [W: mu] : ? [X: $i] : ( existsAt @ X @ W ) )).")
     lines += frame_axioms

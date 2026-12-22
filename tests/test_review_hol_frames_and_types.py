@@ -20,6 +20,8 @@ from unicode_logic_kit.fol.nodes import (
     Until, Variable, Would,
 )
 from unicode_logic_kit.hol import to_thf_fol, to_thf_free
+from unicode_logic_kit.fol.qml import to_thf_modal
+from unicode_logic_kit.hol.intuitionistic import to_thf_intuitionistic
 from unicode_logic_kit.hol.ho_modal import to_isabelle_ho_modal, to_thf_ho_modal
 from unicode_logic_kit.hol.isabelle_conditional import to_thf_conditional
 from unicode_logic_kit.hol.isabelle_modal import isabelle_modal_theory, modal_axiom_names
@@ -132,6 +134,9 @@ PROBLEMS = {
     "modal, varying": lambda: to_thf_modal_full(Quantifier("∀", x, Box(Atom("P", (x,)))), mode="varying"),
     "modal, identity": lambda: to_thf_modal_full(IDENTITY),
     "modal, Löb": lambda: to_thf_modal_full(Box(p), frame="GL"),
+    "first-order modal": lambda: to_thf_modal(Quantifier("∀", x, Box(Atom("P", (x,)))), mode="varying"),
+    "first-order modal, identity": lambda: to_thf_modal(IDENTITY),
+    "intuitionistic": lambda: to_thf_intuitionistic(Implies(p, Or(p, q))),
     "third-order modal": lambda: to_thf_ho_modal(FAMILIES, frame="S4", systems={"epistemic": "S5"}),
     "third-order modal, identity": lambda: to_thf_ho_modal(IDENTITY),
 }
@@ -175,7 +180,8 @@ def _wsl_vampire_ok() -> bool:
 
 
 @pytest.mark.skipif(not _wsl_vampire_ok(), reason="no Vampire reachable via 'wsl vampire'")
-@pytest.mark.parametrize("problem", ["modal", "modal, varying", "modal, identity", "modal, Löb"])
+@pytest.mark.parametrize("problem", ["modal", "modal, varying", "modal, identity", "modal, Löb",
+                                     "first-order modal", "first-order modal, identity", "intuitionistic"])
 def test_vampire_reads_the_modal_problems(problem):
     # Reading only, in one second. Without the types Vampire answers "User error: Cannot create equality
     # between terms of different types" at the first definition.

@@ -12,6 +12,7 @@ from unicode_logic_kit.fol.lambda_tools import (
     beta_reduce_step, eliminate_lambdas, has_lambdas, reduce_trace,
 )
 from unicode_logic_kit.fol.nodes import (
+    beta_reduce,
     And, Application, At, Atom, Box, Constant, Contrast, Count, Diamond, Function, Knows, Lambda,
     LambdaVar, Nominal, Not, Number, Quantifier, SecondOrderQuantifier, Until, Variable,
 )
@@ -122,6 +123,24 @@ HUMAN = Constant("human")          # lower-case: an individual, not the predicat
 def test_an_individual_used_as_a_predicate_is_refused(term):
     with pytest.raises(ValueError, match="stands where a formula is expected"):
         eliminate_lambdas(term)
+
+
+def test_a_bare_name_is_a_nominal_in_a_modal_formula_only():
+    """(λi. ◇i ∧ P(i))(home) says that a world named home is reachable: ◇home. Without a modal
+    operator the name can only be an individual, and home ∧ P(home) is no formula."""
+    i = LambdaVar("i")
+    home = Constant("home")
+    assert eliminate_lambdas(applied(And(Diamond(i), Atom("P", [i])), home, i)) == And(
+        Diamond(Nominal("home")), Atom("P", [home]))
+    with pytest.raises(ValueError, match="'home' denotes an individual"):
+        eliminate_lambdas(applied(And(i, Atom("P", [i])), home, i))
+
+
+def test_one_step_reads_the_name_as_the_full_reduction_does():
+    i = LambdaVar("i")
+    term = Diamond(applied(i, Constant("home"), i))
+    assert reduce_trace(term) == [term, Diamond(Nominal("home"))]
+    assert beta_reduce(term) == Diamond(Nominal("home"))
 
 
 def test_an_applied_function_is_folded_where_a_term_stands():

@@ -67,6 +67,13 @@ def test_a_no_stands_and_says_which_sizes_were_left_out():
     assert (result["predicted"], result["skipped_sizes"]) == ("no", [3])
 
 
+def test_a_search_without_any_size_is_refused():
+    # One element has 4 interpretations of the short context.
+    with pytest.raises(ValueError, match="no domain size was searched"):
+        logicbench.solve_example(non_monotonic("short", "Is tom a cat?"),
+                                 translate=TRANSLATION.get, max_candidates=3)
+
+
 def test_a_yes_over_all_sizes_is_given():
     result = logicbench.solve_example(non_monotonic("short", "Is tom a cat?"),
                                       translate=TRANSLATION.get, max_size=3)
