@@ -52,8 +52,8 @@ exit 1). For every other subcommand, a formula that :func:`api.parse_any`
 cannot parse, an unknown/unavailable backend
 (:class:`~unicode_logic_kit.atp.protocol.BackendUnavailable`), an unsupported
 translation fragment (``NotImplementedError``), or a bad ``--signature``
-JSON file all print one clean message to stderr and exit 3 — never a Python
-traceback. The legacy path treats a rendering that refuses its formula the same
+file (no JSON, or JSON that is no object) all print one clean message to stderr and
+exit 3 — never a Python traceback. The legacy path treats a rendering that refuses its formula the same
 way (see above).
 
 **The MCP server** — ``mcp`` as ``argv[0]`` starts the Model Context Protocol
@@ -220,9 +220,17 @@ def _parse_or_raise(text: str, dialect):
 
 
 def _load_json_file(path: str) -> dict:
-    """Load a JSON object from ``path`` (used for ``--signature`` files)."""
+    """Load a JSON object from ``path`` (used for ``--signature`` files).
+
+    ``ValueError`` for a file that is no JSON (the decoder's own) and for JSON that is no
+    object: what is wrong with the file is said here, where the file is read, and reaches the
+    one place that reports an input error (:func:`_run_subcommand`).
+    """
     with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+        loaded = json.load(fh)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path}: expected a JSON object, got {type(loaded).__name__}")
+    return loaded
 
 
 def _print_kv(pairs) -> None:

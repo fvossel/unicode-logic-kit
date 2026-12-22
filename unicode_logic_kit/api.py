@@ -376,7 +376,9 @@ class CheckResult:
     ``signature_errors`` entries are dicts with ``kind`` ∈
     ``{"unknown_predicate", "unknown_function", "unknown_constant",
     "wrong_arity"}`` plus ``symbol`` and, where applicable,
-    ``expected``/``seen`` and a ``suggestion`` (closest signature symbol).
+    ``expected``/``seen`` and a ``suggestion`` (closest signature symbol). An
+    entry of kind ``"sort_mismatch"`` (a signature that declares sorts) has a
+    ``message`` that names the symbol, the sort it declares and the sort it got.
     """
 
     ok: bool
@@ -463,6 +465,33 @@ def _signature_errors(report, signature: dict) -> Tuple[dict, ...]:
                     "suggestion": _closest(name, known),
                 })
     return tuple(errors)
+
+
+def _sort_mismatches(signature, formula: Node) -> Tuple[dict, ...]:
+    """What ``signature`` (a ``Signature``) finds wrong with the SORTS of ``formula``.
+
+    ``Signature.validate`` reports undeclared symbols, wrong arities and sorts in one list
+    of sentences, and the first two kinds are :func:`_signature_errors`' business. The
+    sorts are what is left of the list when the same signature without its sorts has
+    reported: the sentences quote names of the caller's, so no word in them tells the kinds
+    apart.
+    """
+    from collections import Counter
+    from dataclasses import replace as _replace
+
+    unsorted = type(signature)(
+        predicates={name: _replace(d, arg_sorts=None) for name, d in signature.predicates.items()},
+        functions={name: _replace(d, arg_sorts=None, result_sort=None)
+                   for name, d in signature.functions.items()},
+        constants={name: _replace(d, sort=None) for name, d in signature.constants.items()})
+    other = Counter(unsorted.validate(formula))
+    mismatches = []
+    for message in signature.validate(formula):
+        if other[message]:
+            other[message] -= 1
+        else:
+            mismatches.append({"kind": "sort_mismatch", "message": message, "suggestion": None})
+    return tuple(mismatches)
 
 
 def _declares_sorts(signature) -> bool:
@@ -620,14 +649,10 @@ def check(formula: Union[Node, str], *, signature=None,
         sig_errors = _signature_errors(report, signature) if signature else ()
         if signature_object is not None:
             # The Signature's own validate() covers what the projection cannot:
-            # declared argument/result/constant SORTS. Only its sort messages
-            # are added (the undeclared/arity classes are already reported
-            # above with richer, did-you-mean-carrying dicts).
-            sort_errors = tuple(
-                {"kind": "sort_mismatch", "message": message, "suggestion": None}
-                for message in signature_object.validate(formula)
-                if "sort" in message)
-            sig_errors = tuple(sig_errors) + sort_errors
+            # declared argument/result/constant SORTS. Only those are added (the
+            # undeclared/arity classes are already reported above with richer,
+            # did-you-mean-carrying dicts).
+            sig_errors = tuple(sig_errors) + _sort_mismatches(signature_object, formula)
         ok = (report.is_closed and report.arity_consistent
               and not report.has_lambdas and not sig_errors)
         return CheckResult(
@@ -1241,6 +1266,12 @@ def _suggest(parse_result: Optional[ParseResult],
         return "Eliminate the lambda residue (beta-reduce before finalising)."
     if check_result.signature_errors:
         e = check_result.signature_errors[0]
+        if e["kind"] == "sort_mismatch":
+            return f"sort mismatch: {e['message']}."
+        if e["kind"] == "wrong_arity":
+            declared = " or ".join(str(arity) for arity in e["expected"])
+            return (f"wrong arity: {e['symbol']} is used with {e['seen']} argument(s), "
+                    f"the signature declares {declared}.")
         base = f"{e['kind'].replace('_', ' ')}: {e['symbol']}"
         if e.get("suggestion"):
             return f"{base} — did you mean {e['suggestion']!r}?"
