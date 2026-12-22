@@ -563,7 +563,9 @@ to_asp(FiniteDomainProblem((Atom("Bird", [x]),), size=2))
 ### Options
 
 `decide(formula, premises=(), timeout=10000, **options)` — `timeout` is
-milliseconds across the *whole* search, not per size. Backend-specific
+milliseconds across the *whole* search, not per size, and covers the grounding
+too: a program whose grounding is large (the domain size to the power of the
+variables of a rule) runs in a child process that ends at the limit. Backend-specific
 options: `max_size` (default `6`) — the largest domain size tried;
 `all_different` (default `False`) — every declared constant must denote a
 distinct individual; `verify` (default `True`) — set `False` only to measure
@@ -573,7 +575,10 @@ countermodel is still marked as such in `Verdict.detail`, never silently).
 ## `MinizincBackend`
 
 Same contract, same shared `atp.finite_domain` layer, a CP solver instead of
-ASP. Dependency: a separate **MiniZinc ≥ 2.6 installation**, discovered via
+ASP. The two read a problem alike: a domain individual is an opaque element, so
+`<`, `>`, `≤` and `≥` between individuals are relations the countermodel chooses
+(`∀x ¬(x < x)` is refuted by one element with `0 < 0`), and they are numeric only
+between counts and their bounds. Dependency: a separate **MiniZinc ≥ 2.6 installation**, discovered via
 `$UFK_MINIZINC` then `PATH` — the same convention `Prover9Backend` and
 `VampireBackend` already use for their own external binaries. `pip install
 unicode-logic-kit[cp]` installs the *Python* `minizinc` package, which this
