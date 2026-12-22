@@ -52,6 +52,7 @@ from typing import (
     Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union,
 )
 
+from ..fol._prolog_builtins import is_prolog_builtin
 from ..semantics.structures import FiniteStructure
 
 __all__ = [
@@ -77,6 +78,10 @@ _PROLOG_ATOM_RE = re.compile(r"[a-z][A-Za-z0-9_]*")
 _INDIVIDUAL_TAIL_RE = re.compile(r"[A-Za-z0-9_]+")
 
 Key = Tuple[str, int]
+
+#: The predicates the examples file itself is written with (``pos(target(e)).``). It is
+#: loaded next to the background knowledge, so a fact of that name would be an example.
+_EXAMPLE_PREDICATES = frozenset({("pos", 1), ("neg", 1)})
 
 
 class IlpEncodingError(ValueError):
@@ -115,6 +120,21 @@ def to_prolog_atom(name: str) -> str:
             "Rename it — quoting would hide the problem until the learner's "
             "output came back unparseable.")
     return folded
+
+
+def _why_taken(atom: str, arity: int, target_atom: Optional[str] = None) -> Optional[str]:
+    """Why a predicate of the task cannot be written ``atom/arity``, because something else
+    in the program has that name already; ``None`` when it is free. ``target_atom`` is given
+    for a body predicate, which must not be the predicate to be learned either."""
+    if (atom, arity) == (target_atom, 1):
+        return ("is the target predicate: a relation on examples and one on individuals "
+                "would be one predicate, and the learned clauses would add to its facts")
+    if (atom, arity) in _EXAMPLE_PREDICATES:
+        return "is the predicate the examples themselves are written with"
+    if is_prolog_builtin(atom, arity):
+        return ("is a predicate Prolog itself defines: it accepts no facts for it, and a goal "
+                "asks the built-in")
+    return None
 
 
 @dataclass(frozen=True)
@@ -184,8 +204,17 @@ class IlpTask:
         max_computed_tuples: refuse to materialise a computed predicate whose
             enumeration would cost more than this many calls.
 
+    All predicates of the task are written into one Prolog program, so they share one
+    namespace of (name, arity) pairs with each other and with Prolog's own: the target, the
+    membership predicate, ``pos/1`` and ``neg/1`` of the examples file, the body
+    predicates, and the built-ins (``atom/1``, ``integer/1``, ...), for which a program can
+    state no facts.
+
     Raises:
-        IlpEncodingError: any of the above is violated, or two
+        IlpEncodingError: any of the above is violated, two predicates of the task would
+            be one Prolog predicate, or one would be a predicate Prolog itself defines
+            (an INFERRED body predicate of that kind is left out instead, see
+            :attr:`excluded_predicates`), or two
             ``(example, individual)`` pairs would produce the same Prolog
             constant.
     """
@@ -214,8 +243,15 @@ class IlpTask:
                 "single string — a string is iterable, so it would become one "
                 "bias line per character")
         object.__setattr__(self, "extra_bias", tuple(self.extra_bias))
-        to_prolog_atom(self.target)
+        target_atom = to_prolog_atom(self.target)
         membership_atom = to_prolog_atom(self.membership)
+        for role, name, atom, arity in (("target", self.target, target_atom, 1),
+                                        ("membership", self.membership, membership_atom, 2)):
+            why = _why_taken(atom, arity)
+            if why is not None:
+                raise IlpEncodingError(
+                    f"IlpTask: the {role} predicate {name!r} would be written "
+                    f"{atom}/{arity}, which {why}. Rename it.")
 
         if not self.examples:
             raise IlpEncodingError("IlpTask: no examples")
@@ -252,7 +288,7 @@ class IlpTask:
                 f"{self.max_computed_tuples!r}")
 
         if self.body_predicates is None:
-            inferred, excluded = self._infer_vocabulary(membership_atom)
+            inferred, excluded = self._infer_vocabulary(target_atom, membership_atom)
             object.__setattr__(self, "body_predicates", inferred)
             object.__setattr__(self, "excluded_predicates", excluded)
         else:
@@ -292,6 +328,11 @@ class IlpTask:
                     f"predicate {membership_atom!r}. The example argument "
                     "must sit on exactly one predicate; rename either the "
                     "structure's symbol or membership=.")
+            why = _why_taken(atom, arity, target_atom)
+            if why is not None:
+                raise IlpEncodingError(
+                    f"IlpTask: body predicate {name}/{arity} would be written "
+                    f"{atom}/{arity}, which {why}. Rename the structure's symbol.")
             if not any(e.structure.interprets(name, arity)
                        for e in self.examples):
                 raise IlpEncodingError(
@@ -303,7 +344,7 @@ class IlpTask:
 
     # -- vocabulary ---------------------------------------------------------
 
-    def _infer_vocabulary(self, membership_atom: str
+    def _infer_vocabulary(self, target_atom: str, membership_atom: str
                           ) -> Tuple[Tuple[Key, ...], Tuple[Tuple[Key, str], ...]]:
         """Every symbol the structures interpret, minus the ones that cannot
         be encoded soundly — each recorded with its reason rather than
@@ -326,6 +367,10 @@ class IlpTask:
             if atom == membership_atom:
                 excluded.append(((name, arity),
                                  "collides with the membership predicate"))
+                continue
+            why = _why_taken(atom, arity, target_atom)
+            if why is not None:
+                excluded.append(((name, arity), f"{atom}/{arity} {why}"))
                 continue
             keep.append((name, arity))
         return tuple(keep), tuple(excluded)
