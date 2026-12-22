@@ -385,7 +385,7 @@ did2                             # → False   (already in beta-normal form)
 
 ### Lambda elimination and reduction trace
 
-`eliminate_lambdas()` beta-eta-normalises a term **and** verifies the result is lambda-free, so it can be fed to the exporters or the normal-form functions (which otherwise reject lambda nodes). A term that is stuck or only partially applied (no further redex but lambdas remain) raises `ValueError`. `reduce_trace()` returns the step-by-step reduction sequence, and `has_lambdas()` tests for residual lambda nodes.
+`eliminate_lambdas()` beta-eta-normalises a term **and** verifies the result is lambda-free, so it can be fed to the exporters or the normal-form functions (which otherwise reject lambda nodes). A term that is stuck or only partially applied (no further redex but lambdas remain) raises `ValueError`, and so does one that puts an individual where a formula belongs: `(λP. ¬P(x))(human)` applies the constant `human` as if it were the predicate `Human`. `reduce_trace()` returns the step-by-step reduction sequence, and `has_lambdas()` tests for residual lambda nodes.
 
 ```python
 from unicode_logic_kit import MSFLParser, eliminate_lambdas, reduce_trace, has_lambdas
