@@ -51,7 +51,7 @@ def test_battery_proof_with_axioms_uses_them():
 def test_battery_proof_without_axioms_has_no_using():
     proof = R._battery_proof([], ("blast", "auto"))
     assert "using" not in proof
-    assert proof.strip() == "by (blast | auto)"
+    assert proof.strip() == "by ((blast; fail) | (auto; fail))"
 
 
 def test_battery_proof_smt_wrapped():
@@ -91,7 +91,7 @@ def test_battery_proof_splices_into_loadable_theory_shape():
                                 theory_name="Goal_x", proof=proof)
     assert "lemma modal_goal:" in thy
     assert "using r_refl" in thy
-    assert "by (blast | metis r_refl)" in thy
+    assert "by ((blast; fail) | (metis r_refl; fail))" in thy
     assert "\n  oops\n" not in thy           # override replaced the oops preset
     assert thy.rstrip().endswith("end")
 
@@ -238,3 +238,22 @@ def test_isabelle_backend_decides_fol_with_native_equality(monkeypatch):
     assert calls == [{"native_equality": True, "card": "1-2", "prove_timeout": 10, "refute_timeout": 10}]
     with pytest.raises(ValueError, match="native_equality=False"):
         backend.decide(Quantifier("∀", x, Atom("=", [x, x])), native_equality=False)
+
+
+def test_a_battery_counts_a_method_only_when_it_leaves_no_subgoal():
+    # auto succeeds on a goal it merely rewrites, and "auto | metis" then never tries metis.
+    from unicode_logic_kit.hol._isabelle_proofs import battery, nitpick
+    assert battery(("auto", "metis r")) == "by ((auto; fail) | (metis r; fail))"
+    # without user_axioms Nitpick calls a counter-model quasi genuine when it left an axiom out
+    assert nitpick("i", "1-4", 30.0) == (
+        "nitpick[card i = 1-4, timeout = 30, user_axioms = true, expect = genuine]\n  oops")
+
+
+def test_every_isabelle_route_asks_with_the_shared_texts():
+    from pathlib import Path
+    import unicode_logic_kit.hol as hol
+    for path in Path(hol.__file__).parent.rglob("*.py"):
+        if path.name != "_isabelle_proofs.py":
+            code = path.read_text(encoding="utf-8")
+            assert "nitpick[card" not in code, path
+            assert '" | ".join(methods' not in code and '" | ".join(alts' not in code, path

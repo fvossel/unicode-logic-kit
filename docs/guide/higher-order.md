@@ -725,8 +725,8 @@ On a machine *with* Isabelle, `available` is `True` and `install` is a populated
 
 `isabelle_decide_modal(φ, *, frame="K", mode="constant", …)` decides validity (for the chosen `frame` / `mode`) in three steps, read off the build's exit code:
 
-1. **Prove** — emit the lemma with a proof battery that brings the frame/domain axioms into scope (`using <axioms> by (blast | force | fastforce | auto | meson … | metis …)`; the method list is `DEFAULT_METHODS`, overridable via `methods=`). A successful `isabelle build` ⇒ **VALID**.
-2. **Refute** — otherwise emit `nitpick[expect = genuine]`, whose build succeeds **iff** Isabelle finds a genuine finite counter-model ⇒ **INVALID**.
+1. **Prove** — emit the lemma with a proof battery that brings the frame/domain axioms into scope (`using <axioms> by ((blast; fail) | (force; fail) | …)`: `blast`, `force`, `fastforce`, `auto`, `meson`, `metis`, the first that leaves no subgoal; the method list is `DEFAULT_METHODS`, overridable via `methods=`). A successful `isabelle build` ⇒ **VALID**.
+2. **Refute** — otherwise emit `nitpick[user_axioms = true, expect = genuine]`, whose build succeeds **iff** Isabelle finds a genuine finite counter-model ⇒ **INVALID**.
 3. Otherwise ⇒ **UNKNOWN** (expected — first-order modal logic is undecidable).
 
 This is **sound** (Isabelle's kernel certifies the proof; nitpick reports only *genuine* counter-models) and necessarily **incomplete**; `UNKNOWN` is a real outcome, not a failure. The verdict is validated *differentially* against an independent brute-force Kripke oracle (`satisfies_modal`) across K/T/S4/S5 in the test suite.

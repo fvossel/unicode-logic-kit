@@ -76,7 +76,7 @@ class TestTheory:
         # verit. Pin the order.
         assert DEFAULT_METHODS[0] == "smt (verit)"
         assert battery_proof().splitlines()[-1].lstrip().startswith(
-            "by (smt (verit)")
+            "by ((smt (verit); fail)")
 
     def test_nitpick_theory_targets_the_world_type(self):
         thy = isabelle_conditional_theory(

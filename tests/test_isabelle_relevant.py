@@ -97,7 +97,7 @@ class TestTheory:
     def test_battery_is_verit_first(self):
         assert DEFAULT_METHODS[0] == "smt (verit)"
         assert battery_proof().splitlines()[-1].lstrip().startswith(
-            "by (smt (verit)")
+            "by ((smt (verit); fail)")
 
     def test_battery_unfolds_every_definition(self):
         proof = battery_proof()

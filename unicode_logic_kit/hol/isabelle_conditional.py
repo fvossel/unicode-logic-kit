@@ -78,6 +78,7 @@ from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
 from .deepshallow._common import AtomConsts, theory_name_ok
 from ._ho_common import ThfNames, name_copied_operands
+from ._isabelle_proofs import battery, nitpick
 from ..semantics.conditional import CENTERING_LEVELS, check_centering  # noqa: F401
 from ..semantics._modal_reject import reject_cardinality, reject_equality
 
@@ -282,7 +283,7 @@ def _encode(formula: Node, atoms: AtomConsts) -> str:
 
 def battery_proof(methods: Sequence[str] = DEFAULT_METHODS, *,
                   centering: str = "weak") -> str:
-    """A ``unfolding …`` + ``by (m1 | m2 | …)`` proof over the shallow definitions.
+    """A ``unfolding …`` + ``by ((m1; fail) | (m2; fail) | …)`` proof over the shallow definitions.
 
     ``centering`` must be the SAME level the goal's premise was built with (see
     :func:`isabelle_conditional_theory`): the unfold list is what lets the proof
@@ -295,14 +296,12 @@ def battery_proof(methods: Sequence[str] = DEFAULT_METHODS, *,
     """
     if not methods:
         raise ValueError("battery_proof: need at least one proof method.")
-    alts = " | ".join(methods)
-    return f"  unfolding {' '.join(_defs_for(centering))}\n  by ({alts})"
+    return f"  unfolding {' '.join(_defs_for(centering))}\n  {battery(methods)}"
 
 
 def nitpick_proof(card: str = "1-3", timeout: int = 60) -> str:
     """A ``nitpick[expect = genuine]`` refutation attempt over the world type ``w``."""
-    return (f"  nitpick[card w = {card}, timeout = {int(timeout)}, "
-            f"expect = genuine]\n  oops")
+    return "  " + nitpick("w", card, timeout)
 
 
 def isabelle_conditional_theory(formula: Node, *,

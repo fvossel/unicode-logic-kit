@@ -88,6 +88,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from unicode_logic_kit.fol.nodes import Node
 from unicode_logic_kit.hol._build_output import timeout_output
+from unicode_logic_kit.hol._isabelle_proofs import battery, nitpick
 from unicode_logic_kit.hol.isabelle_modal import (
     isabelle_modal_theory, modal_axiom_names,
 )
@@ -514,7 +515,7 @@ def _find_alethic_countermodel(formula: Node, frame: str,
 
 
 def _battery_proof(axiom_ids: Sequence[str], methods: Sequence[str]) -> str:
-    """Build a ``using <axioms> by (m1 | m2 | ...)`` proof block (the prove step)."""
+    """Build a ``using <axioms> by ((m1; fail) | ...)`` proof block (the prove step)."""
     alts: List[str] = []
     facts = (" " + " ".join(axiom_ids)) if axiom_ids else ""
     for m in methods:
@@ -527,8 +528,7 @@ def _battery_proof(axiom_ids: Sequence[str], methods: Sequence[str]) -> str:
     proof = ""
     if axiom_ids:
         proof += "  using " + " ".join(axiom_ids) + "\n"
-    proof += "  by (" + " | ".join(alts) + ")"
-    return proof
+    return proof + "  " + battery(alts)
 
 
 def isabelle_decide_modal(
@@ -628,8 +628,7 @@ def isabelle_decide_modal(
     refute_elapsed = 0.0
     if refute:
         tok2 = "G" + uuid.uuid4().hex[:8]
-        nit_proof = (f"  nitpick[card i = {card}, timeout = {int(refute_timeout)}, "
-                     f"expect = genuine]\n  oops")
+        nit_proof = "  " + nitpick("i", card, refute_timeout)
         # temporal_def=True: when Always/Eventually co-occur with Next, define
         # t = rtranclp n so nitpick can construct the closure and actually refute a
         # non-theorem of the temporal fragment (the prove theory above keeps the
@@ -780,8 +779,7 @@ def isabelle_decide_fol(
     refute_elapsed = 0.0
     if refute:
         tok2 = "G" + uuid.uuid4().hex[:8]
-        nit_proof = (f"nitpick[card i = {card}, timeout = {int(refute_timeout)}, "
-                     f"expect = genuine]\n  oops")
+        nit_proof = nitpick("i", card, refute_timeout)
         nit_thy = emit(formula, theory_name=tok2, proof=nit_proof,
                        native_equality=native_equality)
         r2 = check_theory(nit_thy, tok2, install=install,
@@ -1089,8 +1087,7 @@ def isabelle_decide_free(
     refute_elapsed = 0.0
     if refute:
         tok2 = "G" + uuid.uuid4().hex[:8]
-        nit_proof = (f"nitpick[card e = {card}, timeout = {int(refute_timeout)}, "
-                     f"expect = genuine]\n  oops")
+        nit_proof = nitpick("e", card, refute_timeout)
         nit_thy = free_theory(formula, policy=policy, theory_name=tok2, proof=nit_proof)
         r2 = check_theory(nit_thy, tok2, install=install,
                           session_timeout=refute_timeout + 30,

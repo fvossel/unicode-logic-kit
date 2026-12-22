@@ -74,6 +74,7 @@ _NO_CONSTANT_WHY = (
     "multiplicative pair, which differ in B, and TPTP's $true / $false names "
     "neither pair")
 from ._ho_common import ThfNames, name_copied_operands
+from ._isabelle_proofs import battery, nitpick
 
 #: The Isabelle type of an embedded formula: a predicate on worlds.
 _TAU = r"w \<Rightarrow> bool"
@@ -172,17 +173,15 @@ def _encode(formula: Node, atoms: AtomConsts) -> str:
 
 
 def battery_proof(methods: Sequence[str] = DEFAULT_METHODS) -> str:
-    """An ``unfolding ...`` + ``by (m1 | m2 | ...)`` proof over the shallow definitions."""
+    """An ``unfolding ...`` + ``by ((m1; fail) | ...)`` proof over the shallow definitions."""
     if not methods:
         raise ValueError("battery_proof: need at least one proof method.")
-    alts = " | ".join(methods)
-    return f"  unfolding {' '.join(_DEFS)}\n  by ({alts})"
+    return f"  unfolding {' '.join(_DEFS)}\n  {battery(methods)}"
 
 
 def nitpick_proof(card: str = "1-3", timeout: int = 60) -> str:
     """A ``nitpick[expect = genuine]`` refutation attempt over the world type ``w``."""
-    return (f"  nitpick[card w = {card}, timeout = {int(timeout)}, "
-            f"expect = genuine]\n  oops")
+    return "  " + nitpick("w", card, timeout)
 
 
 def to_isabelle_relevant(formula: Node, *,

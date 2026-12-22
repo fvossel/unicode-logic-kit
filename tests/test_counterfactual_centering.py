@@ -411,7 +411,7 @@ class TestIsabellePremise:
 
     def test_methods_stay_positional(self):
         proof = battery_proof(["blast"])
-        assert proof.splitlines()[-1].strip() == "by (blast)"
+        assert proof.splitlines()[-1].strip() == "by ((blast; fail))"
         with pytest.raises(ValueError, match="at least one proof method"):
             battery_proof([])
 

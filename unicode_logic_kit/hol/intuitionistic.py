@@ -86,6 +86,7 @@ from unicode_logic_kit.fol._msfl_nodes import sort_membership_axioms
 from unicode_logic_kit.fol._so_nodes import SecondOrderQuantifier
 from unicode_logic_kit.fol.qml import to_thf_modal
 from unicode_logic_kit.fol._truth_constants import truth_value
+from unicode_logic_kit.hol._isabelle_proofs import battery
 from unicode_logic_kit.hol._names import (
     ISABELLE_RESERVED, NamePool, comment_text, isabelle_word,
 )
@@ -312,8 +313,8 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT", *,
     The proof is emitted **verdict-dependently** from
     :func:`~unicode_logic_kit.atp.lj.int_prove` (G4ip), a terminating decision procedure: when
     the formula is valid the theory carries a real,
-    Isabelle-checked proof (``using r_refl r_trans by (metis … | meson … | blast |
-    auto)`` — the S4 frame facts must be in scope, a bare ``axiomatization`` fact is
+    Isabelle-checked proof (``using r_refl r_trans by ((metis …; fail) | …)``, a
+    battery of ``metis``, ``meson``, ``blast`` and ``auto`` — the S4 frame facts must be in scope, a bare ``axiomatization`` fact is
     not in the default claset); when it is not valid the lemma is left ``oops`` (no
     proof exists; see
     :func:`~unicode_logic_kit.semantics.intuitionistic.int_countermodel`). When the procedure has
@@ -389,7 +390,7 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT", *,
         # scope (a bare `axiomatization` fact is not in the default claset), then a
         # small method battery closes the GMT goal.
         lines.append("  using r_refl r_trans")
-        lines.append("  by (metis r_refl r_trans | meson r_refl r_trans | blast | auto)")
+        lines.append("  " + battery(("metis r_refl r_trans", "meson r_refl r_trans", "blast", "auto")))
     elif valid is None:
         lines.append(f"  \\<comment> \\<open>UNDECIDED: the proof search had no answer within {timeout} ms, "
                      "which says nothing about the formula\\<close>")

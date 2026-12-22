@@ -191,6 +191,7 @@ A review of all 235 modules found 334 defects, each reproduced by a script. They
 - The THF text of a nested conditional or relevant formula grows linearly with the formula.
 - A Scott–Lemmon spec `G(m,n,r,s)` is accepted as `frame=` and in `systems=` by every Isabelle and THF modal writer.
 - The THF problems of `to_thf_modal_full`, `to_thf_modal` and `to_thf_intuitionistic` state the type of every macro, so a TH0 prover reads them.
+- The Isabelle routes decide more. Their proof battery goes on to the next method when one leaves a subgoal (`auto` ended it, so `meson` and `metis` were never tried), and Nitpick checks a counter-model against every axiom of the theory, so it is no longer reported as only `quasi_genuine`.
 - The Isabelle and Lean runners report a timed-out build on Linux and macOS too, and `isabelle_decide_modal` returns a certified refutation without waiting for a counter-model to show.
 
 #### `api`, command line, MCP and chemistry
