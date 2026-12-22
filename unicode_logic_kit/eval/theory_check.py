@@ -137,7 +137,7 @@ subsumption check, which reports only proved/not proved with no witness.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .._deadline import instant, remaining_ms
 from ..fol.nodes import Node, Atom, Iff, Not, Implies, PredicateTerm, SecondOrderQuantifier
@@ -257,7 +257,8 @@ class NonClosedDefinition(ValueError):
 # Dependency graph / cycle detection
 # ---------------------------------------------------------------------------
 
-def _free_predicates(node: Node, bound: FrozenSet[str] = frozenset()) -> Iterator[Node]:
+def _free_predicates(node: Node, bound: FrozenSet[str] = frozenset()
+                     ) -> Iterator[Union[Atom, PredicateTerm]]:
     """Every occurrence of a predicate in ``node`` that no predicate quantifier binds: the atoms
     of it, and the predicate terms (a predicate that stands as an argument)."""
     if isinstance(node, SecondOrderQuantifier):
@@ -280,7 +281,7 @@ def _direct_uses(body: Node, definitions: Definitions) -> FrozenSet[str]:
     key of ``definitions``, not bound by a predicate quantifier) — direct
     references only, not transitive."""
     return frozenset(node.predicate for node in _free_predicates(body)
-                     if _is_use(node, definitions))
+                     if isinstance(node, Atom) and _is_use(node, definitions))
 
 
 def dependency_graph(definitions: Definitions) -> Dict[str, FrozenSet[str]]:
@@ -304,13 +305,8 @@ def _normalize_cycle(cycle: Tuple[str, ...]) -> Tuple[str, ...]:
     keeping direction (A->B->A and B->A->B are the SAME cycle; A->B->A and
     A->C->A, if both exist, are DIFFERENT cycles and stay distinct)."""
     core = cycle[:-1]
-    best = None
-    for i in range(len(core)):
-        rotated = core[i:] + core[:i]
-        candidate = rotated + (rotated[0],)
-        if best is None or candidate < best:
-            best = candidate
-    return best
+    rotations = (core[i:] + core[:i] for i in range(len(core)))
+    return min(rotated + (rotated[0],) for rotated in rotations)
 
 
 def find_cycles(definitions: Definitions) -> Tuple[Tuple[str, ...], ...]:

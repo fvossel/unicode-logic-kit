@@ -13,7 +13,7 @@ from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value
 from ..fol.nodes import (
-    Atom, Cardinality, Constant, Count, Node, Number, Quantifier, SortedCardinality,
+    Atom, Cardinality, Constant, Count, Function, Node, Number, Quantifier, SortedCardinality,
     SortedCount, SortedQuantifier, Variable,
 )
 from ._modal_reject import holds_cardinality
@@ -21,6 +21,23 @@ from ._modal_reject import holds_cardinality
 #: The nodes that bind an object variable over their ``formula``.
 _OBJECT_BINDERS = (Quantifier, SortedQuantifier, Count, SortedCount, Cardinality,
                    SortedCardinality)
+
+
+def nullary_functions_as_constants(formula: Node) -> Node:
+    """``formula`` with every function of no arguments written as the constant of its name.
+
+    ``foo()`` and ``foo`` are one symbol (:func:`~unicode_logic_kit.fol._fol_nodes.constant_symbol_name`).
+    A route that treats the two node classes differently in many places asks for this form once.
+    """
+    if not any(isinstance(node, Function) and not node.args for node in formula.walk()):
+        return formula
+
+    def rewrite(node: Node) -> Node:
+        if isinstance(node, Function) and not node.args:
+            return Constant(node.name)
+        return node.map_children(rewrite)
+
+    return rewrite(formula)
 
 
 def individual_name(individual: Any) -> str:

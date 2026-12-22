@@ -335,17 +335,19 @@ class TestFragmentGateAndValidation:
         else:
             raise AssertionError("expected ValueError naming Cardinality")
 
-    def test_contrast_is_rejected_by_name(self):
-        # Contrast has no case in tarski.satisfies (this module's oracle),
-        # so there is nothing to differentially verify it against even if it
-        # were encoded -- see the module docstring.
-        sentence = Contrast(Atom("P", (A,)), Atom("Q", (A,)))
-        try:
-            asp_minimal_models([sentence], size=2)
-        except ValueError as e:
-            assert "Contrast" in str(e)
-        else:
-            raise AssertionError("expected ValueError naming Contrast")
+    def test_contrast_is_read_as_the_conjunction(self):
+        # tarski.satisfies, this module's oracle, reads P Ⓒ Q as P ∧ Q, so the
+        # two sentences have the same models.
+        contrast = Contrast(Atom("P", (A,)), Atom("Q", (A,)))
+        conjunction = And(Atom("P", (A,)), Atom("Q", (A,)))
+        from unicode_logic_kit.semantics.tarski import satisfies
+
+        models = asp_minimal_models([contrast], size=2)
+        # a is one of two individuals, and P and Q hold of it alone
+        assert len(models) == 2
+        assert all(satisfies(contrast, m) for m in models)
+        assert ({repr(m) for m in models}
+                == {repr(m) for m in asp_minimal_models([conjunction], size=2)})
 
     def test_size_zero_rejected(self):
         try:

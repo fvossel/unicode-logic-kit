@@ -751,10 +751,8 @@ visible at the point where it is paid.
 `tuple(range(size))`, integer individuals) — the *same* type `minimal_models`
 and `modelfinder.find_model` already return, not the string-domain
 `FiniteStructure` `ClingoBackend`/`MinizincBackend` use above. Its fragment
-is narrower than `fragment_check`'s, too, and for two different reasons.
-`Contrast` is out because `tarski.satisfies` — this module's own verification
-oracle — has no case for it at all, so there would be nothing to check the
-encoding against. `Cardinality` is out despite the oracle handling it: routing
+is narrower than `fragment_check`'s, too: `Cardinality` is out, although
+`tarski.satisfies`, this module's own verification oracle, handles it. Routing
 an arithmetic term value through an encoding that only ever produces
 domain-individual variables is its own unit of work with its own risk of a
 subtly wrong aggregate, and circumscription premises reason about predicate

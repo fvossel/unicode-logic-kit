@@ -59,7 +59,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 from ..fol._free_parameters import parameterize
 from ..fol.nodes import (
     Node,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Atom, Not, And, Or, Xor, Implies, Iff, Contrast, Quantifier,
     SortedQuantifier, SortedConstant, Count, SortedCount, SortedCardinality,
     SecondOrderQuantifier,
 )
@@ -196,7 +196,7 @@ def _evaluate_so(formula: Node, structure: Structure, assignment: Mapping[str, A
     if isinstance(formula, Not):
         return not _evaluate_so(formula.formula, structure, assignment, pred_binding)
 
-    if isinstance(formula, And):
+    if isinstance(formula, (And, Contrast)):
         return (_evaluate_so(formula.left, structure, assignment, pred_binding)
                 and _evaluate_so(formula.right, structure, assignment, pred_binding))
 

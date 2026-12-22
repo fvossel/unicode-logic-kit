@@ -94,6 +94,7 @@ from ..fol.nodes import (
     Node, Variable, Constant, Number, Function, Atom,
     Not, And, Or, Xor, Implies, Iff, Quantifier, SortedQuantifier,
 )
+from ..fol._fol_nodes import constant_symbol_name
 from ..fol._truth_constants import truth_value
 from ..fol.signature import Signature
 from ..semantics.modelfinder import MAX_CANDIDATES, find_model
@@ -196,12 +197,7 @@ class MinimalModelResult:
 _NEGATIVE_NODES = (Not, Implies, Iff, Xor)
 _COMPARISONS = frozenset({"=", "≠", "<", ">", "≤", "≥"})
 
-#: Both spellings of the existential quantifier's ``type``. The kit's own
-#: parsers emit ``"∃"``, hand-built ASTs (and several importers) use
-#: ``"exists"``, and :class:`~unicode_logic_kit.fol.nodes.Quantifier` normalises
-#: neither — so matching only one of them here would silently read a formula
-#: as having no existentials at all, and answer an all_different question
-#: under plain semantics without saying so. Same pair as
+#: The existential quantifier's ``type`` (the node stores ``"exists"`` as ``"∃"``). Same pair as
 #: ``semantics.model_eval._EXISTS``.
 _EXISTS = ("exists", "∃")
 
@@ -238,11 +234,11 @@ def _with_all_different(formula: Node) -> Node:
 
 def _distinct_from(formula: Node, enclosing: Tuple[str, ...]) -> Node:
     """:func:`_with_all_different` below the existentials ``enclosing``."""
-    if _is_exists(formula):
+    if isinstance(formula, (Quantifier, SortedQuantifier)) and _is_exists(formula):
         name = formula.variable.name
         inner = _distinct_from(formula.formula, enclosing + (name,))
         for outer in enclosing:
-            inner = And(inner, Atom("≠", [Variable(outer), Variable(name)]))
+            inner = And(inner, Atom("≠", (Variable(outer), Variable(name))))
         return replace(formula, formula=inner)
     return formula.map_children(lambda child: _distinct_from(child, enclosing))
 
@@ -326,11 +322,11 @@ def _saturated_witness(formula: Node, size: int) -> Structure:
             predicates[(part.predicate, arity)] = (
                 True if arity == 0
                 else {tuple(t) for t in _tuples(domain, arity)})
+        elif (constant := constant_symbol_name(part)) is not None:
+            constants[constant] = domain[0]
         elif isinstance(part, Function):
             functions[(part.name, len(part.args))] = (
                 lambda *_args, first=domain[0]: first)
-        elif isinstance(part, Constant):
-            constants[part.name] = domain[0]
     return Structure(domain, constants=constants, functions=functions,
                      predicates=predicates)
 

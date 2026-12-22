@@ -59,7 +59,7 @@ unsorted formulas.
 from typing import Any, FrozenSet, Sequence, Tuple
 
 from unicode_logic_kit.fol.nodes import Node, Atom, Iff, Quantifier, Variable
-from .validate import _BUILTIN_PREDS
+from ..fol.signature import _BUILTIN_PREDS
 
 __all__ = ["ConverseDeclaration", "validate_converses", "converse_axioms"]
 

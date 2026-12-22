@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, 
 from ..fol.nodes import (
     Node,
     Variable, Constant, Number, Function,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Atom, Not, And, Or, Xor, Implies, Iff, Contrast, Quantifier,
     SortedQuantifier, SortedConstant,
     Count, Cardinality, SortedCount, SortedCardinality, Measure,
     LukNegation, WeakConjunction, WeakDisjunction,
@@ -46,7 +46,7 @@ from ..fol.nodes import (
     LukImplication, LukEquivalence,
     LambdaVar, Lambda, Application,
 )
-from ..fol._fol_nodes import numeral_key
+from ..fol._fol_nodes import constant_symbol_name, numeral_key
 from ..fol._numeral_symbols import term_numerals
 from ..fol._tptp_symbols import is_tptp_boolean_atom as _is_tptp_boolean_atom
 from ..fol._tptp_symbols import truth_constant_word as _truth_constant_word
@@ -410,9 +410,12 @@ def _sorted_constant_problem(structure: Structure, term: SortedConstant) -> Opti
     sort; a sort the structure does not declare is a different violation (see
     :func:`_undeclared_sort_message`).
     """
-    if term.name not in structure.constants or term.sort not in structure.sorts:
+    if term.sort not in structure.sorts:
         return None
-    value = structure.constants[term.name]
+    try:
+        value = constant_value(term.name, structure)
+    except KeyError:
+        return None
     if value not in structure.sorts[term.sort]:
         return (f"sorted constant {term.name}:{term.sort} denotes {value!r}, "
                 f"which is not in the sort {term.sort!r} "
@@ -495,8 +498,9 @@ def _refuse_numeral_constant_pair(formulas: Iterable[Node], where: str) -> None:
         return
     for formula in formulas:
         for node in formula.walk():
-            if isinstance(node, (Constant, SortedConstant)) and node.name in numerals:
-                raise _numeral_constant_clash(node.name, where)
+            constant = constant_symbol_name(node)
+            if constant is not None and constant in numerals:
+                raise _numeral_constant_clash(constant, where)
 
 
 def _numeral_constant_clash(name: str, where: str) -> NotImplementedError:
@@ -593,12 +597,50 @@ def _check_formula_once(formula: Node) -> None:
     _CHECKED_FORMULAS[id(formula)] = formula
 
 
+def constant_value(name: str, structure: Structure) -> Any:
+    """The individual that ``structure`` gives the constant ``name``.
+
+    A function of no arguments is the constant of its name, so a structure may hold it as
+    ``constants[name]`` or as the function ``functions[(name, 0)]``: either is found.
+
+    Raises:
+        KeyError: the structure interprets it in neither place.
+        ValueError: it does in both, with two different individuals.
+    """
+    if (name, 0) not in structure.functions:
+        if name not in structure.constants:
+            raise KeyError(f"Constant {name!r} has no interpretation in the structure.")
+        return structure.constants[name]
+    value = _apply((name, 0), (), structure)
+    if name in structure.constants and structure.constants[name] != value:
+        raise ValueError(
+            f"The structure gives the constant {name!r} two values: "
+            f"{structure.constants[name]!r} in `constants` and {value!r} as the function "
+            f"{name!r}/0. A function of no arguments is the constant of its name.")
+    return value
+
+
+def _apply(key: Tuple[str, int], args: Tuple[Any, ...], structure: Structure) -> Any:
+    """The value of the function ``key`` of ``structure`` for the individuals ``args``."""
+    if key not in structure.functions:
+        raise ValueError(
+            f"Function {key[0]!r}/{key[1]} has no interpretation in the structure.")
+    interp = structure.functions[key]
+    if callable(interp):
+        return interp(*args)
+    # Dict-style interpretation: look up the evaluated argument tuple.
+    if args not in interp:
+        raise ValueError(f"Function {key[0]!r}/{key[1]} is undefined for arguments {args!r}.")
+    return interp[args]
+
+
 def term_value(term: Node, structure: Structure, assignment: Mapping[str, Any]) -> Any:
     """Evaluate a term to its individual in the structure under an assignment.
 
     - :class:`Variable` ``v`` → ``assignment[v.name]``.
-    - :class:`Constant` ``c`` → ``structure.constants[c.name]``.
-    - :class:`SortedConstant` ``c:S`` → ``structure.constants[c.name]``, which
+    - :class:`Constant` ``c`` → ``structure.constants[c.name]``. A function of no
+      arguments is the constant of its name (:func:`constant_value`).
+    - :class:`SortedConstant` ``c:S`` → the value of the constant ``c``, which
       must be an element of the sort ``S`` of the structure.
     - :class:`Number` ``n`` → ``structure.constants.get(numeral_key(n.value), n.value)``
       (the literal value itself by default): a numeral is a constant named by its
@@ -622,34 +664,15 @@ def term_value(term: Node, structure: Structure, assignment: Mapping[str, Any]) 
             raise KeyError(f"Variable {term.name!r} is not bound in the assignment.")
         return assignment[term.name]
 
-    if isinstance(term, Constant):
-        if term.name not in structure.constants:
-            raise KeyError(
-                f"Constant {term.name!r} has no interpretation in the structure."
-            )
-        return structure.constants[term.name]
+    if isinstance(term, Constant) or (isinstance(term, Function) and not term.args):
+        return constant_value(term.name, structure)
 
     if isinstance(term, Number):
         return structure.constants.get(numeral_key(term.value), term.value)
 
     if isinstance(term, Function):
         args = tuple(term_value(a, structure, assignment) for a in term.args)
-        key = (term.name, len(term.args))
-        if key not in structure.functions:
-            raise ValueError(
-                f"Function {term.name!r}/{len(term.args)} has no interpretation "
-                f"in the structure."
-            )
-        interp = structure.functions[key]
-        if callable(interp):
-            return interp(*args)
-        # Dict-style interpretation: look up the evaluated argument tuple.
-        if args not in interp:
-            raise ValueError(
-                f"Function {term.name!r}/{len(term.args)} is undefined for "
-                f"arguments {args!r}."
-            )
-        return interp[args]
+        return _apply((term.name, len(args)), args, structure)
 
     if isinstance(term, (Cardinality, SortedCardinality)):
         # |{v : φ}| counts the individuals satisfying φ. The count is a NATURAL
@@ -670,25 +693,13 @@ def term_value(term: Node, structure: Structure, assignment: Mapping[str, Any]) 
                 "Measure term μ(…) needs an interpretation for the function "
                 f"{_MEASURE_FUNC[0]!r}/{_MEASURE_FUNC[1]} in the structure."
             )
-        interp = structure.functions[_MEASURE_FUNC]
-        if callable(interp):
-            return interp(*args)
-        if args not in interp:
-            raise ValueError(
-                f"Function {_MEASURE_FUNC[0]!r}/{_MEASURE_FUNC[1]} is undefined for "
-                f"arguments {args!r}."
-            )
-        return interp[args]
+        return _apply(_MEASURE_FUNC, args, structure)
 
     if isinstance(term, SortedConstant):
         # Tested after the hot branches above, so an unsorted formula pays nothing
         # for it. The value is the constant's, as for a plain Constant; the extra
         # step is the law that it lies in the sort.
-        if term.name not in structure.constants:
-            raise KeyError(
-                f"Constant {term.name!r} has no interpretation in the structure."
-            )
-        value = structure.constants[term.name]
+        value = constant_value(term.name, structure)
         if value not in structure.sort_universe(term.sort):
             raise IllegalStructureError(_sorted_constant_problem(structure, term))
         return value
@@ -712,7 +723,7 @@ Evaluate = Callable[[Node, Structure, Mapping[str, Any]], bool]
 
 
 def _witnesses(
-    binder: Node,
+    binder: Union[Count, SortedCount, Cardinality, SortedCardinality],
     structure: Structure,
     assignment: Mapping[str, Any],
     evaluate: Evaluate,
@@ -733,7 +744,8 @@ def _witnesses(
             yield d
 
 
-def _count_value(formula: Node, structure: Structure, assignment: Mapping[str, Any],
+def _count_value(formula: Union[Count, SortedCount], structure: Structure,
+                 assignment: Mapping[str, Any],
                  evaluate: Evaluate) -> bool:
     """Truth value of a counting quantifier ``∃≥n`` / ``∃≤n`` / ``∃=n``, sorted or not.
 
@@ -958,7 +970,7 @@ def _evaluate(formula: Node, structure: Structure, assignment: Mapping[str, Any]
     if isinstance(formula, Not):
         return not _evaluate(formula.formula, structure, assignment)
 
-    if isinstance(formula, And):
+    if isinstance(formula, (And, Contrast)):    # P Ⓒ Q is true exactly where P ∧ Q is
         return (_evaluate(formula.left, structure, assignment)
                 and _evaluate(formula.right, structure, assignment))
 

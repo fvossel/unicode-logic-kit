@@ -59,6 +59,14 @@ numbers instead of one "accuracy":
   never runs at all, so this rate is always ``0.0`` — that is not a claim
   every pair was decided, just that this particular signal has nothing to
   report; see :func:`compute_fol_metrics`'s docstring.)
+* A text that is read only as a HIGHER-ORDER formula is a parse failure. The kit's
+  parser tries its modes one after the other, so ``Cat(Tom)``, with the constant
+  not in quotes, is no error: the third-order mode reads it as a predicate of the
+  predicate ``Tom``. No level of the ladder decides such a formula, and a pair of
+  two would count as equivalent for being the same text. The formulas that
+  :func:`equivalent` does decide are scored, first-order or not: the modal,
+  hybrid, counterfactual, Lambek and linear ones at the solver level, and the
+  fuzzy connectives at the structural levels.
 * A parse failure on either side of a pair is scored ``0.0`` for that pair
   (it cannot be "equivalent" to anything, having never become a formula)
   and is tallied into ``parse_failure_rate`` — never silently dropped
@@ -68,8 +76,9 @@ numbers instead of one "accuracy":
 """
 
 import importlib.util
-from typing import List
+from typing import List, Optional
 
+from ..fol.nodes import Node, PredicateTerm, SecondOrderQuantifier
 from .equivalence import equivalent
 
 __all__ = ["compute_fol_metrics", "FolEquivalence", "load"]
@@ -78,6 +87,21 @@ __all__ = ["compute_fol_metrics", "FolEquivalence", "load"]
 # ---------------------------------------------------------------------------
 # compute_fol_metrics -- works with or without the `evaluate` package.
 # ---------------------------------------------------------------------------
+
+def _read(text: str) -> Optional[Node]:
+    """The formula of ``text``, or ``None`` for a parse failure: a text no dialect reads, or one
+    that is read only with a predicate as an argument or a quantified predicate (see the module
+    docstring)."""
+    from .. import api   # lazy: avoid import-time cost/cycles (mirrors eval/batch.py)
+
+    parsed = api.parse_any(text)
+    if not parsed.ok or not isinstance(parsed.formula, Node):
+        return None
+    if any(isinstance(node, (PredicateTerm, SecondOrderQuantifier))
+           for node in parsed.formula.walk()):
+        return None
+    return parsed.formula
+
 
 def _score_pair(prediction: str, reference: str, method: str, timeout_ms: int,
                 converses=None) -> dict:
@@ -118,11 +142,8 @@ def _score_pair(prediction: str, reference: str, method: str, timeout_ms: int,
     ``0.0`` is the conservative choice consistent with the parse-failure floor
     above.
     """
-    from .. import api   # lazy: avoid import-time cost/cycles (mirrors eval/batch.py)
-
-    pred_parsed = api.parse_any(prediction)
-    ref_parsed = api.parse_any(reference)
-    if not pred_parsed.ok or not ref_parsed.ok:
+    pred_formula, ref_formula = _read(prediction), _read(reference)
+    if pred_formula is None or ref_formula is None:
         return {
             "parse_failure": True,
             "syntax_equal": False,
@@ -132,7 +153,7 @@ def _score_pair(prediction: str, reference: str, method: str, timeout_ms: int,
             "method_used": None,
         }
 
-    result = equivalent(pred_parsed.formula, ref_parsed.formula,
+    result = equivalent(pred_formula, ref_formula,
                         method=method, timeout=timeout_ms, converses=converses)
 
     # method_used in {"solver", "solver_modulo_converses"} happens exactly
@@ -146,7 +167,7 @@ def _score_pair(prediction: str, reference: str, method: str, timeout_ms: int,
 
     return {
         "parse_failure": False,
-        "syntax_equal": pred_parsed.formula == ref_parsed.formula,
+        "syntax_equal": pred_formula == ref_formula,
         "equivalent_true": result.equivalent is True,
         "partial_credit": result.partial_credit if result.partial_credit is not None else 0.0,
         "solver_unknown": solver_unknown,
