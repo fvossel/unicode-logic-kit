@@ -62,11 +62,15 @@ clauses = (to_clauses(parser.parse("∀x (Human(x) → Mortal(x))"))
 refute(clauses)   # → True   (the empty clause is derivable ⇒ jointly unsatisfiable)
 ```
 
+The union is safe for formulas with existentials too: a Skolem symbol of a call to `to_clauses` carries a mark of its formula (`_sk_3de5fc1ff204_0`), so two formulas never share one, and `refute(to_clauses(parse("∃x P(x)")) | to_clauses(parse("¬∀x P(x)")))` is `False`. Pass one shared list as `sk_counter` (`to_clauses(f, cursor)`, starting from `cursor = [0]`) to get the short names `_sk0`, `_sk1`, … instead; then every call of the union has to use it.
+
 ### Equality via paramodulation
 
 The resolution prover handles `=` with built-in paramodulation, reflexivity
 resolution, and demodulation — congruence, symmetry, and transitivity are
-provable without hand-supplied equality axioms. The rules are unconditionally
+provable without hand-supplied equality axioms. `s ≠ t` is read as `¬(s = t)`,
+by the prover and by its proof checker, so a counting quantifier gets its
+equality reasoning too. The rules are unconditionally
 sound; completeness for full equational logic is NOT claimed (this remains
 the didactic prover — external ATPs and Z3 are the heavy equipment). Every
 equality step appears in the proof object and is re-derived by the
@@ -868,7 +872,7 @@ print(fo.to_fitch())
 3 │ ∃x P(x)   ∃I 2 ['a']
 ```
 
-Like the resolution prover it is sound and, under its depth bound, incomplete: `find_fitch_proof` returning `None` means "no proof found within `max_depth`", never "not a theorem". Classical FOL only (the non-classical checkers above are verification-only).
+It is sound, and for a first-order problem incomplete under its bounds: `find_fitch_proof` returning `None` means "no proof found within `max_depth`", never "not a theorem". A propositional entailment that holds gets a proof at any `max_depth` (within the step budget), because a second, systematic search with a rule for every connective in both roles stands behind the goal-directed one; atoms are opaque letters there, `=` included. Input the rules have no symbol for is reduced first, and the proof then derives the reduced formula: `A ⊕ B` to `(A ∨ B) ∧ ¬(A ∧ B)`, `s ≠ t` to `¬(s = t)`, a counting quantifier to its expansion, and many-sorted input to its guard image with the `sort_axioms` as further premises. Classical FOL only (the non-classical checkers above are verification-only).
 
 ## Sequent calculus (Gentzen LK, incl. second-order)
 
@@ -1006,7 +1010,7 @@ tableau_closed([p("P"), p("¬P")])                 # → True (jointly unsatisfi
 tableau_model([p("P → Q"), p("P")])               # → {'P': True, 'Q': True}
 ```
 
-`tableau_model` returns a dict mapping each atom's key to its truth value, or `None` if every branch closes; the key is the atom's surface form with every constant written by its bare name (`P(a)` for the atom that prints as `P('a')`). A model that would hold two different atoms under one key (the numeral `1` and the constant named `1`, a free variable `x` and a constant named `x`: the formula texts `P(1)` and `P('1')`, `P(x)` and `P('x')` tell them apart, the keys do not) is refused by name with `NotImplementedError`. Modal formulas are routed to the labelled modal tableau (system **K** by default).
+`tableau_model` returns a dict mapping each atom's key to its truth value, or `None` if it found no model. It returns only a branch that is a model: one that respects `=` as identity (`alpha = beta, P(alpha), ¬P(beta)` gives `None`) and whose universals were instantiated at every term. `None` has two meanings, "unsatisfiable" and "a bound was reached first"; `tableau_closed(formulas)` is `True` only in the first case. A formula with a cardinality term `|{x : P(x)}|` is refused by name. The key is the atom's surface form with every constant written by its bare name (`P(a)` for the atom that prints as `P('a')`). A model that would hold two different atoms under one key (the numeral `1` and the constant named `1`, a free variable `x` and a constant named `x`: the formula texts `P(1)` and `P('1')`, `P(x)` and `P('x')` tell them apart, the keys do not) is refused by name with `NotImplementedError`. Modal formulas are routed to the labelled modal tableau (system **K** by default).
 
 **Bounds.** The search is a loop over an explicit stack of branches, so a branch is bounded by `max_steps` (default 20 000) and by an optional wall-clock `timeout` in milliseconds, never by Python's recursion limit: a valid chain of several thousand implications closes, and a branch that is too long is "not closed", never a `RecursionError`. First-order γ-instantiation is also bounded by `max_terms` (default 8). Through `api.prove` the answer is `unknown`, and its `detail` names the reason: `bound_hit` when a bound ended the search and `timeout` when the deadline did. A formula nested deeper than the recursive helpers that walk it can follow (about a thousand levels at the default recursion limit) ends a direct call as a bound does (`prove_tableau` gives `False`). The helpers of the proof checker follow fewer levels (a few hundred), and `check_tableau_proof` refuses a proof of a formula nested deeper than they can follow with `TableauCheckError`, not `RecursionError`. `api.prove` reads a formula that deep on a worker thread with a larger stack and decides it up to a nesting of about eight thousand levels; a deeper one gives `unknown` / `bound_hit` with the nesting depth named in the `detail`.
 
@@ -1020,7 +1024,7 @@ prove_tableau(chain, Atom("P6000", []))    # → True
 
 Many-sorted input is searched through its guard image (`to_fol`) together with `sort_axioms` as further formulas to refute, so `∀x:Human Mortal(x) ⊢ Mortal(socrates:Human)` is proved and `⊢ Mortal(socrates)` is not; the assignment `tableau_model` returns is over that image. A free variable is a parameter here too: `P(x) ⊢ P(x)` is proved and `P(x) ⊢ P(alpha)` is not. The truth constants close or drop a branch: `$false` and `¬$true` close it, `$true` and `¬$false` are dropped, and `check_tableau_proof` accepts those closures.
 
-**Countermodels from a failed refutation.** When `prove_tableau` is `False`, the open branch *is* the countermodel: run `tableau_model` on the premises together with the negated conclusion to read it off.
+**Countermodels from a failed refutation.** When `prove_tableau` is `False`, run `tableau_model` on the premises together with the negated conclusion: a dict it returns is a countermodel, read off an open branch, and `None` says that a bound ended the search or that the tableau rules alone do not see the contradiction (they have none for `=`).
 
 ```python
 prove_tableau([p("P")], p("Q"))            # → False (P does not entail Q)

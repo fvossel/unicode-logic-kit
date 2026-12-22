@@ -430,7 +430,14 @@ over a corpus — on the kit's own corpus, 38 of 50 ACE sentences map
 completely, and every refusal names its reason and, where one exists, its
 carrier (modality, questions, the `exactly`/`at most` maximality and
 arithmetic → `ace_to_formula`; commands and negation as failure → honestly
-undecided).
+undecided). A measurement unit is refused as well: "3 kg of apples" is not a
+group of 3 apples.
+
+The indefinite pronouns are quantifiers and no predicate: "Everybody waits."
+is `[ | [x1 | ] -> [e1 | Wait(e1, x1)]]` and says it of John. A word that a
+text uses in two parts of speech is two predicates, as it is for APE: in
+"There is a human X. X is not human." the noun is `Human` and the adjective
+`Human_adjective`. `DrsMapping.predicates` returns the table.
 
 The mapping is pinned by a differential: for every corpus sentence both
 routes cover, `drs_to_fol` over the mapped DRS is Z3-equivalent to APE's own
@@ -529,7 +536,18 @@ fragment cannot carry back refuses by name
 ({class}`~unicode_logic_kit.ace.AceVerbalizationError`): upper-bound
 cardinalities (`Card(g, <=, n)` — APE reads "at most" as the maximality
 list), values outside equalities, binary predicates over individuals
-(an ACE verb always carries an event), non-invertible names.
+(an ACE verb always carries an event), non-invertible names (a verb `Be`
+would come back as the copula, a constant `nobody` as a quantifier), and a
+condition that has no place in the text.
+
+Scope is written with ACE's own words: `and` binds more strongly than `or`,
+that more strongly than `, and`, that more strongly than `, or`, and "it is
+false that" reaches every clause that repeats the `that`. So `¬(A ∨ B)` is "It
+is false that A or that B." and `A ∧ (B ∨ C) → D` is "If A, and B or C then
+D." A nesting that these words cannot tell apart is refused.
+{func}`~unicode_logic_kit.ace.ace_round_trip` compares the two formulas over
+the symbols as they are, so a predicate that came back under another name is a
+difference.
 
 Since 0.25.0 the reverse direction also takes FORMULAS.
 {func}`~unicode_logic_kit.drt.fol_to_drs` runs the standard translation
@@ -537,7 +555,8 @@ backwards — it recognizes exactly the shape `drs_to_fol` emits and
 rebuilds the box structure, refusing everything outside that image by
 name ({class}`~unicode_logic_kit.drt.FolToDrsError`: modality,
 biconditionals, bare universals, formula-level counting, function terms,
-free variables). {func}`~unicode_logic_kit.ace.formula_to_ace` chains the
+free variables, a constant spelled like a referent, such as the `a` of a TPTP
+file). {func}`~unicode_logic_kit.ace.formula_to_ace` chains the
 two: "is this formula expressible as ACE?" becomes two refusal-checked
 steps, and a positive answer is a sentence:
 

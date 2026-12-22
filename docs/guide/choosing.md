@@ -16,7 +16,7 @@ Three things hold across the whole kit:
 | Same, with an SMT solver | `is_valid`, `is_satisfiable`, `get_model` (Z3) | bool / model | sound & complete on Z3's decidable fragment |
 | Same, via an external FO prover | `check_logical_entailment` (Prover9), `check_logical_entailment_vampire` | bool | sound; complete for FOL; needs the binary |
 | Propositional / modal tautology? (decidably) | `is_valid_tableau`, `prove_tableau`, `tableau_closed` | bool | sound & complete; decidable propositionally; routes modal inputs to the native modal tableau |
-| Modal validity in-process (no external solver) | `is_modal_valid`, `modal_decide`, `modal_countermodel` (`atp.modal_tableau`) | bool / verdict / Kripke counter-model | sound & complete for propositional **K, T, D, B, K4, K45, S4, S5, KD45**; the counter-model is the same under every `PYTHONHASHSEED` (the worlds are numbered in the order the search meets the formulas) |
+| Modal validity in-process (no external solver) | `is_modal_valid`, `modal_decide`, `modal_countermodel` (`atp.modal_tableau`) | bool / verdict / Kripke counter-model | sound & complete for propositional **K, T, D, B, K4, K5, K45, KD4, KD5, S4, S5, KD45**; the counter-model is the same under every `PYTHONHASHSEED` (the worlds are numbered in the order the search meets the formulas) |
 | Check a Fitch proof I wrote | `check_proof`, `verify_proof` | bool / `ProofResult` | sound; FOL/MSFOL by rule table, K3/LP + modal propositionally |
 | Find a Fitch proof | `find_fitch_proof`, `fitch_prove`, `is_valid_fitch` | `Proof` / bool | sound; complete propositionally, depth-bounded FO |
 | Check a sequent (LK) derivation | `check_sequent_proof`, `verify_sequent_proof` | bool / `SequentResult` | sound; reaches the second-order fragment |
@@ -102,7 +102,7 @@ tableau_closed([parse("P"), parse("¬P")])               # → True   (P, ¬P cl
 
 ### I want to … decide modal validity in-process
 
-`is_modal_valid` returns a bool over a named frame; `modal_decide` returns the verdict string `"valid"` / `"invalid"` / `"unknown"` (a bound or the `timeout=` deadline was reached); `modal_countermodel` returns a refuting `KripkeModel`. Frames: **K, T, D, B, K4, K45, S4, S5, KD45**.
+`is_modal_valid` returns a bool over a named frame; `modal_decide` returns the verdict string `"valid"` / `"invalid"` / `"unknown"` (a bound or the `timeout=` deadline was reached, or the formula holds an operator the tableau has no rule for, such as common knowledge or a temporal closure operator); `modal_countermodel` returns a refuting `KripkeModel`. Frames: **K, T, D, B, K4, K5, K45, KD4, KD5, S4, S5, KD45**.
 
 ```python
 mp = MSFLParser(modal=True).parse

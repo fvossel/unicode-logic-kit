@@ -16,7 +16,8 @@ before being written (``tests/test_ace_modal_verbalize.py``):
   classical)`` — "John must wait." — becomes :class:`ModalBox`.
 - **NESTED IN A DUPLEX CONSEQUENT**: ``∀-chain(antecedent → Modality(∃-chain
   classical))`` — the probed "modal-universal" fixture, rendered as "If
-  there is a man X1 then X1 must wait." — becomes :class:`ModalImpl`.
+  there is a man X1 then X1 must wait." — becomes :class:`ModalImpl`. The
+  ∀-chain may be empty, as in "If John is a man then John must wait."
 
 Neither wrapper joins :class:`unicode_logic_kit.drt.nodes.Condition`: the
 classical DRS core stays modality-free by design (``drt/reverse.py``'s own
@@ -97,7 +98,8 @@ def fol_to_modal_drs(formula: Node) -> Union[DRS, ModalBox, ModalImpl]:
     if isinstance(formula, _MODAL_TYPES):
         return ModalBox(_MODALITY_OF[type(formula)],
                         fol_to_drs(formula.formula))
-    if isinstance(formula, Quantifier) and formula.type == "∀":
+    if isinstance(formula, Implies) or (
+            isinstance(formula, Quantifier) and formula.type == "∀"):
         grafted = _duplex_with_modal_consequent(formula)
         if grafted is not None:
             return grafted

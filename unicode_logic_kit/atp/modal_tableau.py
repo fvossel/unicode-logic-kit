@@ -56,7 +56,26 @@ valid formula such as ``S(c:S)`` had an open branch whose model left ``c`` out o
 adds ``w → w`` for every world, symmetry mirrors each edge, transitivity takes the
 closure, the euclidean rule closes ``w→v, w→u ⊢ v→u``, and seriality manufactures a
 successor for a world that has a box obligation and lacks one. The named systems are K, T,
-D/KD, B/KB, K4, K45, S4, S5, KD45.
+D/KD, B/KB, K4, K5, KD4, KD5, K45, S4, S5, KD45.
+
+**Termination.** Two rules create worlds, the diamond and the seriality rule. Without
+transitivity and euclideanness every new world holds formulas of smaller modal depth, so
+they stop by themselves. On the other classes a box reaches worlds at any distance, and both
+rules ask first whether the world is needed:
+
+* on a **euclidean** relation (and on a symmetric transitive one, which is euclidean) the
+  worlds that have a predecessor see each other, so a diamond whose body some successor
+  already holds is fulfilled there; each diamond formula needs one world of a cluster;
+* on any other **transitive** relation a world ``w`` is *blocked* by an earlier world ``u``
+  when ``u`` has every diamond of ``w`` and passes on every box body that ``w`` passes on
+  (its own boxes and those of the worlds that see it). What ``w`` asks of a successor is
+  then asked, and answered, at ``u``: no world is created, and the model that is read off
+  lets ``w`` see the successors of ``u``. There are finitely many such pairs of sets, so a
+  chain of worlds ends. Both tests are made again whenever the search looks for something
+  to do, so a world whose label has grown in the meantime is not blocked by an old answer.
+
+So the tableau decides the propositional formulas over the named systems (its answer is
+``"unknown"`` only when a bound was hit or the formula holds a construct it has no rule for).
 
 **The model is a model of the frame.** The branch the search leaves open is not yet a
 structure of the frame class that was asked for: a world that has no box obligation needs no
@@ -114,8 +133,8 @@ introduced to remove.
 
 **Soundness vs. completeness.** Every rule preserves satisfiability over its frame
 class, so a *closed* tableau is a real proof — ``is_modal_valid`` only returns ``True``
-when the tableau closes. Termination on the transitive logics relies on subset
-*blocking*, and the whole search is bounded (``max_worlds`` / ``max_steps`` and an optional
+when the tableau closes. Termination relies on the two tests above, and the whole search is
+bounded besides (``max_worlds`` / ``max_steps`` and an optional
 wall-clock ``timeout`` in milliseconds, which every public entry point takes and the search
 checks at every step; a bound hit is ``"unknown"``, never an exception); to keep
 the *invalid* verdict trustworthy regardless of any blocking/bound effect, an open
@@ -129,7 +148,7 @@ Public API: :func:`modal_tableau_closed`, :func:`is_modal_valid`, :func:`modal_p
 """
 
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .._deadline import DeadlineReached
 from ..fol.nodes import (
@@ -140,7 +159,7 @@ from ..fol.nodes import (
     Historically, Once, Previous, Since,
     Nominal, At, Would, Might,
     Quantifier, SortedQuantifier, Count, SortedCount,
-    Cardinality, SortedCardinality, SecondOrderQuantifier,
+    SecondOrderQuantifier,
 )
 from ..fol._modal_nodes import Announce, AnnounceDiamond
 # Down (the ↓ binder, N1) is not yet re-exported through fol.nodes / fol's
@@ -354,9 +373,12 @@ def _contains_counterfactual(node: Node) -> bool:
 #: treated as OPAQUE literals: a branch may still close on a syntactic
 #: complement (sound — φ and ¬φ at one world are contradictory whatever φ
 #: means), while an open branch's model must pass satisfies_modal verification
-#: before any caller sees it, so no wrong verdict can arise from the opacity.
-_QUANTIFIED = (Quantifier, SortedQuantifier, Count, SortedCount,
-               Cardinality, SortedCardinality, SecondOrderQuantifier)
+#: before any caller sees it. That evaluator has a rule of its own for each of them
+#: and asks for a domain, so it does not confirm what the opacity got wrong. An ATOM
+#: with a binder inside a term (``|{x : P(x)}| ≥ 2``) is another matter: the evaluator
+#: looks an atom up by its text like the tableau, so such an atom is no letter and is
+#: refused before the search (:func:`_reject_equality`).
+_QUANTIFIED = (Quantifier, SortedQuantifier, Count, SortedCount, SecondOrderQuantifier)
 
 
 def _decompose(f: Node):
@@ -741,17 +763,28 @@ def _frame_close(b: _Branch, ctx: _Ctx) -> bool:
                         if (v, u) not in edges:
                             edges.add((v, u))
                             changed = True
-        if "trans" in conds:
-            added = True
-            while added:
-                added = False
-                for (w, v) in list(edges):
-                    ctx.poll()
-                    for (v2, u) in list(edges):
-                        if v == v2 and (w, u) not in edges:
-                            edges.add((w, u))
-                            added = True
-                            changed = True
+        if "trans" in conds and _close_transitively(edges, ctx):
+            changed = True
+    return changed
+
+
+def _close_transitively(edges: set, ctx: _Ctx) -> bool:
+    """Add the missing edges of the transitive closure to ``edges``; True iff there were any."""
+    successors: Dict[int, set] = {}
+    for (w, v) in edges:
+        successors.setdefault(w, set()).add(v)
+    changed = False
+    for w, reached in successors.items():
+        ctx.poll()
+        # everything a path of one or more steps leads to, from the edges as they were given
+        frontier = list(reached)
+        while frontier:
+            for u in successors.get(frontier.pop(), ()):
+                if u not in reached:
+                    reached.add(u)
+                    frontier.append(u)
+                    edges.add((w, u))
+                    changed = True
     return changed
 
 
@@ -825,48 +858,123 @@ def _find_beta(b: _Branch):
     return None
 
 
-def _find_diamond(b: _Branch):
-    """Return ``(w, f, relname, body)`` for an unexpanded diamond, or None."""
+def _open_diamonds(b: _Branch, w: int):
+    """The diamonds of ``w`` that have no world of their own: ``(f, relname, body)`` each."""
+    for f in b.tv[w]:
+        if (w, f) in b.expanded:
+            continue
+        kind = _decompose(f)
+        if kind[0] == "dia":
+            yield f, kind[1], kind[2]
+
+
+def _find_diamond(b: _Branch, ctx: _Ctx):
+    """Return ``(w, f, relname, body)`` for a diamond that needs a new world, or None.
+
+    A diamond that a world of a cluster already fulfils, or whose world is blocked, is
+    passed over but stays on the branch: the labels can still grow, and the next call asks
+    again (see the module docstring's "Termination").
+    """
     for w in b.tv:
-        for f in b.tv[w]:
-            if (w, f) in b.expanded:
-                continue
-            kind = _decompose(f)
-            if kind[0] == "dia":
-                return (w, f, kind[1], kind[2])
+        for f, relname, body in _open_diamonds(b, w):
+            if (not _fulfilled(b, w, relname, body, ctx)
+                    and _blocker(b, w, relname, ctx) is None):
+                return (w, f, relname, body)
     return None
 
 
-def _blocked(b: _Branch, w: int, relname: str, ctx: _Ctx) -> bool:
-    """Subset-blocking for transitive relations: an earlier world subsumes ``w``.
+def _is_euclidean(conds: Tuple[str, ...]) -> bool:
+    """True iff a relation with ``conds`` is euclidean (as every symmetric transitive one is)."""
+    return "eucl" in conds or ("sym" in conds and "trans" in conds)
 
-    Only applied when the relation is transitive (where unbounded regress is
-    otherwise possible); sound for the K4 family and, with the counter-model
-    verification downstream, safe for S5/B too.
+
+def _fulfilled(b: _Branch, w: int, relname: str, body: Node, ctx: _Ctx) -> bool:
+    """True iff the relation is euclidean and a successor of ``w`` holds ``body`` already."""
+    return _is_euclidean(ctx.conds(relname)) and any(
+        a == w and body in b.tv[v] for (a, v) in b.rels.get(relname, ()))
+
+
+def _asked_of_successors(b: _Branch, w: int, relname: str) -> Tuple[set, set]:
+    """What ``w`` asks of its ``relname``-successors on a transitive relation: the bodies of
+    its diamonds, and the bodies of its boxes and of the boxes of every world that sees it."""
+    diamonds = set()
+    for f in b.tv[w]:
+        kind = _decompose(f)
+        if kind[0] == "dia" and kind[1] == relname:
+            diamonds.add(kind[2])
+    edges = b.rels.get(relname, ())
+    boxes = {body for (a, rel, body) in b.boxes
+             if rel == relname and (a == w or (a, w) in edges)}
+    return diamonds, boxes
+
+
+def _blocker(b: _Branch, w: int, relname: str, ctx: _Ctx) -> Optional[int]:
+    """The first world whose ``relname``-successors serve ``w`` as well, or None.
+
+    Only for a transitive relation that is not euclidean (see the module docstring's
+    "Termination"). The first such world is not blocked itself: what blocked it would come
+    before it and block ``w`` too.
     """
-    if "trans" not in ctx.conds(relname):
-        return False
-    sw = b.tv.get(w, _OrderedSet())
+    conds = ctx.conds(relname)
+    if "trans" not in conds or _is_euclidean(conds):
+        return None
+    ctx.poll()
+    diamonds, boxes = _asked_of_successors(b, w, relname)
     for u in b.tv:
-        if u < w and sw <= b.tv[u]:
-            return True
-    return False
+        if u < w:
+            others, passed_on = _asked_of_successors(b, u, relname)
+            if diamonds <= others and boxes <= passed_on:
+                return u
+    return None
+
+
+def _worlds_without_a_successor(b: _Branch, ctx: _Ctx):
+    """``(w, relname)`` for each box-bearing world without a successor on a serial relation."""
+    asked = _OrderedSet()
+    for (w, rel, _body) in b.boxes:
+        if "serial" in ctx.conds(rel) and not any(a == w for (a, _v) in b.rels.get(rel, ())):
+            asked.add((w, rel))
+    return asked
 
 
 def _find_seriality(b: _Branch, ctx: _Ctx):
-    """A serial relation with a box obligation at a world that has no successor."""
-    for (w, rel, _body) in b.boxes:
-        if "serial" not in ctx.conds(rel):
-            continue
-        if not any(a == w for (a, _v) in b.rels.get(rel, ())):
+    """A serial relation with a box obligation at a world that needs a successor of its own."""
+    for (w, rel) in _worlds_without_a_successor(b, ctx):
+        if _blocker(b, w, rel, ctx) is None:
             return (w, rel)
     return None
+
+
+def _link_blocked(b: _Branch, relations: dict, ctx: _Ctx) -> None:
+    """Let every blocked world see the successors of its blocker, in ``relations``.
+
+    A diamond of the blocked world is a diamond of the blocker and has its witness there; a
+    box that reaches the blocked world is passed on by the blocker to the same successors.
+    So the new edges, and those transitivity adds with them, break no obligation.
+    """
+    blocked = _OrderedSet()
+    for w in b.tv:
+        for _f, rel, _body in _open_diamonds(b, w):
+            blocked.add((w, rel))
+    for pair in _worlds_without_a_successor(b, ctx):
+        blocked.add(pair)
+    touched = _OrderedSet()
+    for (w, rel) in blocked:
+        u = _blocker(b, w, rel, ctx)
+        if u is not None:
+            edges = relations.setdefault(rel, set())
+            edges.update([(w, v) for (a, v) in b.rels.get(rel, ()) if a == u])
+            touched.add(rel)
+    for rel in touched:
+        _close_transitively(relations[rel], ctx)
 
 
 def _build_model(b: _Branch, ctx: _Ctx) -> KripkeModel:
     """Read an open saturated branch off as a Kripke model of the frame class of ``ctx``.
 
-    The valuation is the atoms of each world. A serial relation also needs a successor for a
+    The valuation is the atoms of each world. A blocked world, which was given no successors
+    of its own, sees those of its blocker (:func:`_link_blocked`). A serial relation also
+    needs a successor for a
     world that has none, and the search only gave one to a world with a box obligation, so
     every other dead end of such a relation sees itself here: the self-loop adds no obligation
     (the world has no box of that relation to satisfy) and keeps a transitive, symmetric or
@@ -892,6 +1000,7 @@ def _build_model(b: _Branch, ctx: _Ctx) -> KripkeModel:
         valuation[w] = {key_text(f) for f in s
                         if isinstance(f, Atom) and not is_truth_constant(f)} | always
     relations = {r: set(e) for r, e in b.rels.items()}
+    _link_blocked(b, relations, ctx)
     worlds = set(b.tv) | {0}
     completed = _OrderedSet()
     for rel in _relnames(b):
@@ -1019,13 +1128,12 @@ def _solve(b: _Branch, ctx: _Ctx):
             return ("closed", None) if all_closed else ("unknown", None)
 
         # 3) an unfulfilled diamond?
-        dia = _find_diamond(b)
+        dia = _find_diamond(b, ctx)
         if dia is not None:
             w, f, relname, body = dia
             b.expanded.add((w, f))
-            if _blocked(b, w, relname, ctx):
-                continue
             if b.wcount >= ctx.max_worlds:
+                ctx.exhausted = True
                 return ("unknown", None)
             v = b.wcount
             b.wcount += 1
@@ -1039,6 +1147,7 @@ def _solve(b: _Branch, ctx: _Ctx):
         if ser is not None:
             w, relname = ser
             if b.wcount >= ctx.max_worlds:
+                ctx.exhausted = True
                 return ("unknown", None)
             v = b.wcount
             b.wcount += 1
@@ -1064,7 +1173,8 @@ _EQUALITY_ATOM_READING = ("an atom is a propositional letter: a branch closes on
 
 
 def _reject_equality(formulas) -> None:
-    """Refuse an equality / disequality atom ANYWHERE in ``formulas``, by name.
+    """Refuse an atom that is no propositional letter ANYWHERE in ``formulas``, by name:
+    an equality or disequality, and one that holds a cardinality term.
 
     A whole-tree scan of every formula, run by :func:`_run` before anything else
     touches them (see the module docstring's "Equality is NOT interpreted here").
@@ -1243,12 +1353,17 @@ def _run(formulas, frame: str, systems, max_worlds: int, max_steps: int,
         root.facts = frozenset(membership)
         for f in formulas:
             _assert(root, 0, f)
-        return _solve(root, ctx)
+        outcome = _solve(root, ctx)
+        if causes is not None and outcome[0] == "unknown":
+            causes.append("budget" if ctx.exhausted else "model")
+        return outcome
     except RecursionError:
         if causes is not None:
             causes.append("nesting")
         return ("unknown", None)
     except DeadlineReached:
+        if causes is not None:
+            causes.append("budget")
         return ("unknown", None)
 
 
@@ -1344,7 +1459,9 @@ def modal_decide(formula: Node, frame: str = "K", systems=None,
       :func:`satisfies_modal` and a model of the frame (see :func:`modal_countermodel`).
     * ``"unknown"`` — the search hit the world/step bound or the deadline, the formula
       is nested too deeply for the recursive walks, or an open branch's
-      model failed verification (so neither verdict is safe to assert).
+      model failed verification (so neither verdict is safe to assert). The last happens
+      only for a formula with a construct this tableau has no rule for; over the named
+      systems the propositional formulas are decided.
 
     Mirrors the valid / invalid / unknown contract of the local-Isabelle runner
     (:func:`~unicode_logic_kit.hol.isabelle_runner.isabelle_decide_modal`), but runs
@@ -1359,24 +1476,38 @@ def modal_decide(formula: Node, frame: str = "K", systems=None,
 def _decide_explained(formula: Node, frame: str = "K", systems=None,
                       max_worlds: int = 400, max_steps: int = 200000,
                       bridges=None, timeout: Optional[int] = None) -> Tuple[str, bool]:
-    """:func:`modal_decide`'s answer, and whether the recursion limit ended one of its walks.
+    """:func:`modal_decide`'s answer, and whether the recursion limit ended one of its walks
+    (:func:`_decide_with_cause` with the cause ``"nesting"``)."""
+    answer, cause = _decide_with_cause(formula, frame, systems, max_worlds, max_steps, bridges,
+                                       timeout)
+    return answer, cause == "nesting"
 
-    The second component is true only next to ``"unknown"``: the formula was not read to its
-    end (or its candidate countermodel could not be checked to its end) because a walk over
-    it recursed deeper than the interpreter allows. A caller that reports the answer can then
-    name the bound that was hit instead of guessing between it and the search budget.
+
+def _decide_with_cause(formula: Node, frame: str = "K", systems=None,
+                       max_worlds: int = 400, max_steps: int = 200000,
+                       bridges=None, timeout: Optional[int] = None) -> Tuple[str, Optional[str]]:
+    """:func:`modal_decide`'s answer, and next to ``"unknown"`` what kept it from another one.
+
+    * ``"nesting"``: the formula was not read to its end (or its candidate countermodel not
+      checked to its end), because a walk over it recursed deeper than the interpreter allows;
+    * ``"budget"``: ``max_worlds``, ``max_steps`` or ``timeout`` ended the search;
+    * ``"model"``: the search ended, but the model of an open branch does not falsify the
+      formula or could not be evaluated. The formula then holds a construct this tableau has
+      no rule for (common knowledge, a negated distributed-knowledge formula, a quantifier
+      as an opaque letter); no larger bound would help.
     """
     causes: List[str] = []
     res, model = _run([Not(formula)], frame, systems, max_worlds, max_steps, bridges, timeout,
                       causes=causes)
     if res == "closed":
-        return "valid", False
+        return "valid", None
     if res == "open" and model is not None:
         try:
             if not satisfies_modal(formula, model, 0):
-                return "invalid", False
+                return "invalid", None
+            causes.append("model")
         except RecursionError:
             causes.append("nesting")  # unverifiable candidate → honest "unknown"
         except (NotImplementedError, ValueError, TypeError, KeyError):
-            pass                      # unverifiable candidate → honest "unknown"
-    return "unknown", bool(causes)
+            causes.append("model")    # unverifiable candidate → honest "unknown"
+    return "unknown", causes[-1]

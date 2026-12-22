@@ -7,12 +7,12 @@ and first-order fragment.
 
 **Soundness is free.** Whatever the search assembles is handed to ``check_proof``
 before it is returned, so a bug in the search or the proof-assembly can only make
-it *fail to find* a proof — never return an unsound one. Like
-:func:`resolution.prove`, the search is sound and, under its depth bound,
-*incomplete*: ``find_fitch_proof`` returning ``None`` means "no proof found within
-the bound", never "not a theorem".
+it *fail to find* a proof — never return an unsound one. ``find_fitch_proof``
+returning ``None`` means "no proof found within the bounds"; for a first-order
+problem that is all it can mean.
 
-Strategy (classical natural deduction):
+Two searches run one after the other. The **goal-directed** one looks for a short,
+readable proof with introduction and elimination rules, within a depth bound:
 
 1. **Forward saturation** — cheap eliminations (∧E, →E, ↔E, ¬¬E, ⊥I, and bounded
    ∀E instantiation) are applied to a fixpoint, so anything directly derivable is
@@ -22,23 +22,31 @@ Strategy (classical natural deduction):
    eigenvariable box, ∃I via a witness term).
 3. **Elimination by case split** — ∨E over an available disjunction, ∃E over an
    available existential (with a fresh eigenvariable).
-4. **Reductio (RAA)** — assume ¬goal and derive ⊥; this is what makes the search
-   classically complete for the propositional fragment (it proves goals, such as
-   ``P ∨ ¬P``, that no introduction rule reaches).
+4. **Reductio (RAA)** — assume ¬goal and derive ⊥; it proves goals, such as
+   ``P ∨ ¬P``, that no introduction rule reaches.
+
+The **systematic** one (:class:`_Systematic`) is what makes the search complete for the
+propositional fragment. It has a rule for every connective in both roles, as the goal
+and as a hypothesis, and each rule is invertible: its subgoals hold whenever the sequent
+does. So it never has to try an alternative, a hypothesis is used up when its rule has
+run, and a branch that ends with nothing left to use is a countermodel. Quantifiers are
+instantiated in rounds at a growing pool of terms. It runs first: it decides a
+propositional problem, and once it has a proof the goal-directed search only looks for a
+shorter one.
 
 Public API: :func:`find_fitch_proof`, :func:`fitch_prove`, :func:`is_valid_fitch`.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 from ..fol.nodes import (
-    Node, Atom, Not, And, Or, Implies, Iff, Quantifier, Variable, Constant, Function,
+    Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Variable, Constant,
 )
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import is_true_constant
 from .fitch import (
-    Proof, Subproof, Line, premise, assume, line, flag,
-    FALSUM, is_falsum, verify_proof, _canon_q, _subst_var, _free_vars, _q_kind, _is_term,
+    Proof, Subproof, Line, premise, assume, line, flag, closed_terms,
+    FALSUM, is_falsum, verify_proof, _canon_q, _subst_var, _free_vars, _q_kind, _term_rank,
 )
 from .._deadline import time_limited
 
@@ -54,6 +62,7 @@ from .._deadline import time_limited
 #   ("orE",  disj_deriv, A, B, body1, body2, goal)  — ∨E
 #   ("allI", x, phi, e, body)                — ∀I: flag box [e ⊢ phi[x:=e]]
 #   ("exE",  ex_deriv, e, phi_e, body, goal) — ∃E: box [assume phi_e flag e ⊢ goal]
+#   ("let",  f, deriv, body)                 — derive f first; body cites it as ("ref", f)
 
 Deriv = tuple
 
@@ -61,22 +70,6 @@ Deriv = tuple
 # ---------------------------------------------------------------------------
 # Terms and fresh variables
 # ---------------------------------------------------------------------------
-
-def _ground_terms(node: Node, acc: set) -> None:
-    """Collect closed (variable-free) constant/function terms occurring in ``node``."""
-    if isinstance(node, (Constant,)):
-        acc.add(node)
-    elif isinstance(node, Function):
-        if not _free_vars(node):
-            acc.add(node)
-        for a in node.args:
-            _ground_terms(a, acc)
-    elif isinstance(node, Atom):
-        for a in node.args:
-            _ground_terms(a, acc)
-    else:
-        for child in node._child_nodes():
-            _ground_terms(child, acc)
 
 
 def _all_names(node: Node, acc: set) -> None:
@@ -89,23 +82,37 @@ def _all_names(node: Node, acc: set) -> None:
         _all_names(child, acc)
 
 
+def _in_order(terms) -> List[Node]:
+    """``terms`` in the order a search tries them: shallow terms first (a pool that is cut
+    then never starves a small term for ever deeper ones), those without a parameter before
+    the others, and last by the bare names of the constants, so that the quotes of a quoted
+    constant play no part in it."""
+    return sorted(terms, key=lambda t: (t.depth(), _term_rank(t), key_text(t)))
+
+
+#: Steps of one goal-directed attempt (one depth), and of one systematic search.
+_ATTEMPT_STEPS = 60000
+#: Steps of a goal-directed attempt when a proof is already in hand and only a shorter one
+#: is looked for.
+_POLISH_STEPS = 2000
+
+
 class _Search:
     """Holds the immutable problem context (term pool, fresh-name source, budget)."""
 
-    def __init__(self, premises: List[Node], goal: Node, max_depth: int):
+    def __init__(self, premises: List[Node], goal: Node, max_depth: int,
+                 steps: int = _ATTEMPT_STEPS):
         self.max_depth = max_depth
-        self.budget = [60000]                 # per-attempt step backstop
+        self.budget = [steps]                 # per-attempt step backstop
         names: set = set()
         terms: set = set()
         for f in list(premises) + [goal]:
             _all_names(f, names)
-            _ground_terms(f, terms)
+            terms |= closed_terms(f)
         if not terms:
             terms.add(Constant("a"))          # a witness/instantiation term must exist
         self.used_names = names
-        # ordered by the bare names of the constants, so that the quotes of a quoted constant
-        # play no part in which term is tried first
-        self.base_terms = sorted(terms, key=key_text)
+        self.base_terms = _in_order(terms)
         self._eigen = [0]
 
     def fresh_var(self) -> Variable:
@@ -327,6 +334,314 @@ def _try_intro(derivs: Dict[Node, Deriv], goal: Node, depth: int,
 
 
 # ---------------------------------------------------------------------------
+# The systematic search: invertible rules only
+# ---------------------------------------------------------------------------
+
+class _NoProof(Exception):
+    """The systematic search met a branch it cannot close.
+
+    ``refuted`` is True when the branch is a countermodel (every rule has run and nothing
+    contradicts), False when a bound ended the search before that was known."""
+
+    def __init__(self, refuted: bool):
+        super().__init__(refuted)
+        self.refuted = refuted
+
+
+#: A finished part of a proof: the derivation, and the formulas it cites from its context.
+_Part = Tuple[Deriv, FrozenSet[Node]]
+
+
+class _Systematic:
+    """Derive a goal from hypotheses by rules whose subgoals hold whenever the sequent does.
+
+    ``facts`` is the set of formulas that can be cited; ``todo`` are the facts whose rule
+    has not run yet, in order. A goal with an introduction rule that is invertible (∧, →, ¬,
+    ↔, ∀) is reduced by it. Any other goal is assumed false, and ⊥ is derived: every fact
+    of ``todo`` is then taken apart by its own rule and dropped from ``todo``,
+
+    ==========  =====================================================================
+    ``A ∧ B``   ∧E twice
+    ``¬¬A``     ¬E
+    ``A ∨ B``   ∨E: ⊥ from ``A`` and ⊥ from ``B``
+    ``A → B``   prove ``A`` and go on with ``B`` (if ``A`` is not provable, ``¬A`` refutes
+                the sequent)
+    ``A ↔ B``   prove ``A`` by refuting ``¬A`` (which gives ``¬B``); go on with both sides
+    ``¬A``      prove ``A``, for a compound ``A``
+    ``∃x A``    ∃E with a fresh eigenvariable
+    ``∀x A``    instances at every term of the pool, in rounds; ``¬∃x A`` likewise
+    ==========  =====================================================================
+
+    A branch that has used everything and holds no contradictory pair makes its literals
+    true together, so the sequent is not provable and the whole search ends
+    (:class:`_NoProof`). Every step gets a fact into ``facts`` as a line of its own (the tag
+    ``let``) and keeps the line only if something cites it.
+    """
+
+    #: How many terms one round of instantiation may use.
+    MAX_TERMS = 12
+
+    def __init__(self, ctx: "_Search", rounds: int):
+        self.ctx = ctx
+        self.rounds = rounds
+
+    # -- building blocks ----------------------------------------------------
+
+    @staticmethod
+    def _cite(f: Node) -> _Part:
+        return ("ref", f), frozenset((f,))
+
+    @staticmethod
+    def _step(rule: str, formula: Node, *parts: _Part, extra=()) -> _Part:
+        """A flat rule applied to finished parts."""
+        uses = frozenset().union(*(uses for _, uses in parts))
+        return ("rule", rule, formula, [d for d, _ in parts], extra), uses
+
+    @staticmethod
+    def _boxed(part: _Part, assumption: Node) -> _Part:
+        """``part`` as the body of a box that assumes ``assumption``."""
+        return part[0], part[1] - {assumption}
+
+    @staticmethod
+    def _with(formula: Node, part: _Part, body: _Part) -> _Part:
+        """``body`` after a line that derives ``formula`` by ``part`` (if it is cited)."""
+        if formula not in body[1]:
+            return body
+        return (("let", formula, part[0], body[0]), part[1] | (body[1] - {formula}))
+
+    def _refute(self, facts, todo, assumption: Node, gammas, terms) -> _Part:
+        """⊥ from the facts and ``assumption``, as the body of a box."""
+        return self._boxed(self.falsum(facts | {assumption}, todo + (assumption,), gammas, terms),
+                           assumption)
+
+    # -- the goal -----------------------------------------------------------
+
+    def goal(self, facts: FrozenSet[Node], todo: Tuple[Node, ...], goal: Node,
+             gammas: Tuple, terms: Tuple[Node, ...]) -> _Part:
+        """A derivation of ``goal`` from ``facts``; raises :class:`_NoProof` if there is none."""
+        if self.ctx.budget[0] <= 0:
+            raise _NoProof(refuted=False)
+        self.ctx.budget[0] -= 1
+        if goal in facts:
+            return self._cite(goal)
+        if goal == FALSUM:
+            return self.falsum(facts, todo, gammas, terms)
+        if is_falsum(goal):
+            return self._step("⊥E", goal, self.falsum(facts, todo, gammas, terms))
+        if is_true_constant(goal):
+            return ("rule", "⊤I", goal, [], ()), frozenset()
+        if isinstance(goal, And):
+            return self._step("∧I", goal, self.goal(facts, todo, goal.left, gammas, terms),
+                              self.goal(facts, todo, goal.right, gammas, terms))
+        if isinstance(goal, Implies):
+            body, uses = self._boxed(
+                self.goal(facts | {goal.left}, todo + (goal.left,), goal.right, gammas, terms),
+                goal.left)
+            return ("impI", goal.left, goal.right, body), uses
+        if isinstance(goal, Not):
+            body, uses = self._refute(facts, todo, goal.formula, gammas, terms)
+            return ("notI", goal.formula, body), uses
+        if isinstance(goal, Iff):
+            a, b = goal.left, goal.right
+            there, uses1 = self._boxed(self.goal(facts | {a}, todo + (a,), b, gammas, terms), a)
+            back, uses2 = self._boxed(self.goal(facts | {b}, todo + (b,), a, gammas, terms), b)
+            return ("iffI", a, b, there, back), uses1 | uses2
+        if _q_kind(goal) == "∀":
+            e = self.ctx.fresh_var()
+            body, uses = self.goal(facts, todo, _subst_var(goal.formula, goal.variable, e),
+                                   gammas, terms + (e,))
+            return ("allI", goal.variable, goal.formula, e, body), uses
+        denied = Not(goal)
+        if isinstance(goal, Or):
+            if denied in facts:
+                return self._disjunct(facts, todo, goal, gammas, terms)
+            contradiction = self._step(
+                "⊥I", FALSUM, self._disjunct(facts | {denied}, todo, goal, gammas, terms),
+                self._cite(denied))
+            body, uses = self._boxed(contradiction, denied)
+        elif denied in facts:
+            return self._step("⊥E", goal, self.falsum(facts, todo, gammas, terms))
+        else:
+            body, uses = self._refute(facts, todo, denied, gammas, terms)
+        return ("raa", goal, body), uses
+
+    def _disjunct(self, facts, todo, goal: Or, gammas, terms) -> _Part:
+        """``A ∨ B`` from the facts, among which is ``¬(A ∨ B)``: that gives ``¬A``, so ``B``
+        has to follow."""
+        a, b = goal.left, goal.right
+        not_a = Not(a)
+        body, uses = self._boxed(
+            self._step("⊥I", FALSUM, self._step("∨I", goal, self._cite(a)),
+                       self._cite(Not(goal))), a)
+        rest = self.goal(facts | {not_a}, todo + (not_a,), b, gammas, terms)
+        return self._with(not_a, (("notI", a, body), uses), self._step("∨I", goal, rest))
+
+    # -- the contradiction --------------------------------------------------
+
+    def falsum(self, facts: FrozenSet[Node], todo: Tuple[Node, ...],
+               gammas: Tuple, terms: Tuple[Node, ...]) -> _Part:
+        """A derivation of ⊥ from ``facts``; raises :class:`_NoProof` if there is none."""
+        if self.ctx.budget[0] <= 0:
+            raise _NoProof(refuted=False)
+        self.ctx.budget[0] -= 1
+        for f in todo:                       # the only facts that are new since the last look
+            if is_falsum(f):
+                return self._cite(f) if f == FALSUM else self._step("⊥E", FALSUM, self._cite(f))
+            if Not(f) in facts:
+                return self._step("⊥I", FALSUM, self._cite(f), self._cite(Not(f)))
+            if isinstance(f, Not):
+                if f.formula in facts:
+                    return self._step("⊥I", FALSUM, self._cite(f.formula), self._cite(f))
+                if is_true_constant(f.formula):
+                    truth = ("rule", "⊤I", f.formula, [], ()), frozenset()
+                    return self._step("⊥I", FALSUM, truth, self._cite(f))
+
+        todo = tuple(f for f in todo if not self._is_spent(f, facts))
+        universals = tuple(f for f in todo if self._matrix(f) is not None)
+        if universals:
+            gammas = gammas + universals
+            todo = tuple(f for f in todo if f not in universals)
+        if not todo:
+            return self._instances(facts, gammas, terms)
+        f = min(todo, key=self._cost)
+        rest = tuple(g for g in todo if g != f)
+
+        def go_on(*derived: Tuple[Node, _Part]) -> _Part:
+            """⊥ from the facts and the ``derived`` ones, each on a line of its own."""
+            new = tuple(g for g, _ in derived if g not in facts)
+            part = self.falsum(facts | set(new), rest + new, gammas, terms)
+            for g, how in reversed(derived):
+                if g in new:
+                    part = self._with(g, how, part)
+            return part
+
+        cited = self._cite(f)
+        if isinstance(f, And):
+            return go_on((f.left, self._step("∧E", f.left, cited)),
+                         (f.right, self._step("∧E", f.right, cited)))
+        if isinstance(f, Not):
+            g = f.formula
+            if isinstance(g, Not):
+                return go_on((g.formula, self._step("¬E", g.formula, cited)))
+            return self._step("⊥I", FALSUM, self.goal(facts, rest, g, gammas, terms), cited)
+        if isinstance(f, Or):
+            left, uses1 = self._refute(facts, rest, f.left, gammas, terms)
+            right, uses2 = self._refute(facts, rest, f.right, gammas, terms)
+            return ("orE", ("ref", f), f.left, f.right, left, right, FALSUM), uses1 | uses2 | {f}
+        if isinstance(f, Implies):
+            antecedent = self.goal(facts, rest, f.left, gammas, terms)
+            return go_on((f.right, self._step("→E", f.right, cited, antecedent)))
+        if isinstance(f, Iff):
+            a, b = f.left, f.right
+            if a not in facts and b not in facts:
+                return go_on((a, self._left_side(facts, rest, f, gammas, terms)),
+                             (b, self._step("↔E", b, cited, self._cite(a))))
+            one, other = (a, b) if a in facts else (b, a)
+            return go_on((other, self._step("↔E", other, cited, self._cite(one))))
+        # ∃x A
+        e = self.ctx.fresh_var()
+        phi_e = _subst_var(f.formula, f.variable, e)
+        body, uses = self._refute(facts, rest, phi_e, gammas, terms + (e,))
+        return ("exE", ("ref", f), e, phi_e, body, FALSUM), uses | {f}
+
+    def _left_side(self, facts, rest, f: Iff, gammas, terms) -> _Part:
+        """``A`` from ``A ↔ B`` and the facts: assume ``¬A``, get ``¬B`` with it, refute both."""
+        a, b = f.left, f.right
+        not_a, not_b = Not(a), Not(b)
+        inner, uses = self._boxed(
+            self._step("⊥I", FALSUM, self._step("↔E", a, self._cite(f), self._cite(b)),
+                       self._cite(not_a)), b)
+        refuted = self.falsum(facts | {not_a, not_b}, rest + (not_a, not_b), gammas, terms)
+        body, uses = self._boxed(self._with(not_b, (("notI", b, inner), uses), refuted), not_a)
+        return ("raa", a, body), uses
+
+    @staticmethod
+    def _matrix(f: Node):
+        """``(variable, body, negated)`` of a fact that says something of every element."""
+        if _q_kind(f) == "∀":
+            return f.variable, f.formula, False
+        if isinstance(f, Not) and _q_kind(f.formula) == "∃":
+            return f.formula.variable, f.formula.formula, True
+        return None
+
+    @staticmethod
+    def _is_spent(f: Node, facts: FrozenSet[Node]) -> bool:
+        """True iff taking the fact ``f`` apart tells nothing new: a literal, a disjunction or
+        an implication that another fact already makes true, or the truth constant."""
+        core = f.formula if isinstance(f, Not) else f
+        if isinstance(core, Atom) or is_falsum(core):
+            return True
+        if isinstance(f, Or):
+            return f.left in facts or f.right in facts
+        if isinstance(f, Implies):
+            return f.right in facts or Not(f.left) in facts
+        if isinstance(f, Iff):
+            return ((f.left in facts and f.right in facts)
+                    or (Not(f.left) in facts and Not(f.right) in facts))
+        return False
+
+    @staticmethod
+    def _cost(f: Node) -> int:
+        """The rules that open no second branch come first."""
+        if isinstance(f, And) or _q_kind(f) == "∃":
+            return 0
+        if isinstance(f, Not):
+            return 0 if isinstance(f.formula, (Not, Or, Implies, Quantifier)) else 1
+        return 1
+
+    def _instances(self, facts, gammas, terms) -> _Part:
+        """⊥ from new instances of the universal facts, or :class:`_NoProof`."""
+        everything = set(terms).union(*(closed_terms(f) for f in facts))
+        pool = _in_order(everything)[:self.MAX_TERMS]
+        derived = []
+        for f in gammas:
+            variable, body, negated = self._matrix(f)
+            for t in pool:
+                inst = _subst_var(body, variable, t)
+                if not negated:
+                    new, part = inst, self._step("∀E", inst, self._cite(f), extra=(t,))
+                else:
+                    new = Not(inst)
+                    inner, uses = self._boxed(self._step(
+                        "⊥I", FALSUM,
+                        self._step("∃I", f.formula, self._cite(inst), extra=(t,)),
+                        self._cite(f)), inst)
+                    part = ("notI", inst, inner), uses
+                if new not in facts and all(new != g for g, _ in derived):
+                    derived.append((new, part))
+        if not derived:
+            # Every universal has been asked about every term: with the terms for elements
+            # the branch is a countermodel, unless the pool was cut.
+            raise _NoProof(refuted=len(everything) <= self.MAX_TERMS)
+        if self.rounds <= 0:
+            raise _NoProof(refuted=False)
+        new = tuple(g for g, _ in derived)
+        self.rounds -= 1
+        try:
+            part = self.falsum(facts | set(new), new, gammas, terms)
+        finally:
+            self.rounds += 1
+        for g, how in reversed(derived):
+            part = self._with(g, how, part)
+        return part
+
+
+def _systematic_proof(premises: List[Node], goal: Node,
+                      rounds: int) -> Tuple[Optional[Deriv], bool]:
+    """``(derivation, refuted)``: the systematic derivation of ``goal`` from ``premises``, or
+    None; ``refuted`` says that there is none because the search ended in a countermodel, and
+    not because it reached its bound of ``rounds`` rounds of instantiation or of steps."""
+    ctx = _Search(premises, goal, rounds)
+    todo = tuple(dict.fromkeys(premises))
+    try:
+        part = _Systematic(ctx, rounds).goal(frozenset(todo), todo, goal, (),
+                                             tuple(ctx.base_terms))
+        return part[0], False
+    except _NoProof as stopped:
+        return None, stopped.refuted
+
+
+# ---------------------------------------------------------------------------
 # Assembly: abstract derivation -> a numbered Fitch Proof
 # ---------------------------------------------------------------------------
 
@@ -345,6 +660,10 @@ class _Asm:
 
 def _emit(deriv: Deriv, asm: "_Asm") -> int:
     """Emit the lines for ``deriv`` into ``asm`` and return the line number of its result."""
+    while deriv[0] == "let":
+        _, formula, how, deriv = deriv
+        if formula not in asm.available:
+            asm.available[formula] = _emit(how, asm)
     tag = deriv[0]
 
     if tag == "ref":
@@ -468,19 +787,38 @@ def _assemble(premises: List[Node], goal: Node, deriv: Deriv) -> Proof:
 # Public API
 # ---------------------------------------------------------------------------
 
+def _in_the_rules_language(node: Node) -> Node:
+    """``node`` without the two symbols the rule table has no rule for: ``A ⊕ B`` is
+    ``(A ∨ B) ∧ ¬(A ∧ B)`` and ``s ≠ t`` is ``¬(s = t)``."""
+    node = node.map_children(_in_the_rules_language)
+    if isinstance(node, Xor):
+        return And(Or(node.left, node.right), Not(And(node.left, node.right)))
+    if isinstance(node, Atom) and node.predicate == "≠" and len(node.args) == 2:
+        return Not(Atom("=", node.args))
+    return node
+
+
 @time_limited
 def find_fitch_proof(premises, conclusion: Node, max_depth: int = 8) -> Optional[Proof]:
     """Search for a Fitch proof of ``premises ⊢ conclusion``; return it or ``None``.
 
-    Goal-directed backtracking over the classical propositional + first-order rules.
     The returned proof is re-validated by ``check_proof`` before it is handed back,
-    so the result is always a genuinely valid proof (or ``None``). ``None`` means "no
-    proof found within ``max_depth``", never "not a theorem" — the search is sound
-    but, under its depth bound, incomplete (first-order provability is undecidable).
+    so the result is always a genuinely valid proof (or ``None``). The search is complete
+    for the propositional fragment: whatever ``max_depth`` is, a propositional entailment
+    that holds gets a proof, unless the step budget runs out (the number of steps can be
+    exponential in the size of the problem). An atom is an opaque letter there, so what
+    follows from the meaning of ``=`` alone is not found. First-order provability is
+    undecidable: ``max_depth`` bounds the depth of the goal-directed search and the rounds
+    in which quantifiers are instantiated, and ``None`` means "no proof found within
+    ``max_depth``", never "not a theorem". A formula nested deeper than the interpreter's
+    recursion limit lets the search walk is a bound too and gives ``None``.
 
-    ``Contrast`` and ``Count`` are reduced to their classical readings up front
-    (∧ and the distinct-witnesses expansion), so the returned proof derives the
-    reduced formula. A MODAL input is rejected with a pointer — this search has
+    Some input is reduced up front to what the rules speak of, and the returned proof then
+    derives the reduced formula from the reduced premises: ``Contrast`` to ``∧``, ``Count``
+    to the distinct-witnesses expansion, ``A ⊕ B`` to ``(A ∨ B) ∧ ¬(A ∧ B)``, ``s ≠ t`` to
+    ``¬(s = t)``. Many-sorted input is read through its guard image, with the sort axioms as
+    further premises, exactly as :func:`~unicode_logic_kit.atp.tableau.tableau_closed` reads
+    it. A MODAL input is rejected with a pointer — this search has
     no modal rules, and silently treating a modal operator as an opaque atom
     used to return a misleading ``None`` for valid entailments like
     ``□(P→Q), □P ⊢ □Q``; :func:`fitch_prove` / :func:`is_valid_fitch` instead
@@ -495,31 +833,52 @@ def find_fitch_proof(premises, conclusion: Node, max_depth: int = 8) -> Optional
     """
     from ..fol._msfl_nodes import _reduce_nl_nodes
     from .modal_tableau import has_modal
-    from .tableau import _reject_exotic
-    _reject_exotic(list(premises) + [conclusion], "find_fitch_proof")
-    premises = [_reduce_nl_nodes(p) for p in premises]
-    conclusion = _reduce_nl_nodes(conclusion)
-    if any(has_modal(f) for f in premises + [conclusion]):
+    from .tableau import _reject_exotic, _lower_sorted
+    problem = list(premises) + [conclusion]
+    try:
+        _reject_exotic(problem, "find_fitch_proof")
+        modal = any(has_modal(f) for f in problem)
+    except RecursionError:
+        return None
+    if modal:
         raise NotImplementedError(
             "find_fitch_proof: no proof search over the modal natural-deduction "
             "rules (a modal operator treated as an opaque atom would silently "
             "yield None for valid modal entailments). Decide validity with "
             "fitch_prove / is_valid_fitch (which route to the modal tableau), or "
             "check a hand-written modal Fitch proof with check_proof.")
-    premises = [_canon_q(p) for p in premises]
-    goal = _canon_q(conclusion)
+    try:
+        lowered = _lower_sorted(problem)     # the images of the problem, then the sort axioms
+        images = [_canon_q(_in_the_rules_language(_reduce_nl_nodes(f))) for f in lowered]
+        goal = images.pop(len(problem) - 1)
+        return _find(images, goal, max_depth)
+    except RecursionError:
+        return None
+
+
+def _find(premises: List[Node], goal: Node, max_depth: int) -> Optional[Proof]:
+    """The two searches of :func:`find_fitch_proof` on a problem in the rules' language."""
+    def checked(deriv: Optional[Deriv]) -> Optional[Proof]:
+        if deriv is None:
+            return None
+        proof = _assemble(premises, goal, deriv)
+        return proof if verify_proof(proof).ok else None
+
+    derivation, refuted = _systematic_proof(premises, goal, max_depth)
+    if refuted:
+        return None
+    in_hand = checked(derivation)
     base = {p: ("ref", p) for p in premises}
     # Iterative deepening: try increasing depth bounds so a shallow proof is found
     # before the search explores deep, fruitless branches. Each level gets a fresh
     # step budget and eigenvariable counter.
+    steps = _ATTEMPT_STEPS if in_hand is None else _POLISH_STEPS
     for depth in range(1, max_depth + 1):
-        ctx = _Search(premises, goal, depth)
-        deriv = _search(base, goal, depth, ctx, ctx.base_terms)
-        if deriv is not None:
-            proof = _assemble(premises, goal, deriv)
-            if verify_proof(proof).ok:
-                return proof
-    return None
+        ctx = _Search(premises, goal, depth, steps)
+        proof = checked(_search(base, goal, depth, ctx, ctx.base_terms))
+        if proof is not None:
+            return proof
+    return in_hand
 
 
 @time_limited

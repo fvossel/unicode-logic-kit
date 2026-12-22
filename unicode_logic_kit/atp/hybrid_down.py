@@ -30,16 +30,45 @@ on a model the caller already has).
 This is a thin combinator over two already-complete, already-tested routes:
 no new semantic rule is added here, and no ``Verdict`` this module returns
 carries a status either underlying route would not have produced on its own.
+Both routes are asked the SAME question, with the same ``frame`` and ``systems``.
+A route that cannot take the question (a node it does not translate, a system it
+cannot state) has said nothing about it: its refusal is recorded and the other
+route is asked.
 """
 
-from typing import Dict, Optional
+import time
+from typing import Callable, Dict, Optional, Tuple
 
+from ..fol.frames import resolve_frame
 from ..fol.nodes import Node
 from ..fol.modal_translation import down_is_valid
 from .kripke_enum import KripkeEnumBackend
 from .protocol import PROVED, REFUTED, UNKNOWN, Verdict
 
 __all__ = ["down_decide"]
+
+
+def _ask(route: str, call: Callable[[], Verdict]) -> Tuple[Verdict, Optional[Exception]]:
+    """``call()`` and None, or an ``unsupported`` verdict in the name of ``route`` and the
+    exception by which it refused the question."""
+    start = time.perf_counter()
+    try:
+        return call(), None
+    except (NotImplementedError, ValueError) as exc:
+        return Verdict(UNKNOWN, route, logic="hybrid", reason="unsupported", detail=str(exc),
+                       wall_time=time.perf_counter() - start), exc
+
+
+def _systems_to_state(systems: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """``systems`` without a deontic system that :func:`down_is_valid` asserts anyway.
+
+    Its deontic relation is always serial and nothing else, so it can take that system
+    without being told, and has to refuse every other one."""
+    if not systems or "deontic" not in systems:
+        return systems
+    if set(resolve_frame(systems["deontic"])) != set(resolve_frame("KD")):
+        return systems
+    return {family: system for family, system in systems.items() if family != "deontic"}
 
 
 def down_decide(formula: Node, frame: str = "K", timeout: int = 10000,
@@ -66,6 +95,12 @@ def down_decide(formula: Node, frame: str = "K", timeout: int = 10000,
       (so a caller can see whether Z3 timed out / found nothing to prove, and
       separately why the bounded search did not find a countermodel either).
 
+    A formula the standard translation has no clause for (Until, Since, common knowledge,
+    an announcement, an object quantifier) is no question to ``down_is_valid``: its refusal
+    goes into the ``detail`` and the bounded search is asked all the same. So it is with a
+    frame or a system only one of the routes can state (``GL``, or a deontic system other
+    than KD, for the search; an assertive or bouletic system for ``down_is_valid``).
+
     This never returns ``REFUTED`` for a formula ``down_is_valid`` alone
     reported ``PROVED`` for (only one of the two branches ever runs — see
     above), and it never returns ``PROVED`` from anywhere but
@@ -87,12 +122,18 @@ def down_decide(formula: Node, frame: str = "K", timeout: int = 10000,
             candidate model with ``reason="timeout"`` when that runs out — on
             top of its own budget, ``max_worlds``/``max_atoms``/``max_models``,
             below.
-        systems, max_worlds, max_atoms, max_models: forwarded verbatim to
+        systems: the frame systems of the other families (``{"epistemic": "S5"}``), for
+            both routes alike.
+        max_worlds, max_atoms, max_models: forwarded verbatim to
             :class:`KripkeEnumBackend`'s ``decide`` (equivalently,
             :func:`~unicode_logic_kit.atp.kripke_enum.modal_enum_search`) — see
             their docstrings.
+
+    Raises:
+        ValueError: neither route knows the ``frame`` or a system or family of ``systems``.
     """
-    proved = down_is_valid(formula, frame=frame, timeout=timeout)
+    proved, _ = _ask("down_is_valid", lambda: down_is_valid(
+        formula, frame=frame, timeout=timeout, systems=_systems_to_state(systems)))
     if proved.status == PROVED:
         return proved
 
@@ -101,7 +142,10 @@ def down_decide(formula: Node, frame: str = "K", timeout: int = 10000,
     if systems is not None:
         enum_options["systems"] = systems
     left = max(1, int(timeout - proved.wall_time * 1000))
-    enum_verdict = KripkeEnumBackend().decide(formula, timeout=left, **enum_options)
+    enum_verdict, refusal = _ask("kripke-enum", lambda: KripkeEnumBackend().decide(
+        formula, timeout=left, **enum_options))
+    if refusal is not None and proved.reason == "unsupported":
+        raise refusal
 
     if enum_verdict.status == REFUTED:
         return Verdict(

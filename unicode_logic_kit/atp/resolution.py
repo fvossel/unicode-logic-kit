@@ -17,7 +17,8 @@ Pipeline:
    The truth constants ``$true`` and ``$false`` are constants, not letters: a
    clause with ``$true`` (or ``¬$false``) is true and is dropped, and a literal
    ``$false`` (or ``¬$true``) is removed from its clause, so a clause of nothing
-   else is the empty clause.
+   else is the empty clause. ``s ≠ t`` is the literal ``¬(s = t)``: identity has one
+   spelling in a clause, and with it the rules of step 6.
 
 2. Standardize apart (:func:`_standardize_apart`). Before two clauses are
    resolved their variables are renamed to fresh disjoint names so the clauses
@@ -112,6 +113,7 @@ Public API: :func:`to_clauses`, :func:`refute`, :func:`prove`,
 :func:`is_valid_resolution`.
 """
 
+import hashlib
 import time
 from typing import Optional
 
@@ -224,11 +226,14 @@ def to_clauses(formula: Node, sk_counter: list = None, avoid=()) -> set:
     formulas without a free variable, see there), then
     skolemised (prenex NNF, existentials → Skolem terms, ∀ prefix kept). The
     Skolem symbols that skolemisation introduced are renamed to globally unique
-    names — using the shared mutable cursor ``sk_counter`` when one is supplied —
-    so that two independently clausified source formulas can never share a Skolem
+    names, so that two independently clausified source formulas can never share a Skolem
     symbol (which would be UNSOUND: e.g. ``∃x P(x)`` and the negated conclusion of
     ``∀y P(y)`` both skolemise to ``sk0`` and would spuriously resolve to the
-    empty clause). A Skolem symbol is also fresh against every name of the formula
+    empty clause). With a shared mutable cursor ``sk_counter`` the names are ``_sk0``,
+    ``_sk1``, … in the order of the calls. Without one the name carries a mark of the
+    formula it comes from (``_sk_<mark>_0``), so the clause sets of any formulas can be
+    united as they are: ``to_clauses(A) | to_clauses(B)`` is satisfiable iff ``A ∧ B`` is.
+    A Skolem symbol is also fresh against every name of the formula
     and every name in ``avoid``: a source formula of a problem passes the names of
     ALL the formulas of the problem, or a Skolem constant could take the spelling
     of a constant that only another formula has. The universal prefix is then
@@ -248,8 +253,12 @@ def to_clauses(formula: Node, sk_counter: list = None, avoid=()) -> set:
     # name -- it is the same constant in every formula it occurs in.
     reduced = to_fol(closed)
     before = _symbol_names(closed) | _symbol_names(reduced)
+    stem = "_sk"
     if sk_counter is None:
-        sk_counter = [0]
+        # No cursor says which names other calls have used, so the formula itself does: the
+        # same formula always gets the same names, another one gets others.
+        mark = hashlib.blake2b(repr(formula).encode("utf-8", "surrogatepass"), digest_size=6)
+        sk_counter, stem = [0], f"_sk_{mark.hexdigest()}_"
     # Symbols present after skolemisation but not before are Skolem symbols.
     introduced = _symbol_names(sk) - before
     mapping = {}
@@ -258,10 +267,10 @@ def to_clauses(formula: Node, sk_counter: list = None, avoid=()) -> set:
         # any kind (a constant, a function, a predicate, a sort, a variable).
         taken = set(symbol_names(closed, reduced)) | set(avoid)
         for name in sorted(introduced):
-            candidate = f"_sk{sk_counter[0]}"
+            candidate = f"{stem}{sk_counter[0]}"
             sk_counter[0] += 1
             while candidate in taken:
-                candidate = f"_sk{sk_counter[0]}"
+                candidate = f"{stem}{sk_counter[0]}"
                 sk_counter[0] += 1
             mapping[name] = candidate
     if mapping:
@@ -272,8 +281,23 @@ def to_clauses(formula: Node, sk_counter: list = None, avoid=()) -> set:
     for clause in _clauses(cnf):
         simplified = _drop_truth_constants(clause)
         if simplified is not None:
-            result.add(frozenset(simplified))
+            result.add(_identity_in_one_spelling(simplified))
     return result
+
+
+def _identity_in_one_spelling(clause) -> frozenset:
+    """``clause`` with ``s ≠ t`` written ``¬(s = t)`` and ``¬(s ≠ t)`` written ``s = t``.
+
+    One relation with two spellings would be two unrelated predicates to every rule below.
+    """
+    def one_spelling(literal: Node) -> Node:
+        atom = _atom_of(literal)
+        if not (isinstance(atom, Atom) and atom.predicate == "≠" and len(atom.args) == 2):
+            return literal
+        equation = Atom("=", atom.args)
+        return equation if isinstance(literal, Not) else Not(equation)
+
+    return frozenset(one_spelling(literal) for literal in clause)
 
 
 def _drop_truth_constants(literals):
@@ -1017,9 +1041,16 @@ def refute(clauses, max_steps: int = 10000, timeout: Optional[float] = None) -> 
     are unchanged from the plain-saturation version.
 
     ``clauses`` is any iterable of frozensets of literals; it is not mutated.
+
+    The search can build ever deeper terms (``P(x) → P(f(x))`` does), and the functions that
+    walk a term recurse into it, so the interpreter's recursion limit is a bound of the
+    search like ``max_steps``: reaching it gives False, never a ``RecursionError``.
     """
     deadline = _instant(timeout)
-    finished, refuted = _run_until(deadline, lambda: _saturate(clauses, max_steps, deadline))
+    try:
+        finished, refuted = _run_until(deadline, lambda: _saturate(clauses, max_steps, deadline))
+    except RecursionError:
+        return False
     return bool(finished and refuted)
 
 
@@ -1032,7 +1063,8 @@ def _saturate(clauses, max_steps: int, deadline: Optional[float]) -> bool:
     # processing order must be a function of the INPUT, not of hash seeds, or
     # "proved within max_steps" varies between runs of the same call. Seed
     # tautologies are filtered before dedup/sort so they never enter kept.
-    seed = sorted((c for c in dict.fromkeys(clauses) if not _is_tautology(c)),
+    clauses = dict.fromkeys(_identity_in_one_spelling(c) for c in clauses)
+    seed = sorted((c for c in clauses if not _is_tautology(c)),
                   key=lambda c: (len(c), sorted(_lit_key(l) for l in c)))
     if frozenset() in seed:
         return True
@@ -1307,8 +1339,9 @@ def prove(premises, conclusion: Node, max_steps: int = 10000,
     fresh against every name of the whole problem. The clause sets
     are unioned and saturation is run. Returns True iff the empty clause is
     derived; False if the union saturates without it; and False (conservatively,
-    "not proved within the bound") if ``max_steps`` is reached first — never
-    reporting a non-theorem as proved.
+    "not proved within the bound") if ``max_steps`` or the interpreter's recursion limit (a
+    term the search built, or a formula of the problem, nested too deep to walk) is reached
+    first — never reporting a non-theorem as proved.
 
     Many-sorted input is read with the guard reading of
     :func:`~unicode_logic_kit.fol.nodes.to_fol` and gets the background facts that
@@ -1324,8 +1357,27 @@ def prove(premises, conclusion: Node, max_steps: int = 10000,
             ``|{v : φ}|``, which has no clause form (the ``resolution`` backend answers
             ``unknown`` / ``unsupported``).
     """
+    return _prove_explained(list(premises), conclusion, max_steps, timeout)[0]
+
+
+def _prove_explained(premises, conclusion: Node, max_steps: int = 10000,
+                     timeout: Optional[float] = None) -> tuple:
+    """``(proved, nesting)``: :func:`prove`'s answer and what kept a formula from being read.
+
+    ``nesting`` is None unless a formula of the problem is nested deeper than the
+    clausification can walk within the interpreter's recursion limit; it is then the
+    :func:`~unicode_logic_kit.atp.tableau.nesting_depth` of the problem (next to a False).
+    """
+    try:
+        return _prove(premises, conclusion, max_steps, timeout), None
+    except RecursionError:
+        from .tableau import nesting_depth
+        return False, nesting_depth(*premises, conclusion)
+
+
+def _prove(premises, conclusion: Node, max_steps: int, timeout: Optional[float]) -> bool:
+    """The body of :func:`prove`, without its guard against a deeply nested formula."""
     deadline = _instant(timeout)
-    premises = list(premises)
     _refuse_cardinality(premises + [conclusion])
     finished, translated = _run_until(
         deadline, lambda: _translate_modal_inputs(premises, conclusion))
