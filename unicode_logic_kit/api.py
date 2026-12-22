@@ -849,6 +849,76 @@ def _without_background(verdict: Verdict, given: int) -> Verdict:
     return _replace(verdict, **changes) if changes else verdict
 
 
+@dataclass(frozen=True)
+class _Question:
+    """``premises ⊨ formula`` as every backend of ``chain`` is asked it (:func:`_question`).
+
+    ``given`` counts the caller's own premises; the rest of ``premises`` is background.
+    ``plan`` says which options a backend is handed, or why it is not run
+    (:func:`~unicode_logic_kit.atp.protocol.plan_options`), ``depth`` is the nesting depth.
+    """
+
+    formula: Node
+    premises: list
+    given: int
+    logic: str
+    chain: Tuple[str, ...]
+    plan: dict
+    depth: int
+
+    def ask(self, name: str, timeout: int) -> Verdict:
+        """The verdict of the backend ``name``, ``unknown/unsupported`` when the plan refuses it."""
+        passed, refusal = self.plan[name]
+        if refusal is not None:                      # it would answer a different question
+            return Verdict(UNKNOWN, name, logic=self.logic, reason="unsupported", detail=refusal)
+        extra = dict(passed)
+        if name == "isabelle":
+            extra["logic"] = self.logic              # the dual-logic backend routes on it
+        return _name_nesting(
+            run_backend(name, self.formula, self.premises, timeout=timeout, **extra), self.depth)
+
+
+def _question(caller: str, formula, premises, *, logic: str, backends: Optional[Sequence[str]],
+              chain_of: Callable[[str], Tuple[str, ...]], signature, options: dict) -> _Question:
+    """Prepare a question for the backends, the same way for every verb that asks one.
+
+    Sentences are unwrapped with their side axioms, ``logic="auto"`` is detected, the chain is
+    ``backends`` or ``chain_of(logic)`` (which refuses an unknown logic), every backend of it
+    must support the logic, and what a signature declares is added to the premises.
+    """
+    premises = list(premises)
+    given = len(premises)
+    formula, premises = _unwrap_sentences(formula, premises, caller)
+    if logic == "auto":
+        logic = _detect_logic(formula, premises)
+    chain = tuple(backends) if backends is not None else chain_of(logic)
+
+    for name in chain:
+        backend = get_backend(name)                # ValueError on unknown names
+        if logic not in backend.logics:
+            raise ValueError(
+                f"{caller}: backend {name!r} does not support logic {logic!r} "
+                f"(it handles {sorted(backend.logics)})")
+
+    if signature is not None:
+        premises = [*premises, *_signature_premises(caller, signature, logic)]
+    options = _name_background(options, given, len(premises), caller)
+    return _Question(formula, premises, given, logic, chain,
+                     plan_options(caller, chain, logic, options),
+                     _nesting_depth(formula, *premises))
+
+
+#: Members of the default chains that prove or give up: no answer of theirs is a countermodel.
+_PROOF_ONLY = frozenset({"tableau", "resolution", "qml"})
+
+
+def _refuting_chain(logic: str) -> Tuple[str, ...]:
+    """The members of :func:`~unicode_logic_kit.atp.protocol.default_chain` that can answer with
+    a countermodel, the finite model finder first: its structures are the most readable."""
+    members = [name for name in default_chain(logic) if name not in _PROOF_ONLY]
+    return tuple(sorted(members, key=lambda name: name != "modelfinder"))
+
+
 def prove(formula: Node, premises: Sequence[Node] = (), *,
           logic: str = "auto", backends: Optional[Sequence[str]] = None,
           timeout: int = 10000, require_agreement: int = 1,
@@ -932,40 +1002,14 @@ def prove(formula: Node, premises: Sequence[Node] = (), *,
     ``bound_hit`` and its detail names the nesting depth; nothing in this
     function raises ``RecursionError``.
     """
-    premises = list(premises)
-    passed_premises = len(premises)
-    formula, premises = _unwrap_sentences(formula, premises, "prove")
-    if logic == "auto":
-        logic = _detect_logic(formula, premises)
-    chain = tuple(backends) if backends is not None else default_chain(logic)
-
-    for name in chain:
-        backend = get_backend(name)                # ValueError on unknown names
-        if logic not in backend.logics:
-            raise ValueError(
-                f"prove: backend {name!r} does not support logic {logic!r} "
-                f"(it handles {sorted(backend.logics)})")
-
-    if signature is not None:
-        premises = [*premises, *_signature_premises("prove", signature, logic)]
-    options = _name_background(options, passed_premises, len(premises), "prove")
-    plan = plan_options("prove", chain, logic, options)
-    depth = _nesting_depth(formula, *premises)
+    question = _question("prove", formula, premises, logic=logic, backends=backends,
+                         chain_of=default_chain, signature=signature, options=options)
 
     def run_chain() -> Verdict:
         verdicts = []
         agreeing: dict = {}
-        for name in chain:
-            passed, refusal = plan[name]
-            if refusal is not None:
-                verdicts.append(Verdict(UNKNOWN, name, logic=logic, reason="unsupported",
-                                        detail=refusal))
-                continue
-            extra = dict(passed)
-            if name == "isabelle":
-                extra["logic"] = logic                # the dual-logic backend routes on it
-            verdict = _name_nesting(
-                run_backend(name, formula, premises, timeout=timeout, **extra), depth)
+        for name in question.chain:
+            verdict = question.ask(name, timeout)
             verdicts.append(verdict)
             if verdict.is_definitive:
                 group = agreeing.setdefault(verdict.status, [])
@@ -978,15 +1022,16 @@ def prove(formula: Node, premises: Sequence[Node] = (), *,
                         from dataclasses import replace as _replace
                         result = _replace(first, agreement=tuple(v.backend for v in group))
                     if relevant_premises:
-                        result = _attach_relevant_premises(result, formula, premises, timeout)
+                        result = _attach_relevant_premises(
+                            result, question.formula, question.premises, timeout)
                     # what the signature and the side axioms of a Sentence added is
                     # background: only the caller's own premises are indexed back
-                    return (_without_background(result, passed_premises)
-                            if len(premises) > passed_premises else result)
+                    return (_without_background(result, question.given)
+                            if len(question.premises) > question.given else result)
 
-        return _no_definitive_verdict("chain", logic, verdicts, "empty backend chain")
+        return _no_definitive_verdict("chain", question.logic, verdicts, "empty backend chain")
 
-    return _call_deep(depth, run_chain)
+    return _call_deep(question.depth, run_chain)
 
 
 @dataclass(frozen=True)
@@ -999,10 +1044,11 @@ class CountermodelResult:
     rendering from :func:`unicode_logic_kit.eval.explain.explain_countermodel`
     (a structured Kripke witness is rebuilt and narrated world by world; a
     Z3 assignment is read out; an opaque witness falls back to a one-line
-    gloss of its kind). ``reason`` is ``None`` unless a backend could not read
-    the formula it was given: a formula nested deeper than a recursive reader
-    can follow is named there by its nesting depth, so that ``found=False`` is
-    not mistaken for a finished search.
+    gloss of its kind). ``reason`` is ``None`` unless ``found=False`` needs one:
+    a backend could not read the formula it was given (a formula nested deeper
+    than a recursive reader can follow is named there by its nesting depth), or
+    it refuted the entailment without a model to show (a finished proof search,
+    as for the Lambek calculus and linear logic).
     """
 
     found: bool
@@ -1025,7 +1071,15 @@ _WITNESS_GLOSS = {
                         "but falsifies the conclusion.",
     "z3_model": "An assignment of the symbols (found by Z3) makes the premises "
                 "true and the conclusion false.",
+    "cvc5_model": "An assignment of the symbols (found by cvc5) makes the "
+                  "premises true and the conclusion false.",
     "kripke": "A Kripke model falsifies the formula at its root world.",
+    "intuitionistic_kripke": "An intuitionistic Kripke model has a world that "
+                             "forces the premises but not the conclusion.",
+    "spheres": "A sphere model has a world where the premises are true and the "
+               "conclusion is false.",
+    "relevant_routley_meyer": "A Routley-Meyer model has a point where the "
+                              "premises hold and the conclusion does not.",
     "nitpick": "Isabelle's nitpick found a finite counter-interpretation.",
 }
 
@@ -1070,52 +1124,45 @@ def countermodel(formula: Node, premises: Sequence[Node] = (), *,
                  **options) -> CountermodelResult:
     """Search for a countermodel to ``premises ⊨ formula``.
 
-    Runs the refutation-capable backends for the logic (FOL: the finite model
-    finder first — its structures are the most readable — then Z3; modal: the
-    labelled tableau, then the bounded Kripke-model enumeration — the only
-    route that can refute a temporal-closure formula) and returns the first
-    witness. ``found=False`` means "no countermodel within the budgets",
-    never a validity claim.
+    Asks the members of :func:`prove`'s chain for the logic that can answer with
+    a model (FOL: the finite model finder first — its structures are the most
+    readable — then the SMT solvers; modal: the labelled tableau, then the
+    bounded Kripke-model enumeration — the only route that can refute a
+    temporal-closure formula; intuitionistic, hybrid, conditional and relevant
+    logic: their own searches) and returns the first witness. ``found=False``
+    means "no countermodel within the budgets", never a validity claim.
 
-    ``signature=`` and the extra ``options`` mean here what they mean in
-    :func:`prove`: what a :class:`~unicode_logic_kit.fol.signature.Signature`
-    declares is added to the premises of every backend, so the witness is a
-    structure in which the declarations hold; an option that no backend of the
-    chain reads is a ``ValueError``, and a backend is handed only the options it
-    reads.
+    ``formula``, ``premises``, ``logic=``, ``signature=`` and the extra
+    ``options`` mean here what they mean in :func:`prove`: a
+    :class:`~unicode_logic_kit.logic.Sentence` brings its side axioms, a logic
+    that no chain exists for is a ``ValueError``; what a
+    :class:`~unicode_logic_kit.fol.signature.Signature` declares is added to the
+    premises of every backend, so the witness is a structure in which the side
+    axioms and the declarations hold; an option that no backend of the chain
+    reads is a ``ValueError``, and a backend is handed only the options it reads.
     """
-    premises = list(premises)
-    if logic == "auto":
-        logic = _detect_logic(formula, premises)
-    chain = tuple(backends) if backends is not None else (
-        ("modelfinder", "z3") if logic == "fol"
-        else ("modal-tableau", "kripke-enum"))
-
-    asked = premises
-    if signature is not None:
-        asked = premises + list(_signature_premises("countermodel", signature, logic))
-    options = _name_background(options, len(premises), len(asked), "countermodel")
-    plan = plan_options("countermodel", chain, logic, options)
-    depth = _nesting_depth(formula, *asked)
+    question = _question("countermodel", formula, premises, logic=logic, backends=backends,
+                         chain_of=_refuting_chain, signature=signature, options=options)
 
     def search() -> CountermodelResult:
-        unread = None
-        for name in chain:
-            passed, refusal = plan[name]
-            if refusal is not None:
-                continue                       # it would answer a different question
-            verdict = _name_nesting(
-                run_backend(name, formula, asked, timeout=timeout, **passed), depth)
+        why = None
+        for name in question.chain:
+            verdict = question.ask(name, timeout)
+            if verdict.status == PROVED:
+                break                          # the entailment holds: there is no countermodel
             if verdict.status == REFUTED and verdict.countermodel is not None:
                 return CountermodelResult(
                     found=True, model=verdict.countermodel, backend=verdict.backend,
-                    explanation_nl=_explain_witness(verdict.countermodel,
-                                                    formula, premises))
-            if unread is None and "levels deep" in (verdict.detail or ""):
-                unread = f"{verdict.backend}: {verdict.detail}"
-        return CountermodelResult(found=False, reason=unread)
+                    explanation_nl=_explain_witness(verdict.countermodel, question.formula,
+                                                    question.premises))
+            if why is None and verdict.status == REFUTED:
+                why = (f"{verdict.backend}: the entailment does not hold, but there is no "
+                       f"model to show" + (f" ({verdict.detail})" if verdict.detail else ""))
+            if why is None and "levels deep" in (verdict.detail or ""):
+                why = f"{verdict.backend}: {verdict.detail}"
+        return CountermodelResult(found=False, reason=why)
 
-    return _call_deep(depth, search)
+    return _call_deep(question.depth, search)
 
 
 # ---------------------------------------------------------------------------

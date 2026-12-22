@@ -304,6 +304,11 @@ def _cmd_equiv(argv) -> int:
 
 # -- prove -------------------------------------------------------------- #
 
+_LOGIC_HELP = ("the logic of the question: 'auto' (default, routes on the operators), 'fol', "
+               "'modal', 'hybrid', 'conditional', 'intuitionistic', 'relevant', 'lambek' or "
+               "'ill'")
+
+
 def _cmd_prove(argv) -> int:
     parser = argparse.ArgumentParser(
         prog="unicode_logic_kit prove",
@@ -316,8 +321,7 @@ def _cmd_prove(argv) -> int:
         "--backends", default=None, metavar="a,b,c",
         help="comma-separated backend names (default: the logic's default chain)")
     parser.add_argument(
-        "--logic", default="auto", metavar="LOGIC",
-        help="'auto' (default, routes on modal operators), 'fol', or 'modal'")
+        "--logic", default="auto", metavar="LOGIC", help=_LOGIC_HELP)
     _add_common(parser)
     args = parser.parse_args(argv)
 
@@ -357,13 +361,15 @@ def _cmd_countermodel(argv) -> int:
     parser.add_argument(
         "--premise", action="append", default=[], metavar="P",
         help="a premise formula (repeatable)")
+    parser.add_argument(
+        "--logic", default="auto", metavar="LOGIC", help=_LOGIC_HELP)
     _add_common(parser)
     args = parser.parse_args(argv)
 
     formula = _parse_or_raise(args.formula, args.dialect)
     premises = [_parse_or_raise(p, args.dialect) for p in args.premise]
 
-    result = api.countermodel(formula, premises, timeout=args.timeout)
+    result = api.countermodel(formula, premises, logic=args.logic, timeout=args.timeout)
 
     if args.as_json:
         print(json.dumps(result.to_dict()))
@@ -373,6 +379,8 @@ def _cmd_countermodel(argv) -> int:
             print(f"explanation: {result.explanation_nl}")
         if result.model is not None:
             print("model: " + json.dumps(result.model))
+        if result.reason:
+            print(f"reason: {result.reason}")
 
     return 0 if result.found else 1
 

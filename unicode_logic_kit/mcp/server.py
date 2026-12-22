@@ -43,9 +43,10 @@ import functools
 from typing import List, Optional
 
 from .. import api
-from .._deadline import SearchTimeout
+from .._deadline import SearchTimeout, _check_timeout
 from ..atp.protocol import (
     PROVED,
+    REFUTED,
     BackendUnavailable,
     available_backends,
     default_chain,
@@ -1122,10 +1123,12 @@ def check_consistency(formulas: List[str], logic: str = "auto",
     the kit's local-consequence modal reading) the set is unsatisfiable iff
     it entails that contradiction, and a countermodel to that entailment IS
     a model of the set. Verdicts: ``consistent=True`` carries the model
-    witness + English gloss (``method="model"``), ``consistent=False``
-    carries the refutation verdict (``method="refutation"``),
-    ``consistent=None`` means both searches came back empty within the
-    budgets (``method="inconclusive"`` — never a claim either way).
+    witness + English gloss (``method="model"``), or, when a prover refutes the
+    entailment without a model to show, that verdict (``method="refuted
+    contradiction"``); ``consistent=False`` carries the refutation verdict
+    (``method="refutation"``), ``consistent=None`` means both searches came back
+    empty within the budgets (``method="inconclusive"`` — never a claim either
+    way). ``logic`` is what ``prove`` takes, and an unknown one is refused.
     """
     from ..fol.nodes import Atom, Not, And as _And
     from ..fol._identifiers import symbol_names
@@ -1159,6 +1162,17 @@ def check_consistency(formulas: List[str], logic: str = "auto",
     if verdict.status == PROVED:
         return {"ok": True, "consistent": False, "method": "refutation",
                 "verdict": verdict.to_dict()}
+    if verdict.status == REFUTED:
+        # The set does not entail the contradiction, which is what satisfiable means here.
+        # The model search above asks the same backends, so this is a refutation it did not
+        # get to within its own time, or one that comes without a model.
+        if verdict.countermodel is None:
+            return {"ok": True, "consistent": True, "method": "refuted contradiction",
+                    "verdict": verdict.to_dict()}
+        return {"ok": True, "consistent": True, "method": "model",
+                "model": verdict.countermodel, "backend": verdict.backend,
+                "explanation_nl": api._explain_witness(verdict.countermodel, contradiction,
+                                                       parsed)}
     return {"ok": True, "consistent": None, "method": "inconclusive",
             "verdict": verdict.to_dict()}
 
