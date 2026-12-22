@@ -1221,38 +1221,58 @@ def substitute(term: Node, target, replacement: Node) -> Node:
     return result
 
 
+def _weak_head(node: Node, steps: list) -> Node:
+    """Contract the redex at the head of ``node`` until there is none: only the function part of an
+    application is reduced, nothing under a ``λ`` and nothing in an argument."""
+    # Iterative in the contractions, so that a divergent term (e.g. Omega) hits the step counter
+    # before Python's recursion limit.
+    while isinstance(node, Application):
+        func = _weak_head(node.func, steps)
+        if not isinstance(func, Lambda):
+            return Application(func, node.arg)
+        steps[0] += 1
+        if steps[0] > BETA_REDUCTION_LIMIT:
+            raise ReductionLimitError(
+                f"beta-reduction exceeded {BETA_REDUCTION_LIMIT} steps; "
+                "term may not be strongly normalizing."
+            )
+        node = substitute(func.body, func.param, node.arg)
+    return node
+
+
 def _beta_reduce(node: Node, steps: list) -> Node:
-    # The Application case is iterative so that divergent terms (e.g. Omega) hit the step
-    # counter before Python's recursion limit.  All other cases recurse normally.
-    while True:
-        if isinstance(node, Application):
-            func = _beta_reduce(node.func, steps)
-            if isinstance(func, Lambda):
-                steps[0] += 1
-                if steps[0] > BETA_REDUCTION_LIMIT:
-                    raise ReductionLimitError(
-                        f"beta-reduction exceeded {BETA_REDUCTION_LIMIT} steps; "
-                        "term may not be strongly normalizing."
-                    )
-                node = substitute(func.body, func.param, node.arg)
-                continue  # reduce the substituted result in the same frame
-            return Application(func, _beta_reduce(node.arg, steps))
-        if isinstance(node, (Variable, LambdaVar, Constant, Number, SortedConstant)):
-            return node  # leaves
-        # Structural (Lambda, Quantifier, SortedQuantifier, Atom, Function, Not,
-        # and the binary connectives): reduce inside every child. Bound-variable
-        # fields are leaves, so they pass through unchanged.
-        return node.map_children(lambda c: _beta_reduce(c, steps))
+    # Normal order: a redex is contracted before anything inside its ``λ`` or its argument is
+    # reduced. A redex in there may have no normal form and still not matter, because the
+    # contraction drops it, so this order alone reaches the normal form of every term that has one.
+    node = _weak_head(node, steps)
+    if isinstance(node, (Variable, LambdaVar, Constant, Number, SortedConstant)):
+        return node  # leaves
+    # Structural (an Application without a redex at its head, Lambda, Quantifier,
+    # SortedQuantifier, Atom, Function, Not, and the binary connectives): reduce inside
+    # every child. Bound-variable fields are leaves, so they pass through unchanged.
+    return node.map_children(lambda c: _beta_reduce(c, steps))
 
 
 def beta_reduce(node: Node) -> Node:
     """Reduce node to beta-normal form using normal-order strategy.
 
-    Raises ReductionLimitError if more than BETA_REDUCTION_LIMIT steps are taken.
+    The leftmost of the outermost redexes is contracted first, so a term that has a normal form
+    reaches it, also where a part of it has none: ``(λf. f(Ω))(λz. Q)`` is ``Q``.
+
+    Raises ReductionLimitError if more than BETA_REDUCTION_LIMIT steps are taken, or if the
+    contractions nest the result deeper than the interpreter can recurse, which is how a term
+    whose every contraction leaves another redex further inside ends (``(λx. ¬x(x))(λx. ¬x(x))``).
     Returns a new Node; the input is never mutated.
     """
     steps = [0]
-    return _beta_reduce(node, steps)
+    try:
+        return _beta_reduce(node, steps)
+    except RecursionError:
+        if not steps[0]:
+            raise           # nothing was contracted: the formula itself is nested that deep
+        raise ReductionLimitError(
+            f"beta-reduction nested the term deeper than the recursion limit after {steps[0]} "
+            "steps; term may not be strongly normalizing.") from None
 
 
 # =========================
