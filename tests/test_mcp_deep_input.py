@@ -117,7 +117,8 @@ def test_a_deep_text_is_answered_or_refused_by_name(server, label, shape):
     assert isinstance(payload, dict)
     refusal = payload.get("error")
     if refusal is not None:
-        assert set(refusal) == {"type", "message"} and refusal["message"]
+        # a symbol the molecule does not interpret is named in fields of its own
+        assert set(refusal) - {"symbol", "arity"} == {"type", "message"} and refusal["message"]
         assert refusal["type"] != "RecursionError", refusal["message"]
     elif payload.get("ok") is False:
         # the uniform parse refusal (``errors``) or the repair loop's own report (``issues`` or

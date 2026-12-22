@@ -187,6 +187,7 @@ from ..semantics.model_eval import (
     evaluate_detailed, EvalResult, UninterpretedSymbol, UnsupportedNode,
 )
 from ..semantics.structures import FiniteStructure
+from .server import _answers_deep_input
 
 __all__ = [
     "molecule_to_structure", "check_molecule", "check_molecules",
@@ -225,13 +226,11 @@ def _smiles_error(message: str, argument: str = "smiles") -> dict:
 
 
 # Lowercased substring of a parse-error message -> the syntax_spec topic that
-# explains it. A small, honest heuristic (mirrors
-# unicode_logic_kit.mcp.server's own, kept independent rather than imported —
-# this module owns no dependency on the general-purpose server's private
-# helpers): it names where to LOOK, not a diagnosis, which is why the
-# fallback is "chemistry" (the topic covering the TPTP-only, 0-ary-
-# definition, lowercase-predicate conventions every chemical formula must
-# follow) rather than a guess.
+# explains it. A small, honest heuristic with a table of its own beside
+# unicode_logic_kit.mcp.server's: it names where to LOOK, not a diagnosis,
+# which is why the fallback here is "chemistry" (the topic covering the
+# TPTP-only, 0-ary-definition, lowercase-predicate conventions every chemical
+# formula must follow) rather than a guess.
 _SPEC_HINTS: Tuple[Tuple[str, str], ...] = (
     ("invalid name", "naming"),
     ("invalid variable", "naming"),
@@ -270,6 +269,8 @@ def _parse_chem(text: str, dialect: str, argument: str = "formula"
     if dialect == "tptp_bare":
         try:
             node = chem.parse_chemlog_tptp(text)
+        except RecursionError:
+            raise           # no failure of the text: the tool is run again on a deep stack
         except Exception as exc:  # noqa: BLE001 — every TPTP parser raises
             # its own exception type (TptpParsingError et al.), none of them
             # a ValueError; catching broadly and reporting the message is
@@ -348,6 +349,8 @@ def _parse_chem_with_spans(text: str, dialect: str, argument: str = "formula"
         try:
             spanned = MSFLParser(**kwargs).parse_with_spans(text)
             break
+        except RecursionError:
+            raise                 # no failure of the text, as in api._try
         except Exception as exc:  # noqa: BLE001 — mirrors api._try's own catch-all
             message = str(exc)
     if spanned is None:
@@ -531,6 +534,7 @@ def _build_structure(smiles: str, include_computed: bool
 # 1. molecule_to_structure
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def molecule_to_structure(smiles: str, *, naming: str = "chemlog",
                           include_computed: bool = True) -> dict:
     """Translate a SMILES string into the finite structure a definition is
@@ -604,6 +608,7 @@ def molecule_to_structure(smiles: str, *, naming: str = "chemlog",
 # 2. check_molecule
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def check_molecule(formula: str, smiles: str, *, all_different: bool = True,
                    dialect: str = "tptp_bare", include_computed: bool = True,
                    budget: Optional[int] = None,
@@ -683,6 +688,7 @@ def check_molecule(formula: str, smiles: str, *, all_different: bool = True,
 # 3. check_molecules
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def check_molecules(formula: str, smiles_list: List[str], *,
                     all_different: bool = True, dialect: str = "tptp_bare",
                     include_computed: bool = True,
@@ -766,6 +772,7 @@ def check_molecules(formula: str, smiles_list: List[str], *,
 # 4. explain_molecule_failure
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def explain_molecule_failure(formula: str, smiles: str, *,
                              all_different: bool = True,
                              dialect: str = "tptp_bare",
@@ -829,6 +836,7 @@ def explain_molecule_failure(formula: str, smiles: str, *,
 # 5. simplify_definition
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def simplify_definition(formula: str, *, all_different: bool = True,
                         dialect: str = "tptp_bare") -> dict:
     """Shrink a class definition for model checking, and report exactly what
