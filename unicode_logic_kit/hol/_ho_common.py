@@ -19,6 +19,7 @@ from ..fol.nodes import (
 from ..fol._msfl_nodes import (
     _SORTED_NODE_TYPES, nonempty_sort_axioms, sort_membership_axioms,
 )
+from ..fol._ho_nodes import rename_predicates_apart
 from ..fol._identifiers import symbol_names
 from ..fol._symbol_names import dedupe
 from ._names import (
@@ -318,27 +319,10 @@ def rename_apart(formulas: Sequence[Node]) -> Tuple[List[Node], Dict[str, str]]:
     Returns the renamed formulas and a ``{fresh name: original name}`` map. The
     renaming is for the ANALYSIS; emission renders the renamed tree but prints
     the original names back through that map, which is sound because the emitted
-    binders reproduce the original scoping exactly.
+    binders reproduce the original scoping exactly. No fresh name is one the formulas use, so a
+    free predicate of the caller called ``Bound1`` is captured by no binder.
     """
-    # The new names share the formulas with every name of the caller, so each is chosen clear of
-    # all of them: a free predicate ``Bound1`` would otherwise be captured by the first binder.
-    taken = symbol_names(*formulas)
-    counter = 0
-    original: Dict[str, str] = {}
-
-    def walk(node: Node) -> Node:
-        nonlocal counter
-        if isinstance(node, SecondOrderQuantifier):
-            counter += 1
-            while f"Bound{counter}" in taken:
-                counter += 1
-            fresh = f"Bound{counter}"
-            original[fresh] = node.predicate
-            renamed = rename_bound_pred(node.formula, node.predicate, fresh)
-            return SecondOrderQuantifier(node.type, fresh, node.arity, walk(renamed))
-        return node.map_children(walk)
-
-    return [walk(f) for f in formulas], original
+    return rename_predicates_apart(formulas)
 
 
 def bound_pred_names(node: Node, acc: Set[str] = None) -> Set[str]:

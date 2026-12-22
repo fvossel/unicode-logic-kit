@@ -18,11 +18,13 @@ from unicode_logic_kit.fol.nodes import (
 )
 from unicode_logic_kit.hol import (
     HoAxiom, HoGoal, isabelle_ho_modal_theory, to_isabelle_fol, to_isabelle_free, to_thf_fol,
+    to_thf_free,
 )
 from unicode_logic_kit.hol import lean
 from unicode_logic_kit.hol.ho_modal import to_isabelle_ho_modal, to_thf_ho_modal
 from unicode_logic_kit.hol.isabelle_modal import to_isabelle_modal
 from unicode_logic_kit.hol.secondorder import to_isabelle_so, to_thf_so
+from unicode_logic_kit.hol.thf_modal import to_thf_modal_full
 from unicode_logic_kit.hol.thirdorder import to_isabelle_to, to_thf_to
 
 SO = MSFLParser(second_order=True).parse
@@ -107,11 +109,19 @@ def test_a_predicate_spelled_like_a_bound_object_variable_is_no_variable():
     assert "( p @ P_V )" in statement(to_thf_ho_modal(formula))
 
 
-@pytest.mark.parametrize("write", [to_isabelle_so, to_isabelle_to, to_isabelle_fol, to_isabelle_free])
-def test_a_function_without_arguments_is_an_individual(write):
-    kind = "e" if write is to_isabelle_free else "i"
-    text = write(Atom("P", (Function("c", ()),)))
-    assert f'consts c :: "{kind}"' in text
+@pytest.mark.parametrize("write, declared", [
+    (to_isabelle_so, 'consts c :: "i"'), (to_isabelle_to, 'consts c :: "i"'),
+    (to_isabelle_ho_modal, 'consts c :: "i"'), (to_isabelle_fol, 'consts c :: "i"'),
+    (to_isabelle_free, 'consts c :: "e"'), (to_isabelle_modal, 'consts c :: "e"'),
+    (to_thf_so, "( c : $i )"), (to_thf_to, "( c : $i )"), (to_thf_ho_modal, "( c : $i )"),
+    (to_thf_fol, "( c : $i )"), (to_thf_free, "( c : $i )"), (to_thf_modal_full, "( c : $i )"),
+    (lean.to_lean_fol, "axiom c : Ind"),
+])
+def test_a_function_without_arguments_is_the_constant_of_its_name(write, declared):
+    # c() and c are one symbol, so P(c()) → P(c) is a tautology on every route
+    text = write(Implies(Atom("P", (Function("c", ()),)), Atom("P", (Constant("c"),))))
+    assert text.count(declared) == 1
+    assert "c_2" not in text
 
 
 # --------------------------------------------------------------------------- #

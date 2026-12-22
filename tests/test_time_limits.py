@@ -346,8 +346,6 @@ NOT_SEARCHES = {
 #: limit of an enclosing call bounds the search inside all the same. An entry goes when the
 #: function takes a limit of its own.
 CALLS_A_SEARCH = {
-    "hol.isabelle_substructural.to_isabelle_lambek":
-        "writes a theory around the derivation that the Lambek search finds",
     "hol.manyvalued.to_isabelle_matrix":
         "writes a theory; its emit-time check visits at most MAX_MODELS valuations",
 }
