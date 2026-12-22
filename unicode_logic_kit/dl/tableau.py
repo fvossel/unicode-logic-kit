@@ -1202,7 +1202,9 @@ def _reject_builtin_class(concept: Concept, *, where: str) -> None:
     another concept with another verdict (``∃r.owl:Nothing`` would be satisfiable). The
     class twin of :func:`_reject_concept_role`'s built-in property names, and like it
     a check of ``concept`` ITSELF, which every route that reads a class name runs."""
-    builtin = builtin_class(concept.name) if isinstance(concept, Atomic) else None
+    if not isinstance(concept, Atomic):
+        return
+    builtin = builtin_class(concept.name)
     if builtin is None:
         return
     glyph, constructor, what = (
@@ -3273,11 +3275,10 @@ def _find_restriction(branch: _Branch, rbox: _RBox, before: Optional[_Node]):
                 choose = _find_choose(branch, rbox, node, restrictions)
                 if choose is not None:
                     neighbour, concept, neg_concept = choose
-                    return None, [("label", neighbour, concept),
-                                  ("label", neighbour, neg_concept)]
+                    return None, [(neighbour, concept), (neighbour, neg_concept)]
                 pairs = _find_mergeable(branch, rbox, node, restrictions)
                 if pairs:
-                    return None, [("merge", *_merge_order(branch, a, b)) for a, b in pairs]
+                    return None, [_merge_order(branch, a, b) for a, b in pairs]
         if node == before:
             return None
     return None
@@ -3394,7 +3395,7 @@ def _complement(concept: Concept) -> Concept:
     return nnf(Not(concept))
 
 
-def _find_choose(branch: _Branch, rbox: _RBox, node: _Node, restrictions: List[Concept]):
+def _find_choose(branch: _Branch, rbox: _RBox, node: _Node, restrictions: Sequence[Concept]):
     """An ``r``-neighbour of ``node`` with neither ``C`` nor ``¬C`` decided for a number
     restriction ``≥n r.C`` / ``≤n r.C`` among ``restrictions``, or None — the
     choose-rule's trigger (see the module docstring; needed for the ≤-rule's
@@ -3411,7 +3412,7 @@ def _find_choose(branch: _Branch, rbox: _RBox, node: _Node, restrictions: List[C
 
 
 def _find_mergeable(branch: _Branch, rbox: _RBox, node: _Node,
-                    restrictions: List[Concept]) -> List[Tuple[_Node, _Node]]:
+                    restrictions: Sequence[Concept]) -> List[Tuple[_Node, _Node]]:
     """Every candidate NON-distinct pair among the ``r``-neighbours in ``C`` of the first
     ``≤n r.C`` of ``node`` that has more than ``n`` of them, or ``[]``. By this point
     :func:`_clash` has already ruled out ``n+1`` of them being pairwise distinct, so
@@ -3497,9 +3498,9 @@ def _merge(branch: _Branch, keep: _Node, drop: _Node) -> None:
     branch.order.remove(drop)
 
 
-#: One way on from a choice: ``("label", node, concept)`` puts the concept into the
-#: node's label, ``("merge", keep, drop)`` makes one node of two.
-_Way = Tuple[str, _Node, object]
+#: One way on from a choice: ``(node, concept)`` puts the concept into the node's label,
+#: ``(keep, drop)`` with two nodes makes one of them.
+_Way = Tuple[_Node, Union[Concept, _Node]]
 
 
 class _Choice:
@@ -3520,12 +3521,12 @@ def _next_way(choices: List[_Choice]) -> Optional[_Branch]:
     if not choices:
         return None
     choice = choices[-1]
-    kind, node, what = choice.ways.pop()
+    node, what = choice.ways.pop()
     if not choice.ways:
         choices.pop()
     branch = choice.branch
     branch.shrink(choice.size)
-    if kind == "label":
+    if isinstance(what, Concept):
         branch.label[node].add(what)
         return branch
     # Everything else only adds to a branch, and shrink() takes it back; a merge
@@ -3580,13 +3581,14 @@ def _solve(branch: _Branch, tbox_concepts: List[Concept], rbox: _RBox, ctx: _Ctx
             if len(sides) < 2:                 # nothing to choose between
                 label.add(sides[0] if sides else Bottom())
                 continue
-            ways = [("label", node, side) for side in sides]
+            ways = [(node, side) for side in sides]
 
         step = _find_restriction(branch, rbox, None if disjunction is None else disjunction[0])
         if step is not None:
             missing, step_ways = step
             if missing is not None:
-                _grow(branch, *missing, tbox_concepts)
+                at, restriction = missing
+                _grow(branch, at, restriction, tbox_concepts)
                 continue
             ways = step_ways
         if not ways:

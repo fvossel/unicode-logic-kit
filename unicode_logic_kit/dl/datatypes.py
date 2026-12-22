@@ -96,7 +96,7 @@ approximation this kit does not do.
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Callable, Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from ..fol._fol_nodes import _numeral_from_text
 from ..fol.nodes import And, Atom, Constant, Node, Not, Number, Or
@@ -725,8 +725,9 @@ def datarange_to_fol(datarange: DataRange, term: Node) -> Node:
             parts.append(Atom(_ORDER_FACETS[facet], (term, bound.to_term())))
         return fold_chain(And, parts)
     if isinstance(datarange, DataOneOf):
-        return fold_chain(Or, [Atom("=", (term, value.to_term()))
-                               for value in datarange.values])
+        equations: List[Node] = [Atom("=", (term, value.to_term()))
+                                 for value in datarange.values]
+        return fold_chain(Or, equations)
     if isinstance(datarange, DataComplementOf):
         return And(Atom(OWL_DATA, (term,)),
                    Not(datarange_to_fol(datarange.datarange, term)))

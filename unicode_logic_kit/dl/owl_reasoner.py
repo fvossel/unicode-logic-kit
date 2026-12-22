@@ -139,7 +139,7 @@ import importlib.util
 import os
 import subprocess
 import tempfile
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from ..atp.protocol import BackendUnavailable
 from .concepts import (
@@ -685,20 +685,21 @@ def _hermit_consistent_by(ow, world, deadline: float) -> bool:
                    "file:///" + path.replace("\\", "/")]
         try:
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=remaining_ms(deadline) / 1000.0, **extra)
+                                    timeout=(remaining_ms(deadline) or 0.0) / 1000.0, **extra)
         except subprocess.TimeoutExpired:
             raise SearchTimeout("dl.owl_reasoner: HermiT gave no answer within the time "
                                 "limit") from None
         except OSError as exc:
             raise OwlReasonerError(
                 f"dl.owl_reasoner: HermiT (requires a JVM on PATH) could not start: {exc}") from exc
+    output: Any = result.stdout or b""
     if result.returncode == 0:
         return True
-    if result.returncode == 1 and b"Inconsistent ontology" in (result.stdout or b""):
+    if result.returncode == 1 and b"Inconsistent ontology" in output:
         return False
     raise OwlReasonerError(
         "dl.owl_reasoner: HermiT (invoked as owlready2 invokes it, requires a JVM on PATH) "
-        f"failed: {(result.stdout or b'').decode('utf-8', 'replace')[-2000:]}")
+        f"failed: {output.decode('utf-8', 'replace')[-2000:]}")
 
 
 # --------------------------------------------------------------------------- #

@@ -7,7 +7,7 @@ long, so a union of 500 classes, which is not nested at all, was out of reach of
 that only refuse deep NESTING. The folds here keep the depth logarithmic in the length.
 """
 
-from typing import Callable, List, Optional, Sequence, TypeVar
+from typing import Any, Callable, List, Sequence, TypeVar
 
 __all__ = ["FLAT_CHAIN_LIMIT", "balanced_fold", "fold_chain", "operands", "flat_operands"]
 
@@ -43,17 +43,17 @@ def fold_chain(make: Callable[[T, T], T], items: Sequence[T]) -> T:
     return tree
 
 
-def operands(node, connective: type) -> List:
+def operands(node: Any, connective: type) -> List:
     """Every operand of the nested ``connective`` nodes at the top of ``node``, left to
     right: ``[a, b, c]`` for ``(a op b) op c`` and for ``a op (b op c)``, and ``[node]``
     when ``node`` is no such node."""
     found: List = []
-    stack = [node]
+    stack: List[Any] = [node]
     while stack:
         top = stack.pop()
         if isinstance(top, connective):
-            stack.append(top.right)
-            stack.append(top.left)
+            pair: Any = top
+            stack.extend((pair.right, pair.left))
         else:
             found.append(top)
     return found
