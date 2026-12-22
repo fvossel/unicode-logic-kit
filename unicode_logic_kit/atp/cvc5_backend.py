@@ -57,9 +57,9 @@ name such as ``świątek`` round-trips through it correctly ALREADY, with no
 help from this module — except for the cases :func:`_is_smtlib_safe` lists: a
 name that is pure ASCII, made only of ``simple_symbol``-legal characters, but
 starts with a DIGIT (``2008SummerOlympics``) or reads as a numeral (``-1``);
-a name that IS one of the SMT-LIB2 ``<reserved>`` words the readers treat
+a name that IS one of the words the readers treat
 specially as syntax (``!``, ``_``, ``as``, ``exists``, ``forall``, ``let``,
-``match``, ``par``); a name that begins with ``.`` or ``@`` (reserved for
+``match``, ``par``, and Z3's own ``lambda`` and ``root-obj``); a name that begins with ``.`` or ``@`` (reserved for
 the solver) or holds ``|``, ``\\`` or ``'`` (which Z3 prints in a form no
 reader reads back); a name that is one of the names Z3's printer mints for a
 shared sub-term (``$x24``, ``?x10``: :data:`_PRINTER_NAME`), because the
@@ -148,7 +148,8 @@ __all__ = ["Cvc5Backend"]
 # serialisation).
 # ---------------------------------------------------------------------------
 
-#: The EIGHT SMT-LIB2 <reserved> words that cannot be a declared name. Seven of
+#: The words of a reader's own syntax that cannot be a declared name: EIGHT
+#: SMT-LIB2 <reserved> words and two of Z3's. Seven of
 #: the thirteen the v2.6 grammar's Sec. 3.1 lists (``!``, ``_``, ``as``,
 #: ``exists``, ``forall``, ``let``, ``match``) Z3's OWN parser treats as syntax
 #: rather than an ordinary <symbol> — none of these is a legal plain <symbol>
@@ -161,7 +162,10 @@ __all__ = ["Cvc5Backend"]
 #: module docstring. The eighth is ``par``, which Z3 round-trips but cvc5 reads
 #: as the keyword of a parametric declaration: a constant or a function named
 #: ``par`` ends the Python process with a native access violation (measured on
-#: cvc5 1.3.4, in a child process). The other five <reserved> words
+#: cvc5 1.3.4, in a child process). ``lambda`` and ``root-obj`` are no words of
+#: the v2.6 grammar, but Z3's parser reads ``(lambda ...)`` as an array binder and
+#: ``(root-obj ...)`` as an algebraic number, so ``(lambda alice)`` does not parse.
+#: The other five <reserved> words
 #: (``BINARY``, ``DECIMAL``, ``HEXADECIMAL``, ``NUMERAL``, ``STRING``) are
 #: DELIBERATELY excluded: verified live that both Z3's parser and cvc5 accept
 #: every one of them as a bare declaration, as an applied predicate/function
@@ -169,7 +173,7 @@ __all__ = ["Cvc5Backend"]
 #: rename of a name this backend already handles correctly, which R1 (see the
 #: module docstring) forbids.
 _SMTLIB_RESERVED_WORDS = frozenset({
-    "!", "_", "as", "exists", "forall", "let", "match", "par",
+    "!", "_", "as", "exists", "forall", "let", "match", "par", "lambda", "root-obj",
 })
 
 #: The function symbols of SMT-LIB's Core theory, which every logic has. This

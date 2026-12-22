@@ -282,8 +282,13 @@ def degree_expr(formula: Node, tnorm: str = "lukasiewicz",
 # =========================
 
 def _to_fraction(threshold) -> Fraction:
-    """Coerce a Python number to an exact Fraction for a rational Z3 bound."""
-    return Fraction(threshold).limit_denominator(10 ** 9)
+    """The exact value of ``threshold`` as a rational: the bound of the question that is asked.
+
+    A float is the decimal number it is written as (``0.1`` is 1/10, not the binary fraction the
+    float stores); every other number is itself. Nothing is rounded: a bound that moved, however
+    little, would be another question.
+    """
+    return Fraction(repr(float(threshold))) if isinstance(threshold, float) else Fraction(threshold)
 
 
 def _rng_value(model, var):
@@ -310,7 +315,8 @@ def fuzzy_is_satisfiable(formula: Node, threshold: float = 1.0,
     """Return True iff some atom-valuation makes the degree reach the threshold.
 
     With ``strict=False`` (default) the requirement is ``degree >= threshold``;
-    with ``strict=True`` it is ``degree > threshold``. Each ground atom ranges
+    with ``strict=True`` it is ``degree > threshold``, both exactly: a float threshold is
+    the decimal number it is written as, and a ``Fraction`` is itself. Each ground atom ranges
     over [0, 1]. A Z3 ``unknown`` result (e.g. on timeout) returns False.
 
     ``tnorm`` selects the strong-connective semantics (``"lukasiewicz"`` / ``"godel"``);
