@@ -65,8 +65,8 @@ conjecture; but the SSE target is full HOL, whose theorem-hood is only
 semi-decidable, so an external prover may time out. The cross-checking function
 :func:`gmt_validity_matches_int_valid` does not need an external prover: it compares
 :func:`int_valid` against the toolkit's *own* S4-validity of the translation
-(:func:`unicode_logic_kit.fol.qml.qml_is_valid` under an S4 frame, decided by Z3 — the
-fragment is propositional, hence decidable), so the GMT correctness claim is verified
+(:func:`unicode_logic_kit.fol.qml.qml_is_valid` under an S4 frame, by Z3, and the S4
+tableau for "not valid"), so the GMT correctness claim is verified
 end-to-end inside the toolkit.
 
 Public API: :func:`gmt_translate`, :func:`to_thf_intuitionistic`,
@@ -74,17 +74,21 @@ Public API: :func:`gmt_translate`, :func:`to_thf_intuitionistic`,
 :func:`gmt_validity_matches_int_valid`.
 """
 
-from typing import Dict
+from typing import Dict, Iterable, Optional
 
+from unicode_logic_kit._deadline import SearchTimeout, check_deadline
 from unicode_logic_kit.fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff,
     Box, Quantifier, SortedQuantifier,
 )
+from unicode_logic_kit.fol._atom_keys import AtomKeys
+from unicode_logic_kit.fol._msfl_nodes import sort_membership_axioms
 from unicode_logic_kit.fol._so_nodes import SecondOrderQuantifier
 from unicode_logic_kit.fol.qml import to_thf_modal
 from unicode_logic_kit.fol._truth_constants import truth_value
-from unicode_logic_kit.fol._symbol_names import dedupe
-from unicode_logic_kit.hol._isabelle_words import ISABELLE_WORDS
+from unicode_logic_kit.hol._names import (
+    ISABELLE_RESERVED, NamePool, comment_text, isabelle_word,
+)
 from unicode_logic_kit.semantics._modal_reject import reject_equality
 
 
@@ -227,74 +231,62 @@ _ISA_RESERVED = frozenset({
 
 
 def _isa_atom_name(name: str) -> str:
-    """A safe Isabelle constant stem for an atom predicate (:func:`_isa_atom_names` makes it unique).
+    """The Isabelle word of an atom, given by its key (:func:`_isa_atom_names` makes it unique).
 
     Reserved/symbolic atoms (⊥, ⊤, =, ≠) are aliased to dedicated lowercase ids; everything else is
-    sanitised char-by-char (alnum/underscore), a ``p_`` prefix is prepended when the
-    result is empty, is the bare reserved ``_`` token, or starts with ``_`` (all of
-    which are illegal or reserved as a bare Isabelle constant name), and a name that
-    would collide with a structural identifier of the theory (the relation ``r``, an
-    axiom variable ``w``/``v``/``u``, the world type ``i``, a lifted operator) is
-    de-collided with the ``p_`` prefix (``r`` → ``p_r``), and so is a word of Isabelle's
-    syntax (:data:`ISABELLE_WORDS`: ``open`` → ``p_open``), which is no name at all. The
-    stem alone is not injective (the atom ``r`` and an atom ``p_r`` share one):
-    :func:`_isa_atom_names` names the atoms of one theory together.
+    the kit's :func:`~unicode_logic_kit.hol._names.isabelle_word` (``P_a`` for ``P(a)``), with
+    ``p_`` in front of a word that starts with no letter, of one that is a structural identifier of
+    the theory (the relation ``r``, an axiom variable ``w``/``v``/``u``, the world type ``i``, a
+    lifted operator: ``r`` → ``p_r``), and of one that no Isabelle theory of the kit gives to a
+    symbol (:data:`~unicode_logic_kit.hol._names.ISABELLE_RESERVED`: ``True``, which is ⊤ in this
+    very theory, → ``p_True``; ``open`` → ``p_open``). The word alone is not injective (the atom
+    ``r`` and an atom ``p_r`` share one): :func:`_isa_atom_names` names the atoms of one theory
+    together.
     """
     if name in _ISA_ATOM_ALIASES:
         return _ISA_ATOM_ALIASES[name]
-    safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in name)
-    if not safe or safe[0] == "_" or not safe[0].isalpha():
-        safe = "p_" + safe
-    if safe in _ISA_RESERVED or safe in ISABELLE_WORDS:
-        safe = "p_" + safe          # p_r / p_w / … (a trailing '_' is a bad Isabelle id)
-    return safe
+    word = isabelle_word(name, lead="p_")
+    return "p_" + word if word in _ISA_RESERVED or word in ISABELLE_RESERVED else word
 
 
-def _isa_atom_names(atoms) -> Dict[str, str]:
+def _isa_atom_names(atoms: Iterable[str]) -> Dict[str, str]:
     """The constant of each atom of one theory: distinct atoms get distinct constants.
 
-    Each atom takes its stem (:func:`_isa_atom_name`) or, when an atom named before took
-    it, the next numbered variant (``p_r_2``); no constant is a structural identifier of
-    the theory or a word of Isabelle's syntax.
+    ``atoms`` are the keys of the atoms (their whole text, ``P(a)``). Each atom takes its word
+    (:func:`_isa_atom_name`) or, when an atom named before took it, the next numbered variant
+    (``p_r_2``); no constant is a structural identifier of the theory or a reserved name.
     """
-    used = set(_ISA_RESERVED) | ISABELLE_WORDS | set(_ISA_ATOM_ALIASES.values())
+    atoms = list(atoms)
+    pool = NamePool(_ISA_RESERVED | ISABELLE_RESERVED | set(_ISA_ATOM_ALIASES.values()))
     names = {a: _ISA_ATOM_ALIASES[a] for a in atoms if a in _ISA_ATOM_ALIASES}
-    for a in atoms:
-        if a not in names:
-            names[a] = dedupe(_isa_atom_name(a), used)
+    names.update((a, pool.name(a, _isa_atom_name(a))) for a in atoms if a not in names)
     return names
 
 
-def _isa_atoms(formula: Node):
-    """Distinct atom predicate names in ``formula`` (each a propositional letter)."""
-    out, seen = [], set()
-    for n in formula.walk():
-        if (isinstance(n, Atom) and n.predicate not in seen
-                and truth_value(n) is None):
-            seen.add(n.predicate)
-            out.append(n.predicate)
-    return out
-
-
-def _isa_render(node: Node, names: Dict[str, str]) -> str:
+def _isa_render(node: Node, keys: AtomKeys, names: Dict[str, str]) -> str:
     """Render a GMT-translated S4 modal Node in Isabelle bold-operator syntax.
 
-    ``names`` maps each atom to its constant (:func:`_isa_atom_names`).
+    ``names`` maps the key of each atom to its constant (:func:`_isa_atom_names`). A letter is the
+    WHOLE atom: ``P(a)`` and ``P(b)`` are two letters, and one constant for both would turn
+    ``P(a) → P(b)`` into a theorem.
     """
+    def render(child: Node) -> str:
+        return _isa_render(child, keys, names)
+
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "(\\<lambda>_. True)" if truth_value(node) else "(\\<lambda>_. False)"
-        return names[node.predicate]
+        return names[keys.key(node)]
     if isinstance(node, Not):
-        return f"({_ISA_NOT}{_isa_render(node.formula, names)})"
+        return f"({_ISA_NOT}{render(node.formula)})"
     if isinstance(node, And):
-        return f"({_isa_render(node.left, names)} {_ISA_AND} {_isa_render(node.right, names)})"
+        return f"({render(node.left)} {_ISA_AND} {render(node.right)})"
     if isinstance(node, Or):
-        return f"({_isa_render(node.left, names)} {_ISA_OR} {_isa_render(node.right, names)})"
+        return f"({render(node.left)} {_ISA_OR} {render(node.right)})"
     if isinstance(node, Implies):
-        return f"({_isa_render(node.left, names)} {_ISA_IMP} {_isa_render(node.right, names)})"
+        return f"({render(node.left)} {_ISA_IMP} {render(node.right)})"
     if isinstance(node, Box):
-        return f"({_ISA_BOX}{_isa_render(node.formula, names)})"
+        return f"({_ISA_BOX}{render(node.formula)})"
     # GMT output only ever contains Atom/Not/And/Or/Implies/Box.
     raise NotImplementedError(
         f"to_isabelle_intuitionistic: unexpected node {type(node).__name__} "
@@ -302,7 +294,8 @@ def _isa_render(node: Node, names: Dict[str, str]) -> str:
     )
 
 
-def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> str:
+def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT", *,
+                               timeout: Optional[int] = 10000) -> str:
     """Emit a complete, loadable **Isabelle/HOL** theory whose lemma ≡ IPL-validity.
 
     Box-translates ``formula`` (GMT) into modal S4, then writes a self-contained
@@ -310,35 +303,47 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> s
     reflexive + transitive (the **S4** frame); the lifted modal operators as
     abbreviations; the atoms as ``consts``; and the embedded formula as a genuine
     ``lemma`` (``\\<lfloor> T(formula) \\<rfloor>``). The lemma is a theorem iff
-    ``formula`` is intuitionistically valid (Gödel–McKinsey–Tarski).
+    ``formula`` is intuitionistically valid (Gödel–McKinsey–Tarski). Each distinct atom is one
+    letter, its arguments included: ``P(a)`` and ``P(b)`` are two. A sorted constant ``c:S`` is
+    the constant ``c``, and the lemma has ``S(c)`` as a hypothesis (the reading of
+    :func:`~unicode_logic_kit.atp.lj.int_prove`).
 
-    The proof is emitted **verdict-dependently** from the module's *decidable* S4
-    oracle :func:`gmt_is_s4_valid` (Z3 on the GMT→S4 translation, decisive on this
-    propositional fragment): when the formula is valid the theory carries a real,
+    The proof is emitted **verdict-dependently** from
+    :func:`~unicode_logic_kit.atp.lj.int_prove` (G4ip), a terminating decision procedure: when
+    the formula is valid the theory carries a real,
     Isabelle-checked proof (``using r_refl r_trans by (metis … | meson … | blast |
     auto)`` — the S4 frame facts must be in scope, a bare ``axiomatization`` fact is
     not in the default claset); when it is not valid the lemma is left ``oops`` (no
     proof exists; see
-    :func:`~unicode_logic_kit.semantics.intuitionistic.int_countermodel`). The decision
-    deliberately does **not** use ``int_valid``'s default 3-world bound, which is
-    incomplete (IPL's finite-model bound grows with the formula).
+    :func:`~unicode_logic_kit.semantics.intuitionistic.int_countermodel`). When the procedure has
+    no answer within ``timeout`` milliseconds, the lemma is left ``oops`` too and the theory says
+    that the formula is UNDECIDED: running out of time is not a refutation.
 
     Unlike :func:`unicode_logic_kit.fol.qml.to_isabelle_modal` (an alethic skeleton
     that puts the lemma in a comment and defines only ``mnot``/``mbox``/``mvalid``),
     this emits the full operator set and frame axioms, so the theory loads as-is.
     The toolkit only *emits* the theory; it does not run Isabelle.
     """
-    s4 = gmt_translate(formula)
-    # Decide validity with the module's own DECIDABLE S4 oracle (Z3 on the GMT→S4
-    # translation), NOT int_valid's bounded Kripke search: int_valid defaults to a
-    # 3-world bound, but IPL's finite-model-property bound grows with the formula, so
-    # int_valid can wrongly call a non-theorem valid — e.g. (p→q)∨(q→r)∨(r→p) is
-    # IPL-INVALID but needs 4 worlds to refute — which would emit a real proof for a
-    # NON-theorem that then fails to build. gmt_is_s4_valid is decisive on this
-    # propositional S4 fragment, so the emitted proof is sound by construction.
-    valid = gmt_is_s4_valid(formula)
-    atoms = _isa_atoms(s4)
-    names = _isa_atom_names(atoms)
+    from unicode_logic_kit.atp.lj import int_prove
+    _check_propositional(formula)
+    # The facts about the sorted constants are hypotheses, so that the lemma is the sequent
+    # that int_prove decides.
+    stated = formula
+    for fact in reversed(sort_membership_axioms(formula)):
+        stated = Implies(fact, stated)
+    s4 = gmt_translate(stated)
+    keys = AtomKeys("to_isabelle_intuitionistic")
+    letters = keys.letters([s4])
+    names = _isa_atom_names(letters)
+    # Decided by proof search (G4ip) and not by a bounded search for a countermodel, whose failure
+    # is no proof, nor by a solver, whose "no" may be a time-out: (p→q)∨(q→r)∨(r→p) is invalid but
+    # needs 4 worlds, and Z3 runs out of time on short valid formulas. Three answers.
+    valid: Optional[bool]
+    try:
+        valid = int_prove([], formula, timeout=timeout)
+    except SearchTimeout:
+        check_deadline("to_isabelle_intuitionistic")    # an enclosing limit ends this call, too
+        valid = None
     R = "\\<Rightarrow>"
     lines = [
         f"theory {theory_name}",
@@ -347,7 +352,7 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> s
         "",
         "(* Goedel--McKinsey--Tarski embedding of intuitionistic propositional logic *)",
         "(* into modal S4, then the Benzmueller shallow embedding into HOL.          *)",
-        f"(* Original IPL formula:  {formula.to_unicode_str()} *)",
+        f"(* Original IPL formula:  {comment_text(formula.to_unicode_str())} *)",
         "(* The lemma is a theorem iff the formula is intuitionistically valid.      *)",
         "",
         "typedecl i  \\<comment> \\<open>the type of worlds (Kripke stages)\\<close>",
@@ -374,16 +379,20 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> s
         "  where \"\\<lfloor>\\<phi>\\<rfloor> \\<equiv> \\<forall>w. \\<phi> w\"",
         "",
     ]
-    for a in atoms:
-        lines.append(f"consts {names[a]} :: \"\\<sigma>\"")
+    for letter in letters:
+        lines.append(f"consts {names[letter]} :: \"\\<sigma>\"")
     lines.append("")
-    lines.append("lemma gmt_goal: \"\\<lfloor> " + _isa_render(s4, names) + " \\<rfloor>\"")
+    lines.append("lemma gmt_goal: \"\\<lfloor> " + _isa_render(s4, keys, names) + " \\<rfloor>\"")
     if valid:
         # A real, Isabelle-checked proof. The S4 frame facts must be brought into
         # scope (a bare `axiomatization` fact is not in the default claset), then a
         # small method battery closes the GMT goal.
         lines.append("  using r_refl r_trans")
         lines.append("  by (metis r_refl r_trans | meson r_refl r_trans | blast | auto)")
+    elif valid is None:
+        lines.append(f"  \\<comment> \\<open>UNDECIDED: the proof search had no answer within {timeout} ms, "
+                     "which says nothing about the formula\\<close>")
+        lines.append("  oops")
     else:
         lines.append("  \\<comment> \\<open>NOT intuitionistically valid: no proof exists "
                      "(see int_countermodel for a Kripke counter-model)\\<close>")
@@ -406,8 +415,8 @@ def gmt_is_s4_valid(formula: Node, timeout: int = 10000) -> bool:
     TIMEOUT CAVEAT: the problem class is decidable, but Z3 still runs under
     ``timeout`` (ms) — on a large/deeply-nested formula it can answer *unknown*,
     which the Z3 validity oracle conservatively maps to False. So ``True`` is
-    always a proof, while ``False`` on a very large formula may mean "timed out",
-    not "refuted" — raise ``timeout`` for such inputs, or use
+    always a proof, while ``False`` may mean "timed out", not "refuted", and that
+    happens on short formulas too (``¬(R ↔ P) ∧ ¬(R ∨ Q) → ¬(Q ↔ P)``) — use
     :func:`unicode_logic_kit.atp.lj.int_prove` (the G4ip proof search), which is a
     terminating decision procedure with no solver timeout in play.
     """
@@ -423,6 +432,22 @@ def gmt_validity_matches_int_valid(formula: Node, max_worlds: int = 3,
     exactly the same verdict as the toolkit's native intuitionistic decision
     procedure. (A green result is the faithfulness witness; it does not by itself
     say whether ``formula`` is valid — call :func:`int_valid` for that.)
+
+    ``True`` of :func:`gmt_is_s4_valid` is a proof; its ``False`` may be a time-out, so "not S4-valid" is
+    taken from the labelled S4 tableau (:func:`~unicode_logic_kit.atp.modal_tableau.modal_decide`),
+    which answers it with a verified Kripke countermodel.
+
+    Raises:
+        SearchTimeout: neither Z3 nor the tableau decided the translation, each within
+            ``timeout`` milliseconds. The two sides then neither agree nor disagree.
     """
+    from unicode_logic_kit.atp.modal_tableau import modal_decide
     from unicode_logic_kit.semantics.intuitionistic import int_valid
-    return gmt_is_s4_valid(formula, timeout=timeout) == int_valid(formula, max_worlds=max_worlds)
+    if gmt_is_s4_valid(formula, timeout=timeout):
+        s4 = "valid"
+    else:
+        s4 = modal_decide(gmt_translate(formula), frame="S4", timeout=timeout)
+    if s4 == "unknown":
+        raise SearchTimeout(
+            f"gmt_validity_matches_int_valid: the S4 side is undecided within {timeout} ms")
+    return (s4 == "valid") == int_valid(formula, max_worlds=max_worlds)
