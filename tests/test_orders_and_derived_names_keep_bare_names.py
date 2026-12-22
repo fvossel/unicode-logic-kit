@@ -290,17 +290,18 @@ class TestOtherOrders:
 
 class TestDerivedNames:
     def test_the_control_the_quoted_text_would_give_another_identifier(self):
-        # key P(a): P_a_ -> p_a_ ; text P('a'): P__a__ -> p__a__
+        # key P(a): P_a_ -> p_a_ ; text P('a'): P__a__ -> p__a__ ; an Isabelle name has no
+        # underscore at the end ("Bad name" in Isabelle)
         assert _sanitize("P(a)") == "p_a_"
         assert _sanitize(P(a).to_unicode_str()) == "p__a__"
-        assert sanitize_atom("P(a)") == "p_P_a_"
-        assert sanitize_atom(P(a).to_unicode_str()) == "p_P__a__"
+        assert sanitize_atom("P(a)") == "p_P_a"
+        assert sanitize_atom(P(a).to_unicode_str()) == "p_P__a"
 
     def test_an_isabelle_conditional_term_names_its_atoms_by_the_bare_key(self):
         atoms = AtomConsts()
         term = to_isabelle_conditional(Would(P(a), Q(a)), atoms)
-        assert term == "(CondC p_P_a_ p_Q_a_)"
-        assert atoms.decls() == ['consts p_P_a_ :: "s"', 'consts p_Q_a_ :: "s"']
+        assert term == "(CondC p_P_a p_Q_a)"
+        assert atoms.decls() == ['consts p_P_a :: "s"', 'consts p_Q_a :: "s"']
 
     def test_a_thf_conditional_problem_names_its_atoms_by_the_bare_key(self):
         text = to_thf_conditional(Would(P(a), Q(a)))
@@ -311,13 +312,13 @@ class TestDerivedNames:
 
     def test_a_deep_modal_term_names_its_atoms_by_the_bare_key(self):
         atoms = AtomConsts()
-        assert modal_to_deep(Box(P(a)), atoms) == "(BoxD (Atm p_P_a_))"
-        assert atoms.decls() == ['consts p_P_a_ :: "s"']
+        assert modal_to_deep(Box(P(a)), atoms) == "(BoxD (Atm p_P_a))"
+        assert atoms.decls() == ['consts p_P_a :: "s"']
 
     def test_a_deep_relevant_term_names_its_atoms_by_the_bare_key(self):
         atoms = AtomConsts()
-        assert rel_to_deep(P(a), atoms) == "(Atm p_P_a_)"
-        assert atoms.decls() == ['consts p_P_a_ :: "s"']
+        assert rel_to_deep(P(a), atoms) == "(Atm p_P_a)"
+        assert atoms.decls() == ['consts p_P_a :: "s"']
 
     def test_the_relevant_exports_still_take_nullary_atoms_only(self):
         # an atom with a constant never reaches a name, so its refusal is the only thing to see;
@@ -340,7 +341,7 @@ class TestDerivedNames:
 
     def test_a_many_valued_isabelle_theory_names_its_valuation_variable_by_the_bare_key(self):
         text = to_isabelle_matrix(Not(P(a)), K3_MATRIX)
-        assert r"\<exists>v_p_a_. \<not> des ((mv_neg v_p_a_))" in text
+        assert r"\<exists>v_p_a. \<not> des ((mv_neg v_p_a))" in text
         assert "v_p__a__" not in text
 
     def test_the_formula_shown_in_a_comment_keeps_the_text_of_a_formula(self):
@@ -370,10 +371,10 @@ class TestSubstructuralExports:
             code = [line for line in theory.splitlines() if not line.startswith("(*")]
             assert not any("'k2'" in line for line in code)
 
-    def test_a_constant_whose_name_holds_a_quote_is_still_refused_by_name(self):
+    def test_a_quote_inside_a_name_is_written_as_its_code_point(self):
+        # the quote is U+0027; it would end the string, so the string holds {u0027} for it
         atom = P(Constant("it's"))
-        with pytest.raises(NotImplementedError, match="single quote"):
-            to_isabelle_ill([atom], atom)
+        assert ("(IAtom ''P(it{u0027}s)'')" in to_isabelle_ill([atom], atom))
 
 
 # ---------------------------------------------------------------------------

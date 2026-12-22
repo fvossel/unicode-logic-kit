@@ -70,7 +70,7 @@ print(to_isabelle_fol(syllogism))
 #   consts human :: "i \<Rightarrow> bool"
 #   consts mortal :: "i \<Rightarrow> bool"
 #
-#   lemma goal: "(\<forall> x. ((human x) \<longrightarrow> (mortal x)))"
+#   lemma goal: "(\<forall> x::i. ((human x) \<longrightarrow> (mortal x)))"
 #     oops
 #
 #   end
@@ -221,7 +221,7 @@ isa = to_isabelle_msfol(f)
 print("theory MSFOL_Export" in isa)      # → True
 print('consts person ::' in isa)          # → True
 print('consts document ::' in isa)        # → True
-print("(\<forall> x. ((person x)" in isa)  # → True  (universal relativised to the guard)
+print("(\<forall> x::i. ((person x)" in isa)  # → True  (universal relativised to the guard)
 ```
 
 The relativisation alone forgets two facts of the many-sorted reading: a sort is the **non-empty** extension of the unary predicate of its name, and a sorted constant `c:S` is an element of `S`. `include_sort_facts=` (default `True`) states them as separate axioms beside the conjecture, `nonempty_sort_<i>` (`∃x S(x)`) for each sort and `sort_member_<i>` (`S(c)`) for each sorted constant and each sort it is written with, and never as conjuncts of the goal (`Human(socrates) ∧ φ` cannot be proved even for a tautology `φ`). In Isabelle they are premises of the lemma, `⟦ … ⟧ ⟹ φ`. `include_sort_facts=False` is the bare relativisation. For the formula above the default adds the two non-emptiness axioms and the goal line is the same:
@@ -242,7 +242,7 @@ print("\n".join(to_thf_msfol(g).splitlines()[-3:]))
 #   thf(sort_member_0, axiom, ( human @ socrates )).
 #   thf(goal, conjecture, ( mortal @ socrates )).
 print([l for l in to_isabelle_msfol(g).splitlines() if l.startswith("lemma")][0])
-# → lemma goal: "\<lbrakk>(\<exists> x0. (human x0)); (human socrates)\<rbrakk> \<Longrightarrow> (mortal socrates)"
+# → lemma goal: "\<lbrakk>(\<exists> x0::i. (human x0)); (human socrates)\<rbrakk> \<Longrightarrow> (mortal socrates)"
 print(to_thf_msfol(g, conjecture=False).splitlines()[-1])
 # → thf(goal, axiom, ( ( human @ socrates ) & ( mortal @ socrates ) )).
 ```
@@ -501,7 +501,7 @@ thf_next = to_thf_modal_full(nxt, frame="K")
 print("tnext" in thf_next)          # → True
 ```
 
-`to_thf_modal_full` also takes `temporal_closure=` (default `True`) for parity with the Isabelle emitter's own temporal treatment: opt out with `temporal_closure=False` to drop the `t_refl` / `t_trans` closure axioms while keeping the `tnext ⊆ t` link between the one-step and henceforth relations:
+`to_thf_modal_full` also takes `temporal_closure=` (default `True`) for parity with the Isabelle emitter's own temporal treatment: opt out with `temporal_closure=False` to drop the closure axioms `t_refl` / `t_trans` and `t_in_tnext_star`, which says that `t` is no more than the closure, while keeping the `tnext ⊆ t` link between the one-step and henceforth relations:
 
 ```python
 default_closure = to_thf_modal_full(temporal, frame="K")
@@ -611,7 +611,7 @@ print('lemma modal_goal:' in sample)                 # → True
 
 ## Intuitionistic logic: the GMT translation
 
-`to_thf_intuitionistic` / `to_isabelle_intuitionistic` route an intuitionistic propositional formula through the **Gödel–McKinsey–Tarski** box-translation into S4 and then the alethic SSE, so emitted theorem-hood matches intuitionistic validity. The translation itself is exposed as `gmt_translate`, and its decidable S4 oracle as `gmt_is_s4_valid`.
+`to_thf_intuitionistic` / `to_isabelle_intuitionistic` route an intuitionistic propositional formula through the **Gödel–McKinsey–Tarski** box-translation into S4 and then the alethic SSE, so emitted theorem-hood matches intuitionistic validity. The translation itself is exposed as `gmt_translate`, and its S4 oracle (Z3) as `gmt_is_s4_valid`, whose `True` is a proof and whose `False` can be a time-out. Each distinct atom is one letter, its arguments included: `P(a)` and `P(b)` are two.
 
 ```python
 from unicode_logic_kit import MSFLParser
@@ -649,7 +649,7 @@ print("trans" in thf_peirce)           # → True   (S4 ⇒ transitive)
 print("mbox" in thf_peirce)            # → True   (every connective is boxed)
 ```
 
-For a **valid** formula the Isabelle theory carries a real, Isabelle-checked proof (gated on `gmt_is_s4_valid`); a non-theorem is left on `oops`:
+For a **valid** formula the Isabelle theory carries a real, Isabelle-checked proof (gated on `atp.lj.int_prove`, a decision procedure); a non-theorem is left on `oops`, and so is a formula the procedure has not decided within `timeout=` milliseconds, with a comment that says so:
 
 ```python
 isa_valid = to_isabelle_intuitionistic(p("P → P"))
@@ -762,7 +762,7 @@ print(v.status, v.frame, v.method)    # → VALID T blast
 ```
 
 - **Locating Isabelle.** `find_isabelle()` looks at an explicit path, then `UFK_ISABELLE_HOME` / `ISABELLE_HOME`, then `isabelle` on `PATH`, then a light scan of standard install locations (no path is hard-coded). **Linux/macOS is the primary path** — `isabelle` is invoked directly; **Windows** is also supported, with the build routed through Isabelle's bundled Cygwin automatically (path translation + launcher exec-bit fixup), exposed as the `cygwin_bash` field of `IsabelleInstall`.
-- **Counter-models.** An `INVALID` verdict in the propositional alethic fragment carries a concrete Kripke counter-model in `ModalVerdict.countermodel`, reconstructed from `satisfies_modal` (`isabelle build` does not echo nitpick's model). For `Always`/`Eventually` together with `Next`, the refute theory defines the henceforth relation as the reflexive-transitive closure of the one-step relation, so the closure fragment is genuinely refuted rather than left `UNKNOWN`.
+- **Counter-models.** An `INVALID` verdict in the propositional alethic fragment carries a concrete Kripke counter-model in `ModalVerdict.countermodel`, found by the labelled modal tableau and confirmed by `satisfies_modal` (`isabelle build` does not echo nitpick's model); the search for it has a short limit of its own, and `countermodel` is `None` when it ends there. For `Always`/`Eventually` together with `Next`, the refute theory defines the henceforth relation as the reflexive-transitive closure of the one-step relation, so the closure fragment is genuinely refuted rather than left `UNKNOWN`.
 - **Which logic the verdict is about.** `frame=`, `mode=`, `systems=`, `temporal_closure=` and `bridges=` all select a class of models, and every one of them is forwarded to *both* emitted theories and to the `using` axiom list. That is not tidiness: the two steps decide opposite questions, so an option reaching only the prove step would degrade to `UNKNOWN`, while one reaching only the refute step would let nitpick certify a "genuine" counter-model that is not in the requested class at all — a false `INVALID`.
 
 So opting into a cross-family bridge flips the verdict rather than half of it — the axiom lands in the proof battery *and* in nitpick's theory:
@@ -1025,8 +1025,7 @@ from unicode_logic_kit.hol import check_theory
 # Isabelle names). Sharing consts's de-collision pool with atoms's is the
 # caller's job, done once like this:
 atoms = AtomConsts()
-consts = AtomConsts()
-consts._used = atoms._used
+consts = AtomConsts(atoms.pool)
 print(qml_to_deep(BARCAN, atoms, consts))
 # → (ImpD (DiaD (ExD (Atm p_A [(BVar 0)]))) (ExD (DiaD (Atm p_A [(BVar 0)]))))
 
@@ -1036,8 +1035,8 @@ print(qml_to_deep(BARCAN, atoms, consts))
 x = Variable("x")
 A = lambda t: Atom("A", [t])
 nested_cbf = Implies(Box(Quantifier("∀", x, A(x))), Quantifier("∀", x, Box(A(x))))
-atoms2, consts2 = AtomConsts(), AtomConsts()
-consts2._used = atoms2._used
+atoms2 = AtomConsts()
+consts2 = AtomConsts(atoms2.pool)
 print(qml_to_deep(nested_cbf, atoms2, consts2))
 # → (ImpD (BoxD (AllD (Atm p_A [(BVar 0)]))) (AllD (BoxD (Atm p_A [(BVar 0)]))))
 

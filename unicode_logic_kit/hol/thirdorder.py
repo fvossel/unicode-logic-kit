@@ -60,7 +60,7 @@ are still two symbols.
 Public API: :func:`to_thf_to`, :func:`to_isabelle_to`.
 """
 
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
@@ -73,8 +73,8 @@ from ..fol._truth_constants import truth_value
 from ._ho_common import (
     UnsupportedHigherOrderNode, EQUALITY, FREE_VARIABLE, CONSTANT, ISABELLE_BUILT_IN,
     peel_lambdas, rename_apart, bound_pred_names, atom_predicates,
-    function_symbols, individual_symbols, ThfNames, IsabelleNames, bound_token,
-    sorted_reading,
+    function_kind, function_symbols, individual_symbols, is_universal, ThfNames, IsabelleNames,
+    BOUND_INDIVIDUAL, BOUND_PREDICATE, bound_token, sorted_reading, with_arities,
 )
 from ._isabelle_binders import (
     PREDICATE, VARIABLE, BinderScope, binder_tokens, collect_binders, declared_names,
@@ -149,7 +149,7 @@ def _isa_arg(node: Node, arity: Dict[str, int], display: Dict[str, str],
             binders.append(f"{_LAM}{token}::i.")
         return f"({' '.join(binders)} {_isa(body, arity, display, scope, symbols)})"
     if isinstance(node, Function):
-        head = symbols.symbol("function", node.name)
+        head = symbols.symbol(function_kind(len(node.args)), node.name)
         args = " ".join(_isa_arg(a, arity, display, scope, symbols) for a in node.args)
         return f"({head} {args})" if args else head
     raise UnsupportedHigherOrderNode(
@@ -184,12 +184,12 @@ def _isa(node: Node, arity: Dict[str, int], display: Dict[str, str],
         right = _isa(node.right, arity, display, scope, symbols)
         return f"({left} {_NEQ} {right})"
     if isinstance(node, Quantifier):
-        binder = _ALL if node.type == "∀" else _EX
+        binder = _ALL if is_universal(node) else _EX
         token, inner = scope.enter(VARIABLE, node.variable.name)
         body = _isa(node.formula, arity, display, inner, symbols)
         return f"({binder}{token}::i. {body})"
     if isinstance(node, SecondOrderQuantifier):
-        binder = _ALL if node.type == "∀" else _EX
+        binder = _ALL if is_universal(node) else _EX
         k = arity.get(node.predicate, node.arity)
         name = display.get(node.predicate, node.predicate)
         body = _isa(node.formula, arity, display, scope, symbols)
@@ -250,13 +250,13 @@ def to_isabelle_to(formula: Node, name: str = "TO_Goal",
                   if not (pred in bound or pred in EQUALITY)]
     individuals = individual_symbols(apart)
     aliases = sorted({EQUALITY[p] for f in apart for p in atom_predicates(f) if p in EQUALITY})
-    functions = sorted(function_symbols(apart).items())
+    functions = function_symbols(apart)
     # One pool of identifiers for every symbol the theory declares: a constant is never
     # declared under the name of a free variable, a predicate or a function, nor of an alias
     # of the embedding, and a name that is no Isabelle identifier gets one.
     symbols = IsabelleNames(ISABELLE_BUILT_IN | set(aliases))
-    symbols.claim([("predicate", pred) for pred in predicates]
-                  + [("function", symbol) for symbol, _ in functions] + individuals)
+    symbols.claim([*(("predicate", pred) for pred in predicates),
+                   *((function_kind(k), symbol) for symbol, k in functions), *individuals])
     for pred in predicates:
         arrow = "".join(f"{_isa_slot_type(k)} {_FUN} " for k in signatures.slots[pred])
         lines.append(f'consts {symbols.symbol("predicate", pred)} :: "{arrow}bool"')
@@ -266,7 +266,7 @@ def to_isabelle_to(formula: Node, name: str = "TO_Goal",
         lines.append(f'consts {symbol} :: "i {_FUN} i {_FUN} bool"')
     for symbol, k in functions:
         arrow = "".join(f"i {_FUN} " for _ in range(k))
-        lines.append(f'consts {symbols.symbol("function", symbol)} :: "{arrow}i"')
+        lines.append(f'consts {symbols.symbol(function_kind(k), symbol)} :: "{arrow}i"')
     lines.append("")
     # A binder shadows a constant of its own spelling inside its scope: every binder (object
     # quantifier, lambda parameter, bound predicate variable) is printed under a name that no
@@ -301,39 +301,49 @@ def to_isabelle_to(formula: Node, name: str = "TO_Goal",
 
 _BINARY_THF = {And: "&", Or: "|", Implies: "=>", Iff: "<=>", Xor: "<~>"}
 
+#: The binders in scope: ``(BOUND_INDIVIDUAL | BOUND_PREDICATE, source name)`` to THF token.
+_Upper = Dict[Tuple[str, str], str]
 
-def _thf_arg(node: Node, upper: Dict[str, str], display: Dict[str, str],
+
+def _thf_arg(node: Node, upper: _Upper, display: Dict[str, str],
              names: ThfNames) -> str:
     """Render a node in ARGUMENT position in THF.
 
-    ``upper`` maps each source name bound in scope to its THF variable token;
-    a variable that is not in it is free and spelled through ``names``. A constant
-    is never looked up in ``upper``: no binder captures it, whatever its spelling.
+    ``upper`` maps each binder in scope to its THF variable token; a variable that is
+    not in it is free and spelled through ``names``. A constant is never looked up in
+    ``upper``: no binder captures it, whatever its spelling, and a predicate is looked up
+    among the bound predicates only.
     """
     if isinstance(node, (Variable, LambdaVar)):
-        return upper.get(node.name) or names.functor(FREE_VARIABLE, node.name)
+        return (upper.get((BOUND_INDIVIDUAL, node.name))
+                or names.functor(FREE_VARIABLE, node.name))
     if isinstance(node, Constant):
         return names.functor(CONSTANT, node.name)
     if isinstance(node, PredicateTerm):
-        return upper.get(node.name) or names.functor("predicate", node.name)
+        return (upper.get((BOUND_PREDICATE, node.name))
+                or names.functor("predicate", node.name))
     if isinstance(node, Lambda):
         params, body = peel_lambdas(node)
         fresh = dict(upper)
         for n in params:
-            fresh[n] = bound_token(n, "_V", fresh)
-        binders = ", ".join(f"{fresh[n]}: $i" for n in params)
+            fresh[(BOUND_INDIVIDUAL, n)] = bound_token(n, "_V", fresh)
+        binders = ", ".join(f"{fresh[(BOUND_INDIVIDUAL, n)]}: $i" for n in params)
         return f"( ^ [{binders}] : {_thf(body, fresh, display, names)} )"
     if isinstance(node, Function):
-        functor = names.functor("function", node.name)
+        functor = names.functor(function_kind(len(node.args)), node.name)
         args = " @ ".join(_thf_arg(a, upper, display, names) for a in node.args)
         return f"( {functor} @ {args} )" if node.args else functor
     raise UnsupportedHigherOrderNode(
         f"thirdorder: {type(node).__name__} cannot stand in argument position.")
 
 
-def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
+def _thf(node: Node, upper: _Upper, display: Dict[str, str],
          names: ThfNames) -> str:
-    """Render ``node`` as a THF (TH0) formula."""
+    """Render ``node`` as a THF (TH0) formula.
+
+    A predicate quantifier is typed by the arity of its node, so ``node`` has been through
+    :func:`~unicode_logic_kit.hol._ho_common.with_arities`.
+    """
     if isinstance(node, Not):
         return f"( ~ {_thf(node.formula, upper, display, names)} )"
     glyph = _BINARY_THF.get(type(node))
@@ -342,13 +352,13 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
                 f"{_thf(node.right, upper, display, names)} )")
     if isinstance(node, Quantifier):
         var = bound_token(node.variable.name, "_V", upper)
-        fresh = dict(upper, **{node.variable.name: var})
-        quant = "!" if node.type == "∀" else "?"
+        fresh = {**upper, (BOUND_INDIVIDUAL, node.variable.name): var}
+        quant = "!" if is_universal(node) else "?"
         return f"( {quant} [{var}: $i] : {_thf(node.formula, fresh, display, names)} )"
     if isinstance(node, SecondOrderQuantifier):
         var = bound_token(display.get(node.predicate, node.predicate), "_P", upper)
-        fresh = dict(upper, **{node.predicate: var})
-        quant = "!" if node.type == "∀" else "?"
+        fresh = {**upper, (BOUND_PREDICATE, node.predicate): var}
+        quant = "!" if is_universal(node) else "?"
         return (f"( {quant} [{var}: {_thf_prop_type(node.arity)}] : "
                 f"{_thf(node.formula, fresh, display, names)} )")
     if isinstance(node, Atom):
@@ -357,7 +367,8 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
         if node.predicate in EQUALITY:
             name = EQUALITY[node.predicate]
         else:
-            name = upper.get(node.predicate) or names.functor("predicate", node.predicate)
+            name = (upper.get((BOUND_PREDICATE, node.predicate))
+                    or names.functor("predicate", node.predicate))
         if not node.args:
             return name
         args = " @ ".join(_thf_arg(a, upper, display, names) for a in node.args)
@@ -383,6 +394,7 @@ def to_thf_to(formula: Node, assumptions: Sequence[Node] = (),
     formulas = [fact for _, fact in facts] + relativised
     apart, display = rename_apart(formulas)
     signatures = analyse_signatures(apart)
+    apart = [with_arities(f, signatures.arity) for f in apart]
     bound = set()
     for f in apart:
         bound |= bound_pred_names(f)
@@ -406,8 +418,8 @@ def to_thf_to(formula: Node, assumptions: Sequence[Node] = (),
     for symbol in sorted({EQUALITY[p] for f in apart for p in atom_predicates(f)
                           if p in EQUALITY}):
         lines.append(f"thf({symbol}_type, type, ( {symbol} : $i > $i > $o )).")
-    for symbol, k in sorted(function_symbols(apart).items()):
-        functor = names.functor("function", symbol)
+    for symbol, k in function_symbols(apart):
+        functor = names.functor(function_kind(k), symbol)
         lines.append(f"thf({functor}_type, type, ( {functor} : "
                      f"{' > '.join(['$i'] * (k + 1))} )).")
     for (fact_name, _), fact in zip(facts, apart):

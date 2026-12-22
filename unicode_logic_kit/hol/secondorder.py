@@ -30,10 +30,9 @@ admissible, so such free variables are emitted as object **constants** (declared
 ``$i`` / ``consts … :: i``) — the natural reading of a free individual symbol, and
 exactly how the finite-model evaluator would have to interpret it (via the
 structure's ``constants``). Bound object variables render as THF uppercase
-variables. A predicate name bound by some ``SecondOrderQuantifier`` is a bound
-predicate variable everywhere it occurs (it is never declared as a problem
-symbol); any *other* predicate is a free predicate and is declared in the
-signature.
+variables. A predicate is a bound predicate variable inside the scope of a
+``SecondOrderQuantifier`` of its name and a free predicate, declared in the
+signature, everywhere else: ``P(a) → ∃P P(a)`` holds both.
 
 **Constants and free variables.** A free object variable is a PARAMETER of the problem (one
 unknown element, the same in every formula, see :mod:`unicode_logic_kit.fol._free_parameters`)
@@ -43,7 +42,8 @@ two functors even when they are spelled alike (``x`` and ``x_2``: the variable c
 name). A constant is never looked up among the bound variables, so no binder, of any name,
 captures it. A constant of any name has a legal identifier in both targets: a non-ASCII letter
 is transliterated, any other character that is no letter, digit or underscore becomes an
-underscore, a name that would start with a digit or an underscore gets a ``p`` in front, and the
+underscore, a name that would start with a digit or an underscore gets a ``p`` in front, an
+underscore at the end is left out in Isabelle (which refuses such a name), and the
 functors are made unique over every kind of symbol, so two names that share a stem (``a b`` and
 ``a_b``) are still two symbols.
 
@@ -59,11 +59,11 @@ comprehension axioms and restrict the predicate domain explicitly; this module
 does not do it for you. The toolkit only **emits** the THF problem / Isabelle
 theory; it does **not** run any prover.
 
-Equality ``=`` / ``≠`` follows the toolkit convention used by the modal THF
-export: an ordinary uninterpreted predicate over ``$i`` (rendered ``feq`` /
-``fneq``), **not** primitive HOL identity. (The finite-model ``satisfies_so`` does
-read ``=`` as identity via the structure; if you need that in the prover, add the
-reflexivity / Leibniz axioms, or post-edit to primitive ``=``.)
+Equality ``=`` / ``≠`` follows the convention of the classical first-order export
+(:mod:`~unicode_logic_kit.hol.classical`): an ordinary uninterpreted predicate over ``$i``
+(rendered ``feq`` / ``fneq``), **not** primitive HOL identity, unless
+``native_equality=True`` asks for the target's own. (The finite-model ``satisfies_so`` reads
+``=`` as identity.)
 
 **Numerals.** A numeral is an individual constant identified by its VALUE, written
 ``n1``, ``n2.5`` (``n2_5`` once sanitised): ``1`` and ``1.0`` are one constant, and
@@ -77,7 +77,9 @@ reads over the naturals (see above).
 Public API: :func:`to_thf_so`, :func:`to_isabelle_so`.
 """
 
-from typing import Dict, FrozenSet, List, Set, Tuple
+import math
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, FrozenSet, List, Set, Tuple, Union
 
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function,
@@ -86,20 +88,24 @@ from ..fol.nodes import (
 )
 from ..fol._msfl_nodes import _SORTED_NODE_TYPES
 from ..fol._numeral_symbols import numeral_name, numerals_as_constants, prefixed_numeral_name
-from ..fol._symbol_names import dedupe as _dedupe  # shared de-collision helper
+from ..fol._symbol_names import dedupe
 from ..fol._truth_constants import truth_value
-from ._ho_common import FREE_VARIABLE, CONSTANT, constant_name, functor_stem
-from ._isabelle_words import ISABELLE_WORDS
+from ._ho_common import FREE_VARIABLE, CONSTANT, constant_name, functor_stem, is_universal
+from ._names import ISABELLE_RESERVED, NamePool, isabelle_lower_word
 from ._isabelle_binders import (
     PREDICATE, VARIABLE, binder_tokens, collect_binders, declared_names,
 )
 
-_FORALL = "∀"
-_EXISTS = "∃"
-
 # `=` / `≠` are uninterpreted structure-relative predicates in this toolkit, NOT
-# primitive HOL identity. Give them valid distinct THF/Isabelle functors.
+# primitive HOL identity (unless native_equality asks for it). Give them valid distinct
+# THF/Isabelle functors.
 _PRED_ALIAS = {"=": "feq", "≠": "fneq"}
+
+#: The atoms that ``native_equality=True`` writes as the target's own identity.
+_NATIVE_EQUALITY = {("=", 2), ("≠", 2)}
+
+#: The comparisons a cardinality may stand in, in the spelling of HOL.
+_COMPARISONS = {"=": "=", "≠": "\\<noteq>", "<": "<", ">": ">", "≤": "\\<le>", "≥": "\\<ge>"}
 
 
 # ===========================================================================
@@ -107,26 +113,29 @@ _PRED_ALIAS = {"=": "feq", "≠": "fneq"}
 # ===========================================================================
 
 def _functor(name: str) -> str:
-    """Turn a free predicate/constant/function name into a HOL functor stem (NOT injective).
+    """Turn a free predicate/constant/function name into a THF functor stem (NOT injective).
 
     The stem is the kit's ASCII lower word (:func:`~unicode_logic_kit.hol._ho_common.functor_stem`):
     a non-ASCII letter is transliterated, any other character that is no letter, digit or
     underscore becomes an underscore, and a name that would start with a digit or an underscore
-    gets a ``p`` in front, so every name has a stem that both THF and Isabelle read as one
-    identifier. A name that is already a lower-case word is its own stem.
+    gets a ``p`` in front. A name that is already a lower-case word is its own stem.
     """
     if name in _PRED_ALIAS:
         return _PRED_ALIAS[name]
     return functor_stem(name)
 
 
+def _isa_functor(name: str) -> str:
+    """:func:`_functor` for the Isabelle text (NOT injective): the same word without an underscore
+    at the end, which Isabelle refuses, and a word for a sign (``+`` is ``plus``)."""
+    return isabelle_lower_word(name)
+
+
 # ===========================================================================
-# De-colliding name resolvers (THF only; the Isabelle path keeps _functor)
+# De-colliding name resolvers (the free symbols of both targets, the THF binders)
 # ===========================================================================
 #
-# Two distinct collision hazards motivate these resolvers, and BOTH are specific
-# to THF (where bound variables are uppercase and free symbols are lowercase
-# functors, and every functor needs exactly one type):
+# Two distinct collision hazards motivate these resolvers:
 #
 # (1) FREE-SYMBOL COLLAPSE (soundness). A free predicate ``P`` and a free
 #     individual ``p`` both pass through :func:`_functor` to the SAME functor
@@ -148,44 +157,47 @@ def _functor(name: str) -> str:
 
 
 class _FreeNames:
-    """Resolve every FREE symbol to a globally-unique THF functor.
+    """Resolve every FREE symbol to a globally-unique functor of the target.
 
     Built once from :func:`_signature` so that declarations (:func:`_thf_signature`)
     and usages (:func:`_thf`, :func:`_thf_term`) draw the SAME functor for the
     same symbol. Predicates, individuals (constants / numbers / free object
-    variables) and functions live in three lookup tables but share ONE pool of
-    emitted functors, so a free predicate ``P`` and a free individual ``p`` — both
-    naively ``_functor``-ing to ``p`` — get distinct functors (``p`` and, say,
-    ``p_1``). Iteration is sorted within each category and categories are claimed
-    predicate → individual → function, so the result is deterministic.
+    variables) and functions live in lookup tables of their own but share ONE pool of
+    emitted functors (:class:`~unicode_logic_kit.hol._names.NamePool`), so a free predicate
+    ``P`` and a free individual ``p`` — both with the word ``p`` — get distinct functors
+    (``p`` and ``p_2``). A predicate and a function are keyed by ``(name, arity)``: one
+    name at two arities is two symbols. Iteration is sorted within each category and
+    categories are claimed predicate → individual → function, so the result is deterministic.
 
     A constant (``ind``) and a free object variable (``var``) are two symbols even when
     they are spelled alike: the variable is a parameter of the problem, one unknown element,
     and the constant a particular one, so ``P(x)`` with a free ``x`` and ``P('x')`` are two
     statements. Both are declared as individuals of type ``$i``, under two functors; the free
     variable claims the shared name first (``x``), the constant gets the next one (``x_2``).
+
+    ``stem`` is the word of a name in the target (:func:`_functor` for THF, :func:`_isa_functor`
+    for Isabelle) and ``reserved`` the spellings no symbol takes there.
     """
 
-    def __init__(self, formula: Node, reserved=frozenset()):
-        # ``reserved``: spellings no symbol takes (the words of Isabelle's syntax, for the
-        # Isabelle text: a constant ``open`` or ``o`` is no name there)
-        pred_arity, const_names, func_arity, free_vars = _signature(formula)
-        used = set(reserved)
-        self.pred: Dict[str, str] = {}
-        self.ind: Dict[str, str] = {}
-        self.var: Dict[str, str] = {}
-        self.func: Dict[str, str] = {}
+    def __init__(self, formula: Node, stem: Callable[[str], str], reserved=frozenset(),
+                 native_equality: bool = False):
+        self.native_equality = native_equality
+        self.signature = _signature(formula, native_equality)
+        pool = NamePool(reserved)
         # The names the Isabelle text gives its binders, ``{(kind, name): token}``: filled by
         # :func:`to_isabelle_so` once the declarations are known (THF names its binders itself).
         self.binder: Dict[Tuple[str, str], str] = {}
-        # Predicates first (they tend to keep the more meaningful name), then
-        # individuals, then functions — each de-colliding against the shared pool.
-        for name in sorted(pred_arity):
-            self.pred[name] = _dedupe(_functor(name), used)
-        for kind, name in _individual_symbols(const_names, free_vars):
-            (self.var if kind == FREE_VARIABLE else self.ind)[name] = _dedupe(_functor(name), used)
-        for name in sorted(func_arity):
-            self.func[name] = _dedupe(_functor(name), used)
+        #: The binder of a map between two sets (see :func:`_isa_sizes`), named with the others.
+        self.map = "f"
+        self.pred = {(name, arity): pool.name(("predicate", name, arity), stem(name))
+                     for name, arity in sorted(self.signature.preds)}
+        self.var: Dict[str, str] = {}
+        self.ind: Dict[str, str] = {}
+        for kind, name in self.signature.individuals():
+            (self.var if kind == FREE_VARIABLE else self.ind)[name] = pool.name(
+                (kind, name), stem(name))
+        self.func = {(name, arity): pool.name(("function", name, arity), stem(name))
+                     for name, arity in sorted(self.signature.funcs)}
 
 
 class _Scope:
@@ -212,7 +224,7 @@ class _Scope:
         # digit / underscore; guarantee a legal THF variable head.
         if not base[:1].isalpha():
             base = "V" + base
-        token = _dedupe(base, used)
+        token = dedupe(base, used)
         tokens = dict(self._tokens)
         tokens[(kind, name)] = token
         return _Scope(tokens, used)
@@ -225,42 +237,85 @@ class _Scope:
 # Scope analysis: bound predicate vars, bound object vars, free symbols
 # ===========================================================================
 
-def _bound_preds(formula: Node) -> FrozenSet[str]:
-    """Names bound by some ``SecondOrderQuantifier`` (-> bound predicate vars)."""
-    return frozenset(
-        n.predicate for n in formula.walk()
-        if isinstance(n, SecondOrderQuantifier)
-    )
+@dataclass
+class _Signature:
+    """The free symbols of a formula: ``(name, arity)`` of the predicates and functions, the names
+    of the constants and of the free object variables."""
+
+    preds: Set[Tuple[str, int]] = field(default_factory=set)
+    funcs: Set[Tuple[str, int]] = field(default_factory=set)
+    consts: Set[str] = field(default_factory=set)
+    free_vars: Set[str] = field(default_factory=set)
+
+    def individuals(self) -> List[Tuple[str, str]]:
+        """The individual symbols as ``(kind, name)``, sorted by name, a free variable before a
+        constant of its spelling (for a formula without such a pair: the sorted names)."""
+        symbols = ([(FREE_VARIABLE, name) for name in self.free_vars]
+                   + [(CONSTANT, name) for name in self.consts])
+        return sorted(symbols, key=lambda symbol: (symbol[1], symbol[0] != FREE_VARIABLE))
 
 
-def _so_arity(formula: Node) -> Dict[str, int]:
-    """Map each second-order-bound predicate name to its binder-recorded arity."""
-    return {
-        n.predicate: n.arity
-        for n in formula.walk()
-        if isinstance(n, SecondOrderQuantifier)
-    }
+def _signature(formula: Node, native_equality: bool = False) -> _Signature:
+    """Collect the free predicates, constants, functions and object variables of ``formula``.
 
+    Whether an occurrence is free is decided by the binders AROUND it, not by whether its name is
+    bound somewhere: in ``P(a) → ∃P P(a)`` the first ``P`` is a symbol of the problem and the
+    second a predicate variable. A numeral is the constant of its value (see
+    :func:`_numerals_as_constants`). A comparison of a cardinality is arithmetic and names no
+    predicate, and neither does ``=`` / ``≠`` when it is the target's identity
+    (``native_equality``).
 
-def _free_object_vars(formula: Node, bound=frozenset()) -> FrozenSet[str]:
-    """Object-variable names occurring free (not under an enclosing ∀x/∃x).
-
-    Recurses tracking the enclosing object-quantifier scope. SecondOrderQuantifier
-    binds a *predicate* name, not an object variable, so it does not change the
-    object-binding scope.
+    Raises:
+        NotImplementedError: a predicate variable is applied to another number of arguments than
+            its quantifier binds it at; no type of the target fits both.
     """
-    if isinstance(formula, Variable):
-        return frozenset() if formula.name in bound else frozenset({formula.name})
-    if isinstance(formula, Quantifier):
-        return _free_object_vars(formula.formula, bound | {formula.variable.name})
-    if isinstance(formula, (Cardinality, SortedCardinality)):
-        # |{v : φ}| BINDS v over its matrix — a generic child walk would report
-        # the bound v as free (the binder-blind defect class fixed in 0.16.0).
-        return _free_object_vars(formula.formula, bound | {formula.variable.name})
-    free = set()
-    for child in formula._child_nodes():
-        free |= _free_object_vars(child, bound)
-    return frozenset(free)
+    found = _Signature()
+
+    def walk(node: Node, preds: Dict[str, int], variables: FrozenSet[str]) -> None:
+        if isinstance(node, Variable):
+            if node.name not in variables:
+                found.free_vars.add(node.name)
+            return
+        if isinstance(node, Quantifier):
+            walk(node.formula, preds, variables | {node.variable.name})
+            return
+        if isinstance(node, SecondOrderQuantifier):
+            walk(node.formula, {**preds, node.predicate: node.arity}, variables)
+            return
+        if isinstance(node, (Cardinality, SortedCardinality)):
+            if isinstance(node, SortedCardinality):
+                # The sort guard becomes a free unary predicate over the matrix.
+                found.preds.add((node.sort, 1))
+            walk(node.formula, preds, variables | {node.variable.name})
+            return
+        if isinstance(node, Constant):
+            found.consts.add(constant_name(node))
+        elif isinstance(node, Function) and node.args:
+            found.funcs.add((node.name, len(node.args)))
+        elif isinstance(node, Function):
+            found.consts.add(node.name)     # a function of no arguments is the constant of its name
+        elif isinstance(node, Atom):
+            symbol = (node.predicate, len(node.args))
+            if node.predicate in preds:
+                if preds[node.predicate] != len(node.args):
+                    raise NotImplementedError(
+                        f"hol.secondorder: the predicate variable {node.predicate!r} is bound with "
+                        f"arity {preds[node.predicate]} and applied to {len(node.args)} argument(s), "
+                        "so no predicate type fits its quantifier.")
+            elif (truth_value(node) is None and not _compares_sizes(node)
+                    and not (native_equality and symbol in _NATIVE_EQUALITY)):
+                found.preds.add(symbol)
+        for child in node._child_nodes():
+            walk(child, preds, variables)
+
+    walk(formula, {}, frozenset())
+    return found
+
+
+def _compares_sizes(node: Atom) -> bool:
+    """Whether ``node`` compares the size of a set with a number or with another size."""
+    return node.predicate in _COMPARISONS and len(node.args) == 2 and any(
+        isinstance(arg, (Cardinality, SortedCardinality)) for arg in node.args)
 
 
 def _numerals_as_constants(formula: Node, where: str) -> Node:
@@ -280,7 +335,7 @@ def _numerals_as_constants(formula: Node, where: str) -> Node:
     """
     [rewritten], names = numerals_as_constants([formula], where=where, spell=prefixed_numeral_name,
                                                counting_comparisons=True)
-    clash = sorted(names & _free_object_vars(rewritten))
+    clash = sorted(names & _signature(rewritten).free_vars)
     if clash:
         raise NotImplementedError(
             f"{where}: the free object variable {clash[0]!r} is exported as an individual "
@@ -289,47 +344,6 @@ def _numerals_as_constants(formula: Node, where: str) -> Node:
             f"its value, and the kit does not put it next to a variable of its spelling; "
             f"rename the variable {clash[0]!r}.")
     return rewritten
-
-
-def _signature(formula: Node):
-    """Collect free predicates, constants, functions and free object variables.
-
-    Returns ``(pred_arity, const_names, func_arity, free_vars)``:
-
-    - ``pred_arity``: free predicate name -> arity (atoms whose predicate is not a
-      bound second-order variable);
-    - ``const_names``: explicit constants (a numeral is the constant of its value, see
-      :func:`_numerals_as_constants`);
-    - ``func_arity``: function name -> arity;
-    - ``free_vars``: the free object variables, which the closed export declares as
-      individual constants too but which stay apart from a constant of their spelling.
-    """
-    so_names = _bound_preds(formula)
-    free_vars = _free_object_vars(formula)
-    pred_arity: Dict[str, int] = {}
-    const_names: Set[str] = set()
-    func_arity: Dict[str, int] = {}
-    for n in formula.walk():
-        if isinstance(n, Atom):
-            if n.predicate in so_names or truth_value(n) is not None:
-                continue
-            pred_arity[n.predicate] = len(n.args)
-        elif isinstance(n, SortedCardinality):
-            # The sort guard becomes a free unary predicate over the matrix.
-            pred_arity.setdefault(n.sort, 1)
-        elif isinstance(n, Constant):
-            const_names.add(constant_name(n))
-        elif isinstance(n, Function):
-            func_arity[n.name] = len(n.args)
-    return pred_arity, const_names, func_arity, free_vars
-
-
-def _individual_symbols(const_names, free_vars) -> List[Tuple[str, str]]:
-    """The individual symbols as ``(kind, name)``, sorted by name, a free variable before a
-    constant of its spelling (for a formula without such a pair: the sorted names)."""
-    symbols = ([(FREE_VARIABLE, name) for name in free_vars]
-               + [(CONSTANT, name) for name in const_names])
-    return sorted(symbols, key=lambda symbol: (symbol[1], symbol[0] != FREE_VARIABLE))
 
 
 # ===========================================================================
@@ -380,7 +394,9 @@ def _thf_term(node: Node, scope: "_Scope", free: "_FreeNames") -> str:
             "and TH0 has no built-in finite-set theory to state that — use to_isabelle_so, "
             "which embeds |{v : φ}| as HOL's ``card {v. φ}`` over the naturals.")
     if isinstance(node, Function):
-        head = free.func[node.name]
+        if not node.args:
+            return free.ind[node.name]
+        head = free.func[(node.name, len(node.args))]
         return "( " + " @ ".join([head] + [_thf_term(a, scope, free) for a in node.args]) + " )"
     if isinstance(node, (Cardinality, SortedCardinality)):
         raise NotImplementedError(
@@ -401,13 +417,16 @@ def _thf(node: Node, scope: "_Scope", free: "_FreeNames") -> str:
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "$true" if truth_value(node) else "$false"
+        args = [_thf_term(a, scope, free) for a in node.args]    # refuses a cardinality by name
+        if free.native_equality and (node.predicate, len(args)) in _NATIVE_EQUALITY:
+            return f"( {args[0]} {'=' if node.predicate == '=' else '!='} {args[1]} )"
         try:
             head = scope.token("pred", node.predicate)   # bound predicate VARIABLE
         except KeyError:
-            head = free.pred[node.predicate]             # free predicate functor
-        if not node.args:
+            head = free.pred[(node.predicate, len(args))]        # free predicate functor
+        if not args:
             return head
-        return "( " + " @ ".join([head] + [_thf_term(a, scope, free) for a in node.args]) + " )"
+        return "( " + " @ ".join([head] + args) + " )"
     if isinstance(node, Not):
         return f"( ~ {_thf(node.formula, scope, free)} )"
     if isinstance(node, And):
@@ -422,7 +441,7 @@ def _thf(node: Node, scope: "_Scope", free: "_FreeNames") -> str:
         return f"( {_thf(node.left, scope, free)} <=> {_thf(node.right, scope, free)} )"
     if isinstance(node, Quantifier):
         x = node.variable.name
-        q = "!" if node.type in (_FORALL, "forall") else "?"
+        q = "!" if is_universal(node) else "?"
         inner_scope = scope.bind("obj", x)
         inner = _thf(node.formula, inner_scope, free)
         return f"( {q} [{inner_scope.token('obj', x)}: $i] : {inner} )"
@@ -430,7 +449,7 @@ def _thf(node: Node, scope: "_Scope", free: "_FreeNames") -> str:
         # Predicate quantifier mapped DIRECTLY to a THF quantifier over a
         # predicate-typed variable of the inferred arity.
         p = node.predicate
-        q = "!" if node.type in (_FORALL, "forall") else "?"
+        q = "!" if is_universal(node) else "?"
         typ = _thf_pred_type(node.arity)
         inner_scope = scope.bind("pred", p)
         inner = _thf(node.formula, inner_scope, free)
@@ -440,7 +459,7 @@ def _thf(node: Node, scope: "_Scope", free: "_FreeNames") -> str:
         "supported by the THF export." + _sorted_hint(node, "to_thf_to"))
 
 
-def _thf_signature(formula: Node, free: "_FreeNames") -> List[str]:
+def _thf_signature(free: "_FreeNames") -> List[str]:
     """Type declarations for free predicates / constants / functions.
 
     Each free symbol is declared under the UNIQUE functor ``free`` assigned it, so
@@ -450,23 +469,20 @@ def _thf_signature(formula: Node, free: "_FreeNames") -> List[str]:
     they are THF bound variables introduced by their binders, not problem-level
     symbols.
     """
-    pred_arity, const_names, func_arity, free_vars = _signature(formula)
     decls = []
-    for name, arity in sorted(pred_arity.items()):
-        f = free.pred[name]
+    for (name, arity), f in free.pred.items():
         typ = _thf_pred_type(arity)
         decls.append(f"thf({f}_decl, type, ( {f} : ( {typ} ) )).")
-    for kind, name in _individual_symbols(const_names, free_vars):
+    for kind, name in free.signature.individuals():
         f = (free.var if kind == FREE_VARIABLE else free.ind)[name]
         decls.append(f"thf({f}_decl, type, ( {f} : $i )).")
-    for name, arity in sorted(func_arity.items()):
-        f = free.func[name]
+    for (name, arity), f in free.func.items():
         typ = " > ".join(["$i"] * (arity + 1))
         decls.append(f"thf({f}_decl, type, ( {f} : ( {typ} ) )).")
     return decls
 
 
-def to_thf_so(formula: Node, conjecture: bool = True) -> str:
+def to_thf_so(formula: Node, conjecture: bool = True, native_equality: bool = False) -> str:
     """Emit a complete TPTP **THF** problem for a second-order formula.
 
     Object individuals inhabit ``$i``; a predicate variable ``P`` of arity ``k``
@@ -485,7 +501,9 @@ def to_thf_so(formula: Node, conjecture: bool = True) -> str:
     add your own comprehension axioms.
 
     Equality ``=`` / ``≠`` is emitted as an ordinary uninterpreted relation over
-    ``$i`` (``feq`` / ``fneq``), not primitive HOL identity.
+    ``$i`` (``feq`` / ``fneq``), not primitive HOL identity. With ``native_equality=True`` it is
+    THF's own infix ``=`` / ``!=``, the identity :func:`satisfies_so` reads; a formula that a
+    translation built on identity (such as the functionality of a Skolem relation) needs it.
     """
     formula = _numerals_as_constants(formula, "to_thf_so")
     role = "conjecture" if conjecture else "axiom"
@@ -494,8 +512,8 @@ def to_thf_so(formula: Node, conjecture: bool = True) -> str:
         "% Standard (full) second-order semantics in a HOL prover; SOL validity is",
         "% NOT semi-decidable, so a sound prover may fail to close a valid goal.",
     ]
-    free = _FreeNames(formula)
-    lines += _thf_signature(formula, free)
+    free = _FreeNames(formula, _functor, native_equality=native_equality)
+    lines += _thf_signature(free)
     lines.append(f"thf(goal, {role}, ( {_thf(formula, _Scope(), free)} )).")
     return "\n".join(lines) + "\n"
 
@@ -547,7 +565,9 @@ def _isa_term(node: Node, bvars: FrozenSet[str], free: "_FreeNames") -> str:
             "with a cardinality (a natural number), not an individual: it cannot be the argument "
             "of a predicate or a function.")
     if isinstance(node, Function):
-        head = free.func[node.name]
+        if not node.args:
+            return free.ind[node.name]
+        head = free.func[(node.name, len(node.args))]
         return "(" + " ".join([head] + [_isa_term(a, bvars, free) for a in node.args]) + ")"
     if isinstance(node, (Cardinality, SortedCardinality)):
         raise NotImplementedError(
@@ -559,35 +579,92 @@ def _isa_term(node: Node, bvars: FrozenSet[str], free: "_FreeNames") -> str:
         f"to_isabelle_so: unsupported term {type(node).__name__}.")
 
 
-#: HOL spellings of the numeric comparison operators used for cardinalities.
-_CARD_COMPARE = {"=": "=", "<": "<", ">": ">",
-                 "≤": "\\<le>", "≥": "\\<ge>"}
+def _isa_set(node: Any, bpreds: FrozenSet[str], bvars: FrozenSet[str],
+             free: "_FreeNames") -> str:
+    """The set ``{v::i. φ}`` that the cardinality term ``node`` counts.
 
-
-def _isa_card_operand(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str],
-                      free: "_FreeNames") -> str:
-    """Render one operand of a numeric cardinality comparison (type ``nat``).
-
-    A cardinality embeds as HOL's native finite-set cardinality
-    ``card {v. φ}`` (``Finite_Set.card``, available from ``Main``); the sorted
-    variant guards the matrix with its sort predicate. A number is a ``nat``
-    literal. Anything else is a category error — the comparison is numeric, so
-    an individual-typed operand cannot appear (the same rule the Tarskian
-    evaluator enforces).
+    The sorted variant guards the matrix with its sort predicate. The binder carries its type: a
+    matrix that does not use ``v`` leaves it open, and the set would be one of another type.
     """
-    if isinstance(node, (Cardinality, SortedCardinality)):
-        v = free.binder.get((VARIABLE, node.variable.name), node.variable.name)
-        matrix = _isa(node.formula, bpreds, bvars | {node.variable.name}, free)
-        if isinstance(node, SortedCardinality):
-            guard = free.pred[node.sort]
-            matrix = f"(({guard} {v}) \\<and> {matrix})"
-        return f"(card {{{v}. {matrix}}})"
-    if isinstance(node, Number):
-        return numeral_name(node.value)     # a whole-number float is the natural it equals: 2.0 is 2
-    raise NotImplementedError(
-        "to_isabelle_so: a comparison with a cardinality operand is NUMERIC — "
-        "the other operand must be a Number or another cardinality term, not an "
-        f"individual ({type(node).__name__}).")
+    v = free.binder.get((VARIABLE, node.variable.name), node.variable.name)
+    matrix = _isa(node.formula, bpreds, bvars | {node.variable.name}, free)
+    if isinstance(node, SortedCardinality):
+        matrix = f"(({free.pred[(node.sort, 1)]} {v}) \\<and> {matrix})"
+    return f"{{{v}::i. {matrix}}}"
+
+
+#: ``a OP b`` read from right to left: ``3 ≤ |S|`` is ``|S| ≥ 3``.
+_MIRRORED = {"=": "=", "≠": "≠", "<": ">", ">": "<", "≤": "≥", "≥": "≤"}
+
+
+def _isa_size(counted: str, op: str, number: Union[int, float]) -> str:
+    """``|counted| OP number`` for a set of individuals and a real number.
+
+    HOL's ``card`` is a total function into ``nat`` whose value at an INFINITE set is 0, and the
+    type ``i`` may be infinite. A size is therefore ``card`` where the set is finite, and an
+    infinite set has more elements than any number: it satisfies ``>``, ``≥`` and ``≠`` and
+    fails ``<``, ``≤`` and ``=``. (``card S = 3`` says by itself that ``S`` is finite.)
+
+    A size is a natural number, so a bound that is none is replaced by the natural one that says
+    the same (``> 2.5`` is ``> 2``), and a comparison no size (every size) satisfies is ``False``
+    (``True``): ``nat`` has no literal for 2.5 or -1.
+    """
+    numeral_name(number)            # refuses inf and nan by name
+    if op == "≠":
+        return f"(\\<not> {_isa_size(counted, '=', number)})"
+    if op == "=" and number != math.floor(number):
+        return "False"
+    # <, ≥ step at the next natural number, ≤, > at the previous one; a natural number is both.
+    bound = math.ceil(number) if op in ("<", "≥") else math.floor(number)
+    if bound < 0 or (bound == 0 and (op == "<" or (op == "≥" and number < 0))):
+        return "True" if op in (">", "≥") else "False"
+    size = f"((card {counted}) {_COMPARISONS[op]} {bound})"
+    if op in (">", "≥"):
+        return f"((\\<not> (finite {counted})) \\<or> {size})"
+    return size if op == "=" and bound > 0 else f"((finite {counted}) \\<and> {size})"
+
+
+def _isa_sizes(left: str, op: str, right: str, map_name: str) -> str:
+    """``|left| OP |right|`` for two sets of individuals, finite or not.
+
+    Two sets have the same size when a bijection leads from one to the other, and ``|A| ≤ |B|``
+    when an injection leads from ``A`` into ``B``; on finite sets that is the comparison of their
+    ``card`` values. Two sizes are always comparable, so ``|A| < |B|`` is ``¬ |B| ≤ |A|``.
+    ``map_name`` is the bound map, spelled like nothing else in the text.
+    """
+    if op == "≠":
+        return f"(\\<not> {_isa_sizes(left, '=', right, map_name)})"
+    if op in (">", "≥"):
+        return _isa_sizes(right, _MIRRORED[op], left, map_name)
+    if op == "<":
+        return f"(\\<not> {_isa_sizes(right, '≤', left, map_name)})"
+    binder = f"\\<exists>{map_name}::{_isa_fun_type(1)}."
+    if op == "=":
+        return f"({binder} (bij_betw {map_name} {left} {right}))"
+    return (f"({binder} ((inj_on {map_name} {left}) \\<and> "
+            f"(({map_name} ` {left}) \\<subseteq> {right})))")
+
+
+def _isa_comparison(node: Atom, bpreds: FrozenSet[str], bvars: FrozenSet[str],
+                    free: "_FreeNames") -> str:
+    """A comparison of a cardinality with a number or with another cardinality.
+
+    The comparison is numeric, so an individual-typed operand is a category error (the same
+    rule the Tarskian evaluator enforces).
+    """
+    left, right = node.args
+    for operand in node.args:
+        if not isinstance(operand, (Cardinality, SortedCardinality, Number)):
+            raise NotImplementedError(
+                "to_isabelle_so: a comparison with a cardinality operand is NUMERIC — "
+                "the other operand must be a Number or another cardinality term, not an "
+                f"individual ({type(operand).__name__}).")
+    if isinstance(left, Number):
+        return _isa_size(_isa_set(right, bpreds, bvars, free), _MIRRORED[node.predicate], left.value)
+    if isinstance(right, Number):
+        return _isa_size(_isa_set(left, bpreds, bvars, free), node.predicate, right.value)
+    return _isa_sizes(_isa_set(left, bpreds, bvars, free), node.predicate,
+                      _isa_set(right, bpreds, bvars, free), free.map)
 
 
 def _isa(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str], free: "_FreeNames") -> str:
@@ -595,23 +672,18 @@ def _isa(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str], free: "_Free
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "True" if truth_value(node) else "False"
-        if (node.predicate in ("=", "≠") or node.predicate in _CARD_COMPARE) \
-                and len(node.args) == 2 \
-                and any(isinstance(a, (Cardinality, SortedCardinality))
-                        for a in node.args):
-            # Numeric reading: a cardinality IS a natural number (HOL's card),
-            # so the comparison is arithmetic over nat, not an uninterpreted
-            # relation over individuals — mirroring semantics.tarski.
-            left = _isa_card_operand(node.args[0], bpreds, bvars, free)
-            right = _isa_card_operand(node.args[1], bpreds, bvars, free)
-            if node.predicate == "≠":
-                return f"(\\<not> ({left} = {right}))"
-            return f"({left} {_CARD_COMPARE[node.predicate]} {right})"
+        if _compares_sizes(node):
+            # Numeric reading: the size of a set is a number, so the comparison is arithmetic,
+            # not an uninterpreted relation over individuals — mirroring semantics.tarski.
+            return _isa_comparison(node, bpreds, bvars, free)
+        args = [_isa_term(a, bvars, free) for a in node.args]
+        if free.native_equality and (node.predicate, len(args)) in _NATIVE_EQUALITY:
+            return f"({args[0]} {_COMPARISONS[node.predicate]} {args[1]})"
         head = (free.binder.get((PREDICATE, node.predicate), node.predicate) if node.predicate in bpreds
-                else free.pred[node.predicate])
-        if not node.args:
+                else free.pred[(node.predicate, len(args))])
+        if not args:
             return head
-        return "(" + " ".join([head] + [_isa_term(a, bvars, free) for a in node.args]) + ")"
+        return "(" + " ".join([head] + args) + ")"
     if isinstance(node, Not):
         return f"({_ISA['not']} {_isa(node.formula, bpreds, bvars, free)})"
     if isinstance(node, And):
@@ -627,12 +699,12 @@ def _isa(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str], free: "_Free
         return f"({_isa(node.left, bpreds, bvars, free)} {_ISA['iff']} {_isa(node.right, bpreds, bvars, free)})"
     if isinstance(node, Quantifier):
         x = node.variable.name
-        q = _ISA["forall"] if node.type in (_FORALL, "forall") else _ISA["exists"]
+        q = _ISA["forall"] if is_universal(node) else _ISA["exists"]
         inner = _isa(node.formula, bpreds, bvars | {x}, free)
         return f"({q}{free.binder.get((VARIABLE, x), x)}::i. {inner})"
     if isinstance(node, SecondOrderQuantifier):
         p = node.predicate
-        q = _ISA["forall"] if node.type in (_FORALL, "forall") else _ISA["exists"]
+        q = _ISA["forall"] if is_universal(node) else _ISA["exists"]
         typ = _isa_pred_type(node.arity)
         inner = _isa(node.formula, bpreds | {p}, bvars, free)
         return f"({q}{free.binder.get((PREDICATE, p), p)}::{typ}. {inner})"
@@ -641,25 +713,24 @@ def _isa(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str], free: "_Free
         "fragment supported by the Isabelle export." + _sorted_hint(node, "to_isabelle_to"))
 
 
-def _isa_signature(formula: Node, free: "_FreeNames") -> List[str]:
+def _isa_signature(free: "_FreeNames") -> List[str]:
     """``consts`` declarations for free predicates / constants / functions.
 
     Each symbol is declared under the unique functor ``free`` assigned it, so a free
     predicate and a free individual that both lower-case to the same name get two
     DISTINCT ``consts`` (Isabelle rejects duplicate constant declarations).
     """
-    pred_arity, const_names, func_arity, free_vars = _signature(formula)
     decls = []
-    for kind, name in _individual_symbols(const_names, free_vars):
+    for kind, name in free.signature.individuals():
         decls.append(f"consts {(free.var if kind == FREE_VARIABLE else free.ind)[name]} :: \"i\"")
-    for name, arity in sorted(func_arity.items()):
-        decls.append(f"consts {free.func[name]} :: \"{_isa_fun_type(arity)}\"")
-    for name, arity in sorted(pred_arity.items()):
-        decls.append(f"consts {free.pred[name]} :: \"{_isa_pred_type(arity)}\"")
+    for (name, arity), f in free.func.items():
+        decls.append(f"consts {f} :: \"{_isa_fun_type(arity)}\"")
+    for (name, arity), f in free.pred.items():
+        decls.append(f"consts {f} :: \"{_isa_pred_type(arity)}\"")
     return decls
 
 
-def to_isabelle_so(formula: Node, name: str = "SO_Goal") -> str:
+def to_isabelle_so(formula: Node, name: str = "SO_Goal", native_equality: bool = False) -> str:
     """Emit a self-contained Isabelle/HOL theory for a second-order formula.
 
     Individuals inhabit an uninterpreted type ``i``; a predicate variable ``P`` of
@@ -674,17 +745,28 @@ def to_isabelle_so(formula: Node, name: str = "SO_Goal") -> str:
     in Isabelle/HOL; SOL validity is not semi-decidable, so Sledgehammer may fail
     on a valid lemma. The toolkit emits the theory only — it does not run
     Isabelle. Equality ``=`` / ``≠`` is an uninterpreted relation (``feq`` /
-    ``fneq``), not HOL ``=``.
+    ``fneq``), not HOL ``=``; with ``native_equality=True`` it is HOL's own identity.
+
+    ``|{v : φ}|`` is the number of individuals that satisfy ``φ``, and the type ``i`` may be
+    infinite. HOL's ``card`` gives an infinite set the value 0, so a comparison with a number
+    says on which side an infinite set stands (``(finite S) ∧ card S ≤ 3``, ``¬ finite S ∨ card S
+    ≥ 3``), and two sizes are compared through a map between the two sets (:func:`_isa_sizes`). A
+    bound that is no natural number is replaced by the natural one that says the same (``> 2.5`` is
+    ``> 2``).
 
     ``name`` becomes the theory name; it must be a legal Isabelle identifier (it is
     also conventionally the ``.thy`` file's base name).
     """
     formula = _numerals_as_constants(formula, "to_isabelle_so")
-    free = _FreeNames(formula, reserved=ISABELLE_WORDS)
-    declarations = _isa_signature(formula, free)
+    free = _FreeNames(formula, _isa_functor, reserved=ISABELLE_RESERVED,
+                      native_equality=native_equality)
+    declarations = _isa_signature(free)
     # a binder shadows a constant of its own spelling inside its scope: it is printed under a
-    # name that no declared symbol has
-    free.binder = binder_tokens(collect_binders([formula]), declared_names(declarations))
+    # name that no declared symbol has. So is the map between two counted sets, whose scope holds
+    # both of them, and which none of the binders may capture either.
+    taken = declared_names(declarations)
+    free.binder = binder_tokens(collect_binders([formula]), taken)
+    free.map = dedupe("f", set(taken) | set(free.binder.values()))
     body = _isa(formula, frozenset(), frozenset(), free)
     lines = [
         "(* Direct second-order -> HOL embedding (predicate quantifiers native). *)",

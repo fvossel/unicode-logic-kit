@@ -106,4 +106,4 @@ def test_a_many_sorted_asserted_formula_with_a_free_variable_is_refused():
 
 def test_the_isabelle_writers_state_a_lemma_whatever_the_formula_has_free():
     for writer in (to_isabelle_fol, to_isabelle_msfol):
-        assert 'lemma goal: "(p x)"' in writer(P(x))
+        assert 'lemma goal: "(p (x::i))"' in writer(P(x))

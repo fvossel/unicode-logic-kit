@@ -65,7 +65,7 @@ constant :data:`SYSTEMS`.
 """
 
 from itertools import product
-from typing import Dict, List, Optional, Sequence, Type
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Type
 
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
@@ -74,7 +74,9 @@ from ..fol.nodes import (
 from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
-from ._isabelle_words import ISABELLE_WORDS
+from ..fol._symbol_names import dedupe
+from ._names import ISABELLE_RESERVED, NamePool, ascii_word, comment_text
+from ..semantics.manyvalued import refuse_interpreted_atoms
 from ..semantics.matrix import (
     TruthMatrix, Value, matrix_value, matrix_is_valid, matrix_entails,
     K3_MATRIX, LP_MATRIX,
@@ -106,7 +108,8 @@ def _check_propositional(formula: Node) -> None:
     Recurses the *connective* structure only, treating an ``Atom`` as a leaf:
     an atom's term arguments (Variable/Constant/Number/Function -- e.g. the ``a``
     in ``P(a)``) are legitimate and are not inspected; an atom is just a key into
-    the valuation.
+    the valuation. An identity atom (``=`` / ``≠``) and a comparison of a cardinality are no such
+    keys, and are refused by name as the deciders refuse them.
 
     Shared by every export in this module (K3/LP and the generic matrix
     exporters alike): a quantified or modal/Lukasiewicz/sorted/lambda node has
@@ -114,6 +117,7 @@ def _check_propositional(formula: Node) -> None:
     finite truth table, so ``Quantifier`` is out of scope too.
     """
     if isinstance(formula, Atom):
+        refuse_interpreted_atoms([formula], "many-valued HOL export")
         return
     if isinstance(formula, Not):
         _check_propositional(formula.formula)
@@ -164,30 +168,21 @@ def _atom_keys(*formulas: Node) -> List[str]:
     return AtomKeys("many-valued HOL export", "refuse").letters(formulas)
 
 
-def _safe_name(key: str) -> str:
-    """Turn an arbitrary key into a safe alnum/underscore suffix for a name."""
-    return "".join(c if (c.isalnum() or c == "_") else "_" for c in key)
+def _assign_var_names(keys: List[str]) -> Dict[str, str]:
+    """Map each atom key to a distinct THF valuation variable: ``P(a)`` -> ``V_P_A_``.
 
-
-def _assign_var_names(keys: List[str]) -> dict:
-    """Map each atom key to a distinct uppercase THF/Isabelle variable name.
-
-    ``P(a)`` -> ``V_P_A`` etc.; on a collision after sanitisation a numeric
-    suffix is appended so distinct atoms never share a valuation variable.
+    An upper-case ASCII word; distinct atoms with one word get numbered variants, so they never
+    share a valuation variable. No constant of the problem is upper-case, so none is met.
     """
-    names_by_key = {}
-    used = set()
-    for key in keys:
-        base = "V_" + _safe_name(key)
-        base = base.upper()
-        name = base
-        i = 0
-        while name in used:
-            i += 1
-            name = f"{base}_{i}"
-        used.add(name)
-        names_by_key[key] = name
-    return names_by_key
+    pool = NamePool()
+    return {key: pool.name(key, "V_" + ascii_word(key).upper()) for key in keys}
+
+
+def _assign_isabelle_var_names(keys: List[str], taken: Set[str]) -> Dict[str, str]:
+    """The same for the Isabelle text: ``P(a)`` -> ``v_p_a``, without an underscore at the end, which
+    Isabelle refuses, and off every name in ``taken``: a binder hides a constant of its name."""
+    pool = NamePool(taken)
+    return {key: pool.name(key, ("v_" + ascii_word(key).lower()).rstrip("_")) for key in keys}
 
 
 # ===========================================================================
@@ -260,9 +255,9 @@ def _check_matrix_supports(formulas: Sequence[Node], matrix: TruthMatrix) -> Non
 
 
 def _default_value_name(value: Value, used: set) -> str:
-    """Default constant name for a matrix value: ``"t" + sanitised(str(value))``,
-    de-collided with a numeric suffix (mirrors :func:`_assign_var_names`)."""
-    base = "t" + _safe_name(str(value))
+    """Default constant name for a matrix value: ``"t"`` and the ASCII word of ``str(value)``
+    (without an underscore at the end), de-collided with a numeric suffix."""
+    base = ("t" + ascii_word(str(value))).rstrip("_")
     name = base
     i = 0
     while name in used:
@@ -271,15 +266,16 @@ def _default_value_name(value: Value, used: set) -> str:
     return name
 
 
-def _resolve_value_names(matrix: TruthMatrix,
-                          value_names: Optional[Dict[Value, str]]) -> Dict[Value, str]:
+def _resolve_value_names(matrix: TruthMatrix, value_names: Optional[Dict[Value, str]],
+                          taken: Iterable[str] = ()) -> Dict[Value, str]:
     """Merge caller-supplied constant names with defaults for the rest.
 
     The returned dict's iteration order is significant: it is the order
     constants/constructors are declared in the emitted text. It is the
     caller's ``value_names`` keys, in the order given (letting a caller pin a
     specific declaration order), followed by any remaining ``matrix.values``
-    in the matrix's own order. Every value resolves to a distinct name.
+    in the matrix's own order. Every value resolves to a distinct name, and a default
+    name is none of ``taken``.
     """
     provided = dict(value_names or {})
     for v in provided:
@@ -290,7 +286,7 @@ def _resolve_value_names(matrix: TruthMatrix,
     resolved: Dict[Value, str] = {}
     # A default name is never a word of Isabelle's syntax (a value ``hen`` would be
     # ``then``), which is no name in the Isabelle text; THF reads the same names.
-    used = set(ISABELLE_WORDS)
+    used = set(ISABELLE_RESERVED) | set(taken)
     for v, nm in provided.items():
         resolved[v] = nm
         used.add(nm)
@@ -303,12 +299,31 @@ def _resolve_value_names(matrix: TruthMatrix,
     return resolved
 
 
-def _resolve_conn_names(conn_names: Optional[Dict[Type[Node], str]]) -> Dict[Type[Node], str]:
-    """Merge caller-supplied connective symbol names with the field-name defaults."""
-    resolved = dict(_DEFAULT_CONN_NAMES)
-    if conn_names:
-        resolved.update(conn_names)
-    return resolved
+def _resolve_names(matrix: TruthMatrix, value_names: Optional[Dict[Value, str]],
+                   conn_names: Optional[Dict[Type[Node], str]], type_name: str,
+                   predicate_name: str) -> Tuple[Dict[Value, str], Dict[Type[Node], str]]:
+    """The constants of the values and the functions of the connectives of ONE problem.
+
+    A problem has one name space: the truth-value type, the designated predicate, the values and
+    the connectives. The names the caller gives (``type_name`` and ``predicate_name`` with their
+    defaults included) are taken as they are, and a default name avoids all of them and the
+    other defaults: the value ``v`` would otherwise be ``tv``, the name of the type.
+
+    Raises:
+        ValueError: the caller gives one name to two things.
+    """
+    given = [type_name, predicate_name, *(value_names or {}).values(), *(conn_names or {}).values()]
+    twice = sorted({name for name in given if given.count(name) > 1})
+    if twice:
+        raise ValueError(
+            f"many-valued HOL export: the name {twice[0]!r} is given to two things. The truth-value "
+            "type, the designated predicate, the values and the connectives of one problem "
+            "need distinct names (type_name, predicate_name, value_names, conn_names).")
+    names = _resolve_value_names(matrix, value_names, given)
+    used = set(ISABELLE_RESERVED) | set(given) | set(names.values())
+    conns = {cls: (conn_names or {}).get(cls) or dedupe(default, used)
+             for cls, default in _DEFAULT_CONN_NAMES.items()}
+    return names, conns
 
 
 def _constant_names(matrix: TruthMatrix, names: Dict[Value, str]) -> Dict[bool, Optional[str]]:
@@ -473,7 +488,7 @@ def to_thf_matrix(formula: Node, matrix: TruthMatrix, *,
     iff ``formula`` is valid in ``matrix`` (:func:`~unicode_logic_kit.semantics.matrix.matrix_is_valid`).
 
     Propositional fragment only (``not/and/or/xor/implies/iff`` over atoms); a
-    ``Quantifier`` or any modal/Lukasiewicz/sorted/lambda node raises
+    ``Quantifier``, any modal/Lukasiewicz/sorted/lambda node and an identity atom raise
     ``NotImplementedError``. A formula using a connective ``matrix`` has no
     table for raises ``ValueError`` (see :func:`_check_matrix_supports`).
 
@@ -488,8 +503,7 @@ def to_thf_matrix(formula: Node, matrix: TruthMatrix, *,
     """
     _check_propositional(formula)
     _check_matrix_supports([formula], matrix)
-    names = _resolve_value_names(matrix, value_names)
-    conns = _resolve_conn_names(conn_names)
+    names, conns = _resolve_names(matrix, value_names, conn_names, type_name, predicate_name)
     keys = _atom_keys(formula)
     names_by_key = _assign_var_names(keys)
 
@@ -498,7 +512,7 @@ def to_thf_matrix(formula: Node, matrix: TruthMatrix, *,
         f"% {matrix.name} many-valued shallow embedding of a propositional formula.",
         f"% Values: {[names[v] for v in names]}; designated: {designated_names}. "
         "Conjecture is 'Theorem' iff the formula is valid in this matrix.",
-        f"% Formula: {formula.to_unicode_str()}",
+        f"% Formula: {comment_text(formula.to_unicode_str())}",
     ]
     lines.extend(_thf_preamble(matrix, names, conns, type_name, predicate_name))
     lines.extend(_thf_op_axioms(matrix, names, conns))
@@ -535,8 +549,7 @@ def to_thf_matrix_entailment(premises: Sequence[Node], conclusion: Node, matrix:
         _check_propositional(f)
     _check_propositional(conclusion)
     _check_matrix_supports([*premises, conclusion], matrix)
-    names = _resolve_value_names(matrix, value_names)
-    conns = _resolve_conn_names(conn_names)
+    names, conns = _resolve_names(matrix, value_names, conn_names, type_name, predicate_name)
 
     keys = _atom_keys(*premises, conclusion)
     names_by_key = _assign_var_names(keys)
@@ -544,8 +557,8 @@ def to_thf_matrix_entailment(premises: Sequence[Node], conclusion: Node, matrix:
     lines = [
         f"% {matrix.name} many-valued entailment.",
         "% Conjecture is 'Theorem' iff the premises entail the conclusion.",
-        "% Premises: " + ("; ".join(p.to_unicode_str() for p in premises) or "(none)"),
-        f"% Conclusion: {conclusion.to_unicode_str()}",
+        "% Premises: " + (comment_text("; ".join(p.to_unicode_str() for p in premises)) or "(none)"),
+        f"% Conclusion: {comment_text(conclusion.to_unicode_str())}",
     ]
     lines.extend(_thf_preamble(matrix, names, conns, type_name, predicate_name))
     lines.extend(_thf_op_axioms(matrix, names, conns))
@@ -652,7 +665,7 @@ def _isa_eval_matrix(node: Node, names_by_key: dict, conns: Dict[Type[Node], str
         truth = _truth_value(node)
         if truth is not None:
             return _constant_term(constants, truth, node, "to_isabelle_matrix")
-        return names_by_key[key_text(node)].lower()
+        return names_by_key[key_text(node)]
     if isinstance(node, Not):
         return f"({conns[Not]} {_isa_eval_matrix(node.formula, names_by_key, conns, constants)})"
     for cls in (And, Or, Xor, Implies, Iff):
@@ -733,11 +746,11 @@ def to_isabelle_matrix(formula: Node, matrix: TruthMatrix, *,
     """
     _check_propositional(formula)
     _check_matrix_supports([formula], matrix)
-    names = _resolve_value_names(matrix, value_names)
-    conns = _resolve_conn_names(conn_names)
+    names, conns = _resolve_names(matrix, value_names, conn_names, type_name, predicate_name)
     keys = _atom_keys(formula)
-    names_by_key = _assign_var_names(keys)
-    isa_vars = [names_by_key[k].lower() for k in keys]
+    names_by_key = _assign_isabelle_var_names(
+        keys, ISABELLE_RESERVED | {type_name, predicate_name, *names.values(), *conns.values()})
+    isa_vars = [names_by_key[k] for k in keys]
 
     valid = matrix_is_valid(formula, matrix)
     body = _isa_eval_matrix(formula, names_by_key, conns, _constant_names(matrix, names))
@@ -760,7 +773,7 @@ def to_isabelle_matrix(formula: Node, matrix: TruthMatrix, *,
     header = [
         f"(* {matrix.name} many-valued shallow embedding of a propositional formula. *)",
         f"(* Designated: {designated_names}. Verdict: {verdict}. *)",
-        f"(* Formula: {formula.to_unicode_str()} *)",
+        f"(* Formula: {comment_text(formula.to_unicode_str())} *)",
     ]
     parts = _isa_matrix_prelude(name, matrix, names, conns, type_name, predicate_name, header)
     parts.append(f"lemma {lemma_name}:")
@@ -799,12 +812,12 @@ def to_isabelle_matrix_entailment(premises: Sequence[Node], conclusion: Node, ma
         _check_propositional(f)
     _check_propositional(conclusion)
     _check_matrix_supports([*premises, conclusion], matrix)
-    names = _resolve_value_names(matrix, value_names)
-    conns = _resolve_conn_names(conn_names)
+    names, conns = _resolve_names(matrix, value_names, conn_names, type_name, predicate_name)
 
     keys = _atom_keys(*premises, conclusion)
-    names_by_key = _assign_var_names(keys)
-    isa_vars = [names_by_key[k].lower() for k in keys]
+    names_by_key = _assign_isabelle_var_names(
+        keys, ISABELLE_RESERVED | {type_name, predicate_name, *names.values(), *conns.values()})
+    isa_vars = [names_by_key[k] for k in keys]
 
     valid = matrix_entails(premises, conclusion, matrix)
     consts = _constant_names(matrix, names)
@@ -836,8 +849,9 @@ def to_isabelle_matrix_entailment(premises: Sequence[Node], conclusion: Node, ma
     header = [
         f"(* {matrix.name} many-valued entailment. *)",
         f"(* Verdict: {verdict}. *)",
-        "(* Premises: " + ("; ".join(p.to_unicode_str() for p in premises) or "(none)") + " *)",
-        f"(* Conclusion: {conclusion.to_unicode_str()} *)",
+        "(* Premises: " + (comment_text("; ".join(p.to_unicode_str() for p in premises)) or "(none)")
+        + " *)",
+        f"(* Conclusion: {comment_text(conclusion.to_unicode_str())} *)",
     ]
     parts = _isa_matrix_prelude(name, matrix, names, conns, type_name, predicate_name, header)
     parts.append(f"lemma {lemma_name}:")

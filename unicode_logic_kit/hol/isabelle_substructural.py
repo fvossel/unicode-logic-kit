@@ -22,7 +22,10 @@ why its premises license its conclusion. So this module:
    tree node, closed by exactly the rule that node used (``by (rule <IntroName>)``,
    ``using`` the already-established premise facts). No search, no automation beyond
    the purely computational bookkeeping described next: the *replay itself* is the
-   proof.
+   proof. ``rule`` unifies terms and computes nothing, so the statement and the facts of
+   such a step are written in exactly the shape of the intro rule (``G @ [A]`` where the
+   rule has ``G @ [A]``, the plain list where it has ``G``), and every change of shape is a
+   ``simp`` step of its own.
 
 ILL's antecedent: ``list``, not ``multiset`` — and why
 --------------------------------------------------------
@@ -64,12 +67,13 @@ already-found — and checker-validated — derivation object directly).
 """
 
 from collections import Counter
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..fol.nodes import (
     Node, Atom, Tensor, With, OPlus, LinearImplies, OfCourse, One,
     Product, Under, Over,
 )
+from ..fol._atom_keys import AtomKeys
 from ..fol._linear_nodes import Top, Zero
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import refuse_truth_constants
@@ -82,6 +86,7 @@ from ..atp.lambek import (
     _NO_TRUTH_CONSTANT_WHY as _LAMBEK_NO_CONSTANT_WHY,
 )
 from .._deadline import time_limited
+from ._names import comment_text, isabelle_string
 
 __all__ = [
     "to_isabelle_ill", "ill_derivation_theory",
@@ -93,23 +98,15 @@ __all__ = [
 # Shared low-level helpers: Isabelle string literals, name bookkeeping.
 # =============================================================================
 
-def _isa_str(s: str) -> str:
-    """Render a Python string as an Isabelle ``string`` literal ``''...''``.
+def _refuse_alike(route: str, antecedent: Sequence[Node], succedent: Node) -> None:
+    """Refuse a sequent in which two different atoms would be one string.
 
-    ILL/Lambek atoms in this kit are propositional letters / atomic categories
-    (``A``, ``NP``, ...); their text never legitimately contains a
-    single quote, so — rather than silently mis-escaping — an embedded ``'``
-    is rejected outright with a message pointing at why. The text of an atom
-    is its key (``key_text``: every constant by its bare name), not the text of
-    the formula: that writes a constant such as ``k2`` in quotes, which would
-    turn an export that works into this refusal.
+    An atom is the string of its key (``key_text``: every constant by its bare name), and
+    :func:`~unicode_logic_kit.hol._names.isabelle_string` keeps two texts apart. The numeral ``1``
+    and a constant named ``1`` have ONE key, so ``P(1)`` and ``P('1')`` would be one atom of the
+    theory. A cut-free derivation has no atom that is not in its end-sequent.
     """
-    if "'" in s:
-        raise NotImplementedError(
-            f"to_isabelle_ill/to_isabelle_lambek: atom text {s!r} contains a "
-            "single quote, which the Isabelle string-literal encoding used "
-            "here does not escape; rename the atom.")
-    return "''" + s + "''"
+    AtomKeys(route, "refuse").letters([*antecedent, succedent])
 
 
 class _Emitter:
@@ -172,17 +169,43 @@ def _remove_one(lst: List[Node], value: Node) -> List[Node]:
     raise AssertionError(f"internal error: {value!r} not found in {lst!r}")
 
 
-def _counter_diff(a: Sequence[Node], b: Sequence[Node]) -> Counter:
-    """``Counter(a) - Counter(b)``, positive entries only (what ``a`` has extra)."""
-    c = Counter(a)
-    c.subtract(Counter(b))
-    return Counter({k: v for k, v in c.items() if v > 0})
+#: The left rules of ILL: the class of the principal formula, and what each premise has in its
+#: place (the formulas next to the rest of the context). ``⊸L`` splits the context between its two
+#: premises, so its entry says what the two have together.
+_ILL_LEFT_RULES: Dict[str, Tuple[type, Callable[[Any], List[List[Node]]]]] = {
+    "1L": (One, lambda f: [[]]),
+    "⊗L": (Tensor, lambda f: [[f.left, f.right]]),
+    "&L1": (With, lambda f: [[f.left]]),
+    "&L2": (With, lambda f: [[f.right]]),
+    "⊕L": (OPlus, lambda f: [[f.left], [f.right]]),
+    "!W": (OfCourse, lambda f: [[]]),
+    "!C": (OfCourse, lambda f: [[f, f]]),
+    "!D": (OfCourse, lambda f: [[f.formula]]),
+}
 
 
-def _the_one(c: Counter) -> Node:
-    """Return the single key of a one-entry-count-1 Counter (asserts the shape)."""
-    assert len(c) == 1 and next(iter(c.values())) == 1, f"internal error: not a singleton diff: {c!r}"
-    return next(iter(c))
+def _principal(d: ILLDerivation) -> Any:
+    """The formula in the antecedent that the left rule of ``d`` acts on.
+
+    Read off the rule: it is the formula of the conclusion that, replaced by its parts, gives the
+    premises. What the conclusion has and a premise has not (a difference of multisets) does not
+    show it: in ``P, P ⊸ P ⊢ P`` the part ``P`` of the implication is also the formula next to it.
+    """
+    antecedent = Counter(d.conclusion.antecedent)
+    premises = [Counter(p.conclusion.antecedent) for p in d.premises]
+    for formula in antecedent:
+        rest = antecedent - Counter([formula])
+        if d.rule == "⊸L":
+            if (isinstance(formula, LinearImplies)
+                    and formula.left == d.premises[0].conclusion.succedent
+                    and formula.right in premises[1]
+                    and premises[0] + premises[1] == rest + Counter([formula.right])):
+                return formula
+            continue
+        kind, parts = _ILL_LEFT_RULES[d.rule]
+        if isinstance(formula, kind) and premises == [rest + Counter(p) for p in parts(formula)]:
+            return formula
+    raise AssertionError(f"internal error: no principal formula of {d.rule} in {d.conclusion}")
 
 
 # =============================================================================
@@ -241,7 +264,7 @@ def _lift_ill(node: Node) -> str:
     """Lift an ILL formula to its ``ill``-datatype Isabelle term."""
     if isinstance(node, Atom):
         refuse_truth_constants([node], "to_isabelle_ill", _ILL_NO_CONSTANT_WHY)
-        return f"(IAtom {_isa_str(key_text(node))})"
+        return f"(IAtom {isabelle_string(key_text(node))})"
     if isinstance(node, Tensor):
         return f"(ITensor {_lift_ill(node.left)} {_lift_ill(node.right)})"
     if isinstance(node, With):
@@ -340,8 +363,9 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
         rest = lst_all[:idx] + lst_all[idx + 1:]
         target = rest + [lst_all[idx]]
         stmt = f'({_flat_ill(rest)} @ {_flat_ill([lst_all[idx]])}) {succ_isa}'
-        fact = emitter.have(f'derivable {stmt}', [], "(rule ZeroL)")
-        return fact, target
+        hraw = emitter.have(f'derivable {stmt}', [], "(rule ZeroL)")
+        hflat = emitter.have(f'derivable {_flat_ill(target)} {succ_isa}', [hraw], "simp")
+        return hflat, target
 
     # --- single-premise rules -------------------------------------------------
     if rule in ("1L", "⊗L", "⊸R", "&L1", "&L2", "!W", "!C", "!D"):
@@ -349,27 +373,11 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
         cfact, clist = _emit_ill(child, emitter)
         csucc = _lift_ill(child.conclusion.succedent)
 
-        if rule == "1L":
-            extract, tail = [], [One()]
-        elif rule == "⊗L":
-            compound = _the_one(_counter_diff(d.conclusion.antecedent, clist))
-            extract, tail = [compound.left, compound.right], [compound]
-        elif rule == "⊸R":
-            a = _the_one(_counter_diff(clist, d.conclusion.antecedent))
-            extract, tail = [a], []
-        elif rule in ("&L1", "&L2"):
-            compound = _the_one(_counter_diff(d.conclusion.antecedent, clist))
-            extract = [compound.left if rule == "&L1" else compound.right]
-            tail = [compound]
-        elif rule == "!W":
-            compound = _the_one(_counter_diff(d.conclusion.antecedent, clist))
-            extract, tail = [], [compound]
-        elif rule == "!C":
-            compound = _the_one(_counter_diff(clist, d.conclusion.antecedent))
-            extract, tail = [compound, compound], [compound]
-        else:  # "!D"
-            compound = _the_one(_counter_diff(d.conclusion.antecedent, clist))
-            extract, tail = [compound.formula], [compound]
+        if rule == "⊸R":
+            extract, tail = [d.conclusion.succedent.left], []
+        else:
+            principal = _principal(d)
+            extract, tail = _ILL_LEFT_RULES[rule][1](principal)[0], [principal]
 
         rest = list(clist)
         for v in extract:
@@ -386,14 +394,18 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
             # nothing was extracted) is already exactly that; no reshape needed.
             premise_fact = flat_fact
 
+        if not tail:
+            # ⊸R: the conclusion of LImpR has the bare "G", so the plain list is stated at once.
+            hraw = emitter.have(f'derivable {_flat_ill(rest)} {succ_isa}', [premise_fact],
+                                f"(rule {_ILL_RULE_TO_ISA[rule]})")
+            return hraw, rest
         concl_list = rest + tail
         concl_stmt = f'({_flat_ill(rest)} @ {_flat_ill(tail)}) {succ_isa}'
         isa_rule = _ILL_RULE_TO_ISA[rule]
         hraw = emitter.have(f'derivable {concl_stmt}', [premise_fact], f"(rule {isa_rule})")
-        # hraw's antecedent is the DECOMPOSED "rest @ tail" (or, for LImpR/⊸R
-        # where tail == [], "rest @ []"); flatten to the plain bracket-list form
-        # every _emit_ill caller expects (a pure ground computation, always
-        # simp-provable — never a reorder).
+        # hraw's antecedent is the DECOMPOSED "rest @ tail"; flatten to the plain
+        # bracket-list form every _emit_ill caller expects (a pure ground computation,
+        # always simp-provable — never a reorder).
         hflat = emitter.have(f'derivable {_flat_ill(concl_list)} {succ_isa}', [hraw], "simp")
         return hflat, concl_list
 
@@ -444,13 +456,13 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
         f0, l0 = _emit_ill(c0, emitter)
         f1, l1 = _emit_ill(c1, emitter)
         csucc1 = _lift_ill(c1.conclusion.succedent)
-        b = _the_one(_counter_diff(l1, d.conclusion.antecedent))
+        compound = _principal(d)
+        b = compound.right
         d1 = list(l1)
         d1 = _remove_one(d1, b)
         target1 = d1 + [b]
         flat1 = _reorder_bridge(f1, l1, target1, csucc1, emitter)
         premise1 = _decompose(flat1, target1, [d1, [b]], csucc1, emitter)
-        compound = _the_one(_counter_diff(d.conclusion.antecedent, l0 + d1))
         concl_list = l0 + d1 + [compound]
         stmt = (f'derivable ({_flat_ill(l0)} @ {_flat_ill(d1)} @ {_flat_ill([compound])}) '
                 f'{succ_isa}')
@@ -464,8 +476,8 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
         f1, l1 = _emit_ill(c1, emitter)
         csucc0 = _lift_ill(c0.conclusion.succedent)
         csucc1 = _lift_ill(c1.conclusion.succedent)
-        a = _the_one(_counter_diff(l0, d.conclusion.antecedent))
-        b = _the_one(_counter_diff(l1, d.conclusion.antecedent))
+        compound = _principal(d)
+        a, b = compound.left, compound.right
         rest0 = _remove_one(list(l0), a)
         rest1 = _remove_one(list(l1), b)
         target0 = rest0 + [a]
@@ -477,7 +489,6 @@ def _emit_ill(d: ILLDerivation, emitter: _Emitter) -> Tuple[str, List[Node]]:
         flat1 = _reorder_bridge(f1, l1, flat1_native, csucc1, emitter)
         flat1 = _reorder_bridge(flat1, flat1_native, target1, csucc1, emitter)
         premise1 = _decompose(flat1, target1, [rest0, [b]], csucc1, emitter)
-        compound = _the_one(_counter_diff(d.conclusion.antecedent, rest0))
         concl_list = rest0 + [compound]
         stmt = f'derivable ({_flat_ill(rest0)} @ {_flat_ill([compound])}) {succ_isa}'
         hraw = emitter.have(stmt, [premise0, premise1], "(rule OPlusL)")
@@ -517,8 +528,9 @@ def ill_derivation_theory(derivation: ILLDerivation,
             "— use ill_prove/ill_derivable to find a valid derivation first.")
 
     emitter = _Emitter()
-    root_fact, root_list = _emit_ill(derivation, emitter)
     wanted = list(derivation.conclusion.antecedent)
+    _refuse_alike("ill_derivation_theory", wanted, derivation.conclusion.succedent)
+    root_fact, root_list = _emit_ill(derivation, emitter)
     succ_isa = _lift_ill(derivation.conclusion.succedent)
     final_fact = _reorder_bridge(root_fact, root_list, wanted, succ_isa, emitter)
 
@@ -533,7 +545,7 @@ def ill_derivation_theory(derivation: ILLDerivation,
     lines.append("   automation searches for the proof. See the module docstring of")
     lines.append("   unicode_logic_kit.hol.isabelle_substructural for why the antecedent is an")
     lines.append("   \"ill list\" with an explicit Exch rule rather than \"ill multiset\". *)")
-    lines.append(f"(* Sequent: {derivation.conclusion} *)")
+    lines.append(f"(* Sequent: {comment_text(str(derivation.conclusion))} *)")
     lines.append("")
     lines.append(ILL_DATATYPE)
     lines.append("")
@@ -619,7 +631,7 @@ def _lift_lambek(node: Node) -> str:
     """Lift a Lambek type/formula to its ``lam``-datatype Isabelle term."""
     if isinstance(node, Atom):
         refuse_truth_constants([node], "to_isabelle_lambek", _LAMBEK_NO_CONSTANT_WHY)
-        return f"(LAtom {_isa_str(key_text(node))})"
+        return f"(LAtom {isabelle_string(key_text(node))})"
     if isinstance(node, Product):
         return f"(LProduct {_lift_lambek(node.left)} {_lift_lambek(node.right)})"
     if isinstance(node, Under):
@@ -704,13 +716,11 @@ def _emit_lambek(d: LambekDerivation, emitter: _Emitter) -> str:
         child = d.premises[0]
         cfact = _emit_lambek(child, emitter)
         csucc = _lift_lambek(child.conclusion.succedent)  # the INNER succedent B, not A\B
-        clist = list(child.conclusion.antecedent)  # clist == [A] + concl_list
-        a = clist[0]
-        stmt = f'derivable ({_flat_lambek([a])} @ {_flat_lambek(concl_list)}) {csucc}'
-        premise = emitter.have(stmt, [cfact], "simp")
+        # The child's antecedent is [A] + concl_list, and [A, X, Y] IS the term A # [X, Y] that
+        # the premise of UnderR has: the child's fact is used as it stands.
         nonempty = _nonempty(_flat_lambek(concl_list), emitter)
         concl_stmt = f'derivable {_flat_lambek(concl_list)} {succ_isa}'
-        return emitter.have(concl_stmt, [nonempty, premise], "(rule UnderR)")
+        return emitter.have(concl_stmt, [nonempty, cfact], "(rule UnderR)")
 
     if rule == "/R":
         child = d.premises[0]
@@ -829,8 +839,9 @@ def lambek_derivation_theory(derivation: LambekDerivation,
             "derivation first.")
 
     emitter = _Emitter()
-    root_fact = _emit_lambek(derivation, emitter)
     wanted = list(derivation.conclusion.antecedent)
+    _refuse_alike("lambek_derivation_theory", wanted, derivation.conclusion.succedent)
+    root_fact = _emit_lambek(derivation, emitter)
     succ_isa = _lift_lambek(derivation.conclusion.succedent)
 
     lines: List[str] = []
@@ -844,7 +855,7 @@ def lambek_derivation_theory(derivation: LambekDerivation,
     lines.append("   per tree node -- no automation searches for the proof. The antecedent is a")
     lines.append("   plain \"lam list\": order is the whole point of L, so unlike the ILL export")
     lines.append("   there is no exchange rule at all. *)")
-    lines.append(f"(* Sequent: {derivation.conclusion} *)")
+    lines.append(f"(* Sequent: {comment_text(str(derivation.conclusion))} *)")
     lines.append("")
     lines.append(LAMBEK_DATATYPE)
     lines.append("")
@@ -863,6 +874,7 @@ def lambek_derivation_theory(derivation: LambekDerivation,
     return "\n".join(lines) + "\n"
 
 
+@time_limited
 def to_isabelle_lambek(sequence: Iterable[Node], goal: Node,
                        theory_name: str = "LambekDerivation") -> str:
     """Run :func:`~unicode_logic_kit.atp.lambek.lambek_prove` on ``sequence ⊢ goal`` and,

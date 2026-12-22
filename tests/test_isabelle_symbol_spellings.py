@@ -4,7 +4,7 @@ In Isabelle a name declared by ``consts`` is a constant inside a term, a ``\<lam
 binder of the same name SHADOWS it in its scope, and a free variable of an ``axiomatization``
 is generalised only if no constant of that name is declared. So, read as text:
 
-* ``∀x P(x, c)`` with the constant ``c`` spelled ``x`` must not be written ``(\<forall> x. (p x x))``:
+* ``∀x P(x, c)`` with the constant ``c`` spelled ``x`` must not be written ``(\<forall> x::i. (p x x))``:
   that is ``∀x P(x, x)``, a different sentence.
 * ``const_dom: "existsAt x w"`` states that EVERY object exists at every world. With
   ``consts x :: "e"`` declared it states that the one constant ``x`` does; the constant-domain
@@ -56,7 +56,7 @@ def bound_names(text):
     goal = "\n".join(line for line in text.splitlines()
                      if line.startswith(("lemma", "  using", "  by")))
     return (re.findall(r"\\<lambda>(\w+)\.", goal)
-            + re.findall(r"\\<(?:forall|exists)> (\w+)\.", goal))
+            + re.findall(r"\\<(?:forall|exists)> (\w+)(?:::\w+)?\.", goal))
 
 
 def one_letter_names(line):
@@ -205,7 +205,7 @@ def test_a_binder_is_not_spelled_like_a_constant_of_the_classical_theory():
     # ∀x P(x, c), the constant c spelled x
     for write in (to_isabelle_fol, to_isabelle_msfol):
         thy = write(forall("x", P(Variable("x"), Constant("x"))))
-        match = re.search(r"\(\\<forall> (\w+)\. \(p (\w+) (\w+)\)\)", thy)
+        match = re.search(r"\(\\<forall> (\w+)::i\. \(p (\w+) (\w+)\)\)", thy)
         assert match, thy
         binder, first, second = match.groups()
         assert first == binder
@@ -232,4 +232,4 @@ def test_the_sort_facts_of_the_many_sorted_theory_do_not_capture_a_constant():
 
 def test_without_a_clash_the_text_is_what_it_always_was():
     thy = to_isabelle_fol(forall("x", Atom("P", [Variable("x")])))
-    assert "(\\<forall> x. (p x))" in thy
+    assert "(\\<forall> x::i. (p x))" in thy

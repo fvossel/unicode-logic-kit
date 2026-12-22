@@ -158,13 +158,19 @@ from unicode_logic_kit.fol.nodes import (
     Historically, Once, Previous, Nominal, At,
     Obligatory, Permitted, SortedQuantifier,
 )
-from unicode_logic_kit.fol._fol_nodes import constant_name_to_ascii
+from unicode_logic_kit.fol._free_parameters import free_parameter_names
 from unicode_logic_kit.fol._msfl_nodes import (
     _reduce_nl_nodes, nonempty_sort_axioms, sort_membership_axioms,
 )
 from unicode_logic_kit.fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from unicode_logic_kit.fol._symbol_names import SymbolNames, dedupe
-from unicode_logic_kit.hol._isabelle_words import ISABELLE_WORDS
+from unicode_logic_kit.hol._ho_common import (
+    checked_frame, checked_systems, existing_parameters, geach_unit, is_universal,
+    isabelle_geach,
+)
+from unicode_logic_kit.hol._names import (
+    ISABELLE_RESERVED, is_isabelle_identifier, isabelle_lower_word, isabelle_word,
+)
 from unicode_logic_kit.fol._truth_constants import truth_value
 # Down (the ↓ binder, N1) is not yet re-exported through fol.nodes / fol's
 # public __init__ / the top-level unicode_logic_kit package (that three-file
@@ -172,7 +178,9 @@ from unicode_logic_kit.fol._truth_constants import truth_value
 # report); imported directly from its defining module in the meantime, the
 # same class object either import path would give.
 from unicode_logic_kit.fol._hybrid_nodes import Down
-from unicode_logic_kit.fol.frames import FRAMES as _SHARED_FRAMES
+from unicode_logic_kit.fol.frames import (
+    FRAMES as _SHARED_FRAMES, UnsupportedFrameCondition, parse_geach, resolve_frame,
+)
 # Identity is RIGID here exactly as in the first-order embedding: the lowering rule
 # (``t1 != t2`` -> ``not (t1 = t2)``, binary-only) is qml's own, imported rather than
 # copied so the two routes cannot drift apart on what counts as an identity atom.
@@ -192,9 +200,6 @@ _FRAMES = _SHARED_FRAMES
 
 _ACTUALIST_MODES = frozenset({"varying", "increasing", "cumulative", "decreasing"})
 _CONSTANT_MODES = frozenset({"constant", "possibilist"})
-
-_FORALL = ("∀", "forall")
-_EXISTS = ("∃", "exists")
 
 # Available proof-tactic presets for the emitted lemma. Each maps to the Isabelle
 # proof text placed after the lemma statement. ``sledgehammer`` is the honest
@@ -291,7 +296,7 @@ def _lower_identity(formula: Node, who: str) -> Node:
 # Built-in identifiers of the emitted theory — the world type, the accessibility
 # relations / existence predicate, and every lifted-operator abbreviation. A user
 # predicate / constant / function whose sanitised name lands here would shadow the
-# embedding and break loadability, so _safe_name disambiguates it with a trailing "_".
+# embedding and break loadability, so _IsaNames gives it a numbered variant (``r_2``).
 # NOTE the axiom / bridge FACT names (r_refl, n_in_t, d_serial, rb_in_rk, ...) are
 # deliberately absent: they live in Isabelle's fact namespace, not the consts
 # namespace, so a user predicate sanitising onto one of them cannot shadow it.
@@ -311,53 +316,22 @@ _OPERATOR_NAMES = frozenset(name for name in _RESERVED if len(name) > 2)
 
 
 def _safe_name(name: str) -> str:
-    """Turn a predicate/constant/function name into a legal lowercase ASCII Isabelle id.
+    """The Isabelle word of a predicate/constant/function name, with a lower-case first letter.
 
-    Disambiguates names that would collide with a built-in embedding identifier
-    (a relation, the existence predicate, the world type, or a lifted operator).
-
-    Non-ASCII characters are transliterated FIRST via
-    :func:`~unicode_logic_kit.fol._fol_nodes.constant_name_to_ascii` (ASCII passthrough;
-    Greek -> conventional name; anything else -> a reversible ``uXXXX`` escape) — an
-    Isabelle ``consts`` identifier is ASCII-only, so a raw Unicode letter reaching this
-    far (``str.isalnum()`` is ``True`` for almost every one of them, so the old
-    alnum-or-underscore filter alone let them straight through) would be silent
-    corruption of the loaded theory, not sanitisation. ``constant_name_to_ascii`` is
-    the identity on an already-ASCII string, so this changes nothing for a name that
-    was already legal — the digit-lead (``c_`` prefix) and reserved-word handling below
-    are exactly what they were before.
+    :func:`~unicode_logic_kit.hol._names.isabelle_lower_word` (``c_`` in front of a name that
+    starts with no letter), so the word is an identifier as it stands. It is NOT injective and
+    may be a name of the embedding (``R`` is ``r``, the accessibility relation):
+    :class:`_IsaNames` keeps distinct symbols apart and off the reserved names.
     """
-    if name in _PRED_ALIAS:
-        return _PRED_ALIAS[name]
-    out = "".join(c if (c.isalnum() or c == "_") else "_"
-                   for c in constant_name_to_ascii(str(name)))
-    if not out:
-        out = "p"
-    if not (out[0].isalpha() or out[0] == "_"):
-        out = "c_" + out
-    # Lower-case the leading char so it cannot collide with a bound type/var.
-    out = out[0].lower() + out[1:]
-    while out in _RESERVED:
-        out = out + "_"
-    return out
+    return _PRED_ALIAS.get(name) or isabelle_lower_word(name, lead="c_")
 
 
 def _var_name(name: str) -> str:
-    """Isabelle term-variable name (object variables stay lowercase, legal).
+    """The Isabelle word of an object variable: its own name when that is an identifier.
 
-    Same ASCII-transliteration fix as :func:`_safe_name`, for the same reason: a raw
-    non-ASCII variable name previously reached the Isabelle text verbatim (only
-    non-alnum/underscore ASCII punctuation was replaced), which is not a legal
-    Isabelle identifier. Use :meth:`_IsaNames.variable` for a per-formula unique
-    token — ``_var_name`` alone can map two distinct source names onto the same
-    token once they are both transliterated (the same class of gap ``_safe_name``
-    has, closed there by :class:`_IsaNames`'s ``dedupe``-backed maps).
+    :meth:`_IsaNames.variable` gives the token that is unique in the formula.
     """
-    out = "".join(c if (c.isalnum() or c == "_") else "_"
-                   for c in constant_name_to_ascii(str(name)))
-    if not out or not (out[0].isalpha() or out[0] == "_"):
-        out = "x_" + out
-    return out
+    return name if is_isabelle_identifier(name) else isabelle_word(name, lead="x_")
 
 
 class _IsaNames(SymbolNames):
@@ -371,11 +345,12 @@ class _IsaNames(SymbolNames):
     def __init__(self, formula: Node, reserved=frozenset()):
         # ``reserved`` holds the free variables of the axioms of this theory
         # (:func:`_axiom_variable_names`): a symbol of the user never has one of those
-        # spellings, it gets a numbered variant instead. Nor does it have the spelling of a
-        # word of Isabelle's syntax (:data:`ISABELLE_WORDS`: ``open``, ``o``, ``ML_file``),
-        # which is no name at all in the theory.
+        # spellings, it gets a numbered variant instead. Nor does it have the spelling of an
+        # identifier of the embedding (:data:`_RESERVED`), of a constant of HOL that the text
+        # prints or of a word of Isabelle's syntax (:data:`ISABELLE_RESERVED`: ``rtranclp``,
+        # ``open``, ``o``).
         super().__init__(formula, _safe_name, _PRED_ALIAS,
-                         reserved=frozenset(reserved) | ISABELLE_WORDS)
+                         reserved=frozenset(reserved) | _RESERVED | ISABELLE_RESERVED)
         # Identity is rigid HOL ``=`` (see _atom), not a predicate: it gets no
         # ``consts`` line and no entry here. (SymbolNames collected it with every other
         # atom, and let it claim ``feq`` / ``fneq`` -- which only matters to a user
@@ -384,25 +359,26 @@ class _IsaNames(SymbolNames):
             del self.pred[key]
         # Nominals become world constants ``nom_<name> :: i`` — the same reserved
         # ``nom_`` prefix the standard translation uses, deduped against every
-        # other emitted constant. _safe_name may append "_" to dodge reserved
-        # single letters (e.g. the world type "i"), but Isabelle REJECTS
-        # identifiers with a trailing underscore — the "nom_" prefix already
-        # dodges those names, so strip it; dedupe with digit suffixes (legal).
+        # other emitted constant.
         taken = (set(self.pred.values()) | set(self.const.values())
                  | set(self.func.values()))
         self.nom: Dict[str, str] = {}
         for n in formula.walk():
             if isinstance(n, Nominal) and n.name not in self.nom:
-                cand = "nom_" + (_safe_name(n.name).rstrip("_") or "x")
-                while cand in taken:
-                    cand += "0"
-                taken.add(cand)
-                self.nom[n.name] = cand
+                self.nom[n.name] = dedupe("nom_" + _safe_name(n.name), taken)
         self._var_map: Dict[str, str] = {}
         # A binder shadows every constant of its own name inside its scope, so a bound
         # variable never has the spelling of a constant, predicate, function or nominal
-        # constant of the theory, nor of a lifted operator, nor of a word of the syntax.
-        self._var_used: set = taken | _OPERATOR_NAMES | ISABELLE_WORDS
+        # constant of the theory, nor of a lifted operator, nor of a word of the syntax. It may
+        # have the spelling of a relation (``\\<lambda>r.``): no text the writer puts in its scope
+        # names one. A FREE variable of the lemma has no binder: spelled ``r`` it would BE the
+        # relation, so it is named first, clear of every name of the embedding.
+        self._var_used: set = taken | _OPERATOR_NAMES | ISABELLE_RESERVED
+        self.free = free_parameter_names([formula])
+        for name in self.free:
+            token = dedupe(_var_name(name), self._var_used | _RESERVED)
+            self._var_used.add(token)
+            self._var_map[name] = token
 
     def nominal(self, name: str) -> str:
         """The world constant naming nominal ``name``."""
@@ -437,9 +413,15 @@ class _IsaNames(SymbolNames):
 # --------------------------------------------------------------------------- #
 
 def _term(node: Node, names: "_IsaNames") -> str:
-    """Render an individual term (used as an argument to a lifted predicate)."""
+    """Render an individual term (used as an argument to a lifted predicate).
+
+    A variable that is free in the lemma carries its type, ``(z::e)``: HOL's ``=`` is
+    polymorphic, so in ``(\\<lambda>_. z = u)`` nothing else says that ``z`` is an entity. A
+    bound one has its type from its binder, ``mforall`` / ``mexists`` over ``e``.
+    """
     if isinstance(node, Variable):
-        return names.variable(node.name)
+        token = names.variable(node.name)
+        return f"({token}::e)" if node.name in names.free else token
     if isinstance(node, Constant):
         return names.constant(node.name)
     if isinstance(node, Number):
@@ -567,7 +549,7 @@ def _lift(node: Node, names: "_IsaNames") -> str:
 
     if isinstance(node, Quantifier):
         x = names.variable(node.variable.name)
-        binder = "mforall" if node.type in _FORALL else "mexists"
+        binder = "mforall" if is_universal(node) else "mexists"
         return f"({binder} (\\<lambda>{x}. {_lift(node.formula, names)}))"
 
     if isinstance(node, Until):
@@ -597,12 +579,9 @@ def _lift(node: Node, names: "_IsaNames") -> str:
 # --------------------------------------------------------------------------- #
 
 class _Sig:
-    """Collected signature: predicates, constants, functions, and used modalities."""
+    """The modalities a formula uses (its symbols are collected by :class:`_IsaNames`)."""
 
     def __init__(self):
-        self.preds = {}     # safe_name -> arity (object args)
-        self.consts = set()  # safe_name
-        self.funcs = {}     # safe_name -> arity
         self.uses_alethic = False
         self.uses_epistemic = False
         self.uses_doxastic = False
@@ -630,25 +609,9 @@ class _Sig:
                 or self.uses_until or self.uses_since)
 
 
-def _scan_term(node: Node, sig: _Sig) -> None:
-    if isinstance(node, Constant):
-        sig.consts.add(_safe_name(node.name))
-    elif isinstance(node, Number):
-        sig.consts.add(_safe_name(prefixed_numeral_name(node.value)))
-    elif isinstance(node, Function):
-        sig.funcs[_safe_name(node.name)] = len(node.args)
-        for a in node.args:
-            _scan_term(a, sig)
-    # Variables contribute nothing to the signature.
-
-
 def _scan(node: Node, sig: _Sig) -> None:
-    """Walk the formula collecting the signature and which modalities are used."""
+    """Walk the formula collecting which modalities are used."""
     if isinstance(node, Atom):
-        if node.predicate not in _EQUALITY_PREDICATES and truth_value(node) is None:
-            sig.preds[_safe_name(node.predicate)] = len(node.args)
-        for a in node.args:
-            _scan_term(a, sig)
         return
     if isinstance(node, (Not,)):
         _scan(node.formula, sig)
@@ -667,22 +630,18 @@ def _scan(node: Node, sig: _Sig) -> None:
         return
     if isinstance(node, Knows):
         sig.uses_epistemic = True
-        _scan_term(node.agent, sig)
         _scan(node.formula, sig)
         return
     if isinstance(node, Believes):
         sig.uses_doxastic = True
-        _scan_term(node.agent, sig)
         _scan(node.formula, sig)
         return
     if isinstance(node, Says):
         sig.uses_assertive = True
-        _scan_term(node.agent, sig)
         _scan(node.formula, sig)
         return
     if isinstance(node, Wants):
         sig.uses_bouletic = True
-        _scan_term(node.agent, sig)
         _scan(node.formula, sig)
         return
     if isinstance(node, (Obligatory, Permitted)):
@@ -971,9 +930,11 @@ def _quant_block(mode: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 def _frame_axioms(frame: str) -> List[str]:
-    """Alethic-frame axioms on r for the chosen frame system."""
-    conds = _FRAMES[frame]
+    """Alethic-frame axioms on r for the chosen frame system, or for a spec ``G(m,n,r,s)``."""
+    conds = checked_frame(frame, "to_isabelle_modal")
     out = []
+    for spec in filter(None, map(parse_geach, conds)):
+        out.append(f'axiomatization where r_{geach_unit(spec)}: "{isabelle_geach(spec, "r", "i")}"')
     if "refl" in conds:
         out.append('axiomatization where r_refl: "r w w"')
     if "trans" in conds:
@@ -1051,24 +1012,23 @@ def _agent_system_axioms(rel: str, system: str, family: str) -> List[str]:
     Each axiom leaves the agent ``a`` schematic, so the property holds for EVERY
     agent — matching the ``∀A``-quantified axioms of ``to_thf_modal_full``'s
     ``systems=`` and the per-agent relations of ``satisfies_modal``. Only systems
-    whose conditions are plain Horn frame properties are accepted; ``GL`` /
+    whose conditions are plain Horn frame properties, and the specs ``G(m,n,r,s)``, are accepted; ``GL`` /
     ``S4.2`` / ``S4.3`` need conditions (Löb / directedness / connectedness) that
     this schema set does not express, and silently dropping one would emit a
     WEAKER logic than requested.
     """
-    if system not in _FRAMES:
-        raise ValueError(
-            f"to_isabelle_modal: unknown system {system!r} for {family} "
-            f"(use one of {sorted(_FRAMES)}).")
-    conds = _FRAMES[system]
-    unsupported = [c for c in conds if c not in _AGENT_CONDS]
+    conds = resolve_frame(system)
+    specs = [parse_geach(c) for c in conds]
+    unsupported = [c for c, spec in zip(conds, specs) if spec is None and c not in _AGENT_CONDS]
     if unsupported:
-        raise NotImplementedError(
+        raise UnsupportedFrameCondition(
             f"to_isabelle_modal: system {system!r} for {family} needs the frame "
             f"condition(s) {unsupported}, which have no per-agent axiom schema "
             "here; use frame= on the alethic relation for those systems.")
     return ["axiomatization where "
-            + _AGENT_CONDS[c].format(rel=rel, tag=rel) for c in conds]
+            + (_AGENT_CONDS[c].format(rel=rel, tag=rel) if spec is None else
+               f'{rel}_{geach_unit(spec)}: "{isabelle_geach(spec, rel, "i", agent="e")}"')
+            for c, spec in zip(conds, specs)]
 
 
 # --------------------------------------------------------------------------- #
@@ -1302,17 +1262,25 @@ def _deontic_axioms() -> List[str]:
     return ['axiomatization where d_serial: "\\<exists>v. d w v"']
 
 
-def _domain_axioms(mode: str) -> List[str]:
-    """existsAt domain-regime axioms (only meaningful when quantifiers occur)."""
+def _domain_axioms(mode: str, uses_alethic: bool) -> List[str]:
+    """existsAt domain-regime axioms (only meaningful when quantifiers occur).
+
+    The monotonicity axioms speak about the alethic ``r``, so they are written only when ``r`` is
+    declared (``uses_alethic``). A free name of an ``axiomatization`` that is no constant is a
+    variable: without ``consts r`` the line would say ``existsAt x w \\<Longrightarrow> existsAt
+    x v`` for EVERY relation, the total one included, and that is constant domains. Without a
+    box or diamond the goal does not mention ``r`` either, and any family of non-empty domains
+    is monotone along some ``r`` (the empty one), so nothing is lost.
+    """
     out = []
     if mode in _CONSTANT_MODES:
         out.append('axiomatization where const_dom: "existsAt x w"')
     else:
         # actualist: keep every world's domain non-empty (matches qml nonempty_dom).
         out.append('axiomatization where nonempty_dom: "\\<exists>x. existsAt x w"')
-        if mode in ("increasing", "cumulative"):
+        if uses_alethic and mode in ("increasing", "cumulative"):
             out.append('axiomatization where cumul_dom: "existsAt x w \\<Longrightarrow> r w v \\<Longrightarrow> existsAt x v"')
-        elif mode == "decreasing":
+        elif uses_alethic and mode == "decreasing":
             out.append('axiomatization where decr_dom: "existsAt x v \\<Longrightarrow> r w v \\<Longrightarrow> existsAt x w"')
         # "varying": no monotonicity axiom.
     return out
@@ -1455,11 +1423,7 @@ def _collect_axioms(sig: "_Sig", frame: str, mode: str,
     axioms: List[str] = []
     if sig.uses_alethic:
         axioms += _frame_axioms(frame)
-    for family, system in sorted((systems or {}).items()):
-        if family not in _AGENT_SYSTEM_FAMILIES:
-            raise ValueError(
-                f"to_isabelle_modal: unknown systems family {family!r} "
-                f"(use one of {sorted(_AGENT_SYSTEM_FAMILIES)}).")
+    for family, system in sorted(checked_systems(systems, "to_isabelle_modal").items()):
         rel, flag = _AGENT_SYSTEM_FAMILIES[family]
         if getattr(sig, flag):
             axioms += _agent_system_axioms(rel, system, family)
@@ -1482,7 +1446,7 @@ def _collect_axioms(sig: "_Sig", frame: str, mode: str,
                 axioms += _temporal_next_closure_axiom()
     axioms += _bridge_axioms(sig, bridges)
     if sig.has_quant:
-        axioms += _domain_axioms(mode)
+        axioms += _domain_axioms(mode, sig.uses_alethic)
     # After the domain axioms, so `existsAt` is already constrained when an
     # actualist sort witness refers to it, and so every pre-existing
     # modal_axiom_names result keeps its exact content and order (a formula
@@ -1574,9 +1538,7 @@ def _signature_decls(names: "_IsaNames") -> List[str]:
 # --------------------------------------------------------------------------- #
 
 def _validate(mode: str, frame: str, tactic: str) -> None:
-    if frame not in _FRAMES:
-        raise ValueError(
-            f"to_isabelle_modal: unknown frame {frame!r} (use one of {sorted(_FRAMES)}).")
+    checked_frame(frame, "to_isabelle_modal")
     if mode not in _ACTUALIST_MODES and mode not in _CONSTANT_MODES:
         raise ValueError(
             f"to_isabelle_modal: unknown mode {mode!r} "
@@ -1625,7 +1587,11 @@ def isabelle_modal_theory(
       ``existsAt``, because a constant is rigid and may lie outside the domain of a
       world). A sort that occurs only through a sorted constant gets its guard
       declared too. A formula without a sorted constant gets no ``sort_member`` line
-      and its text is unchanged.
+      and its text is unchanged;
+    - reads a free variable as a parameter of type ``e`` (``(z::e)``, a free variable of the
+      lemma) that exists at the world of evaluation: under an actualist ``mode`` a formula with
+      a quantifier is stated as ``existsAt z → φ``, the reading of ``fol.qml`` and of
+      ``to_thf_modal_full``. A constant is not guarded.
 
     Args:
         formula: the modal AST node to embed.
@@ -1719,6 +1685,11 @@ def isabelle_modal_theory(
                               systems, bridges))
     sort_consts = _sort_consts(original, names)
     body = _lift(formula, names)  # may raise on an unsupported node — do before emitting.
+    # A free variable is a parameter that exists at the world of evaluation, as in fol.qml and
+    # hol.thf_modal: with an actualist quantifier ∃x (x = z) is valid for a free z.
+    if sig.has_quant:
+        for name in reversed(existing_parameters(names.free, mode)):
+            body = f"(mimp (existsAt ({names.variable(name)}::e)) {body})"
 
     lines: List[str] = []
     lines.append(f"theory {theory_name}")

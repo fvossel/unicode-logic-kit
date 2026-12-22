@@ -73,7 +73,7 @@ _NO_CONSTANT_WHY = (
     "relevant logic has two truths and two falsities, an additive pair and a "
     "multiplicative pair, which differ in B, and TPTP's $true / $false names "
     "neither pair")
-from ._ho_common import ThfNames
+from ._ho_common import ThfNames, name_copied_operands
 
 #: The Isabelle type of an embedded formula: a predicate on worlds.
 _TAU = r"w \<Rightarrow> bool"
@@ -269,7 +269,9 @@ def to_isabelle_relevant(formula: Node, *,
 # PREMISE of the conjecture rather than an ``axiom``, for the reason given in
 # the module docstring: a model finder run on this problem's negation should
 # still be free to build its own N/star/R rather than trusting an axiomatised
-# triple.
+# triple. An operand that would be inlined several times and holds an arrow
+# itself is named once (see _ho_common.name_copied_operands), as a predicate of
+# worlds with an ordinary ``<=>`` definition.
 
 #: The embedding's own functors, pre-claimed so no user atom's THF stem can
 #: collide with them (see hol._ho_common.ThfNames).
@@ -293,6 +295,12 @@ _THF_PRELUDE = [
     "& ( ! [X: w] : ( ( star @ ( star @ X ) ) = X ) ) "
     "& ( ! [X: w, Y: w, Z: w] : ( ( r @ X @ Y @ Z ) => ( ~ ( n @ X ) ) ) ) ) )).",
 ]
+
+
+def _thf_copied(node: Node) -> Tuple[str, ...]:
+    """The operands of ``node`` that the rendering writes more than once: both sides of an arrow
+    (:func:`_thf_implies_at`: once in each case), and of ``↔``, which is two arrows."""
+    return ("left", "right") if isinstance(node, (Implies, Iff)) else ()
 
 
 def _thf_implies_at(left: Node, right: Node, world: str,
@@ -401,11 +409,19 @@ def to_thf_relevant(formula: Node) -> str:
             :func:`unicode_logic_kit.semantics.relevant._reject_non_propositional`.
     """
     names = ThfNames(reserved=_THF_RESERVED)
-    body = _thf_encode(formula, "X", names)
+    # An operand that holds an arrow itself is written once, as a definition: copied into every
+    # case of the outer arrow, the text would grow fourfold with every nested ↔.
+    goal, definitions = name_copied_operands(formula, _thf_copied)
+    body = _thf_encode(goal, "X", names)
+    bodies = [(letter, _thf_encode(operand, "X", names)) for letter, operand in definitions]
     lines = list(_THF_PRELUDE)
-    for label in sorted({key_text(atom) for atom in formula.atoms()}):
+    for label in sorted({key_text(atom) for part in [goal] + [operand for _, operand in definitions]
+                         for atom in part.atoms()}):
         functor = names.functor("predicate", label)
         lines.append(f"thf({functor}_type, type, ( {functor} : w > $o )).")
+    for letter, text in bodies:
+        functor = names.functor("predicate", key_text(letter))
+        lines.append(f"thf({functor}_def, definition, ( ! [X: w] : ( ( {functor} @ X ) <=> {text} ) )).")
     lines.append(
         "thf(goal, conjecture, ( wellformed => "
         f"( ! [X: w] : ( ( n @ X ) => {body} ) ) )).")

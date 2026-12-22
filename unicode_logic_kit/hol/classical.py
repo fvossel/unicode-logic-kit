@@ -47,6 +47,17 @@ unaffected by this flag and always stay uninterpreted (``flt``/``fgt``/``fle``/`
 HOL identity without the flag, post-process the output or add the congruence/identity
 axioms yourself.
 
+The flag is about the ``=`` / ``≠`` the caller wrote, and about nothing else. A counting
+quantifier (``∃≥2 x P(x)``) is written through its witnesses, ``∃x₀ ∃x₁ (P(x₀) ∧ P(x₁) ∧
+x₀ ≠ x₁)``, and that the witnesses are TWO things is what the quantifier says: this ``≠`` is
+the target's own identity under either value of the flag. As an uninterpreted ``fneq`` it
+could be empty, and ``∃≥2`` would then be false in every such model.
+
+**The type of a variable.** Every binder and every free variable of the Isabelle lemma carries
+the type of the individuals (``\\<forall> x::i.``). HOL's own ``=`` is polymorphic, so in
+``\\<forall> x y. x = y`` nothing would tie ``x`` to ``i``: Isabelle would give it a type
+variable of its own, and the lemma would be about another universe than the formula.
+
 **Honesty / scope.** This module only *emits* problems and theories; it does **not**
 run Leo-III, Satallax, Vampire, Isabelle, or Sledgehammer. Classical first-order
 logic is **semi-decidable only** (validity is recursively enumerable; invalidity is
@@ -59,17 +70,17 @@ Public API: :func:`to_thf_fol`, :func:`to_isabelle_fol`, :func:`to_thf_msfol`,
 :func:`to_isabelle_msfol`.
 """
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from ..fol._fol_nodes import constant_name_to_ascii
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
-from ._isabelle_words import ISABELLE_WORDS
+from ._ho_common import is_universal
+from ._names import ISABELLE_RESERVED, NamePool, isabelle_lower_word, lower_word
 from ..fol._truth_constants import truth_value
 from ..fol._msfl_nodes import _reduce_nl_nodes
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function, Measure,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Count,
     SortedQuantifier, to_fol, sort_axioms, nonempty_sort_axioms,
 )
 
@@ -83,6 +94,11 @@ _PRED_ALIAS = {"=": "feq", "≠": "fneq", "<": "flt", ">": "fgt", "≤": "fle", 
 # ordinary uninterpreted predicate via _PRED_ALIAS, same as when the flag is off).
 _NATIVE_EQ_NAMES = {"=", "≠"}
 
+#: The identity between the witnesses of a counting quantifier, set apart from the ``=`` / ``≠``
+#: the caller wrote (:func:`_reduce_counting`): always the target's own, whatever the flag says.
+#: No name of a formula holds a control character, so none is spelled like one of the two.
+_WITNESS_EQ = {"=": "=\0", "≠": "≠\0"}
+
 _FORALL = "∀"
 _EXISTS = "∃"
 
@@ -92,9 +108,40 @@ def _is_native_eq(name: str, arity: int, native_equality: bool) -> bool:
 
     Only ``=``/``≠`` at their natural binary arity qualify — this bypasses the
     ``feq``/``fneq`` alias (no declaration, no functor application) in favour of
-    THF's native infix ``=``/``!=`` or Isabelle's polymorphic ``=``/``\\<noteq>``.
+    THF's native infix ``=``/``!=`` or Isabelle's polymorphic ``=``/``\\<noteq>``. The
+    identity between the witnesses of a counting quantifier (:data:`_WITNESS_EQ`) is
+    native with and without the flag.
     """
-    return native_equality and name in _NATIVE_EQ_NAMES and arity == 2
+    return arity == 2 and (name in _WITNESS_EQ.values()
+                           or (native_equality and name in _NATIVE_EQ_NAMES))
+
+
+def _is_equal_sign(name: str) -> bool:
+    """Whether a name that :func:`_is_native_eq` accepts is ``=`` (and not ``≠``)."""
+    return name in ("=", _WITNESS_EQ["="])
+
+
+def _rename_predicates(node: Node, names: Dict[str, str]) -> Node:
+    """``node`` with the predicate of every atom renamed by ``names``."""
+    if isinstance(node, Atom) and node.predicate in names:
+        return Atom(names[node.predicate], node.args)
+    return node.map_children(lambda child: _rename_predicates(child, names))
+
+
+def _reduce_counting(formula: Node) -> Node:
+    """Contrast → ∧ and a counting quantifier → its witnesses, whose identity is set apart.
+
+    ``∃≥2 x φ`` becomes ``∃x₀ ∃x₁ (φ₀ ∧ φ₁ ∧ x₀ ≠ x₁)`` with the ``≠`` under its name in
+    :data:`_WITNESS_EQ`; the ``=`` / ``≠`` of the formula itself keep theirs. A formula without a
+    counting quantifier is what :func:`~unicode_logic_kit.fol._msfl_nodes._reduce_nl_nodes` makes
+    of it.
+    """
+    if not any(isinstance(node, Count) for node in formula.walk()):
+        return _reduce_nl_nodes(formula)
+    written = {name: name + "\0written" for name in _WITNESS_EQ}
+    reduced = _reduce_nl_nodes(_rename_predicates(formula, written))
+    return _rename_predicates(_rename_predicates(reduced, _WITNESS_EQ),
+                              {held: name for name, held in written.items()})
 
 
 # ===========================================================================
@@ -102,46 +149,22 @@ def _is_native_eq(name: str, arity: int, native_equality: bool) -> bool:
 # ===========================================================================
 
 def _sanitize(name: str) -> str:
-    """Lower-case-initial ASCII alphanumeric/underscore functor stem for THF/Isabelle.
+    """The THF functor stem of ``name`` (Lean takes the same one); NOT injective.
 
-    Equality/comparison glyphs map through ``_PRED_ALIAS``. Every other name is
-    FIRST transliterated to ASCII with :func:`~unicode_logic_kit.fol._fol_nodes
-    .constant_name_to_ascii` — the same transliteration ``Constant.to_tptp`` /
-    ``to_prover9`` already use (ASCII passthrough; a Greek letter maps to its
-    conventional name; any other non-ASCII character becomes a reversible
-    ``uXXXX`` codepoint escape) — and only THEN run through the legacy
-    alnum-or-underscore filter. Since ``constant_name_to_ascii`` is the identity
-    on a string that is already pure ASCII, this changes nothing for a name that
-    was already legal: the underscore/digit-prefix behaviour below is exactly
-    what it was before. What it fixes is that ``str.isalnum()`` is ``True`` for
-    almost every Unicode letter (``ś``, ``中``, …), so the OLD filter alone let
-    those straight through as "harmless" — THF/Isabelle are ASCII-only formats,
-    so that was silent corruption, not sanitisation. A leading digit (which can
-    now also arise from a transliterated escape, though those always start with
-    the ASCII letter ``u``) is still prefixed with ``p`` so the result is a
-    legal lower identifier, and so is a leading underscore: the constant
-    ``'_sk0'``, the constant ``'-3'`` and the function ``+`` would otherwise be
-    written ``_sk0``, ``_3`` and ``_``, which neither THF nor Isabelle reads as
-    an identifier.
-
-    NOTE: this is *not* injective — neither the old filter (``'Ab'``/``'ab'``
-    collide) nor ``constant_name_to_ascii`` (a literal ``'theta'`` and the Greek
-    ``'θ'`` both fold to ``'theta'``) guarantee that. De-collision is the job of
-    :class:`_SymbolResolver` (predicates/functions/constants) and
-    :class:`_VarResolver` (variables), which route every declaration AND usage
-    through :func:`~unicode_logic_kit.fol._symbol_names.dedupe` to a unique, valid
-    identifier per symbol. Do not emit ``_sanitize`` output directly for a
-    declaration or a usage.
+    Equality/comparison glyphs map through ``_PRED_ALIAS``, every other name is the lower word
+    :func:`~unicode_logic_kit.hol._names.lower_word` makes of it. Two names can have one stem
+    (``'Ab'`` and ``'ab'``, ``'theta'`` and ``'θ'``): de-collision is the job of
+    :class:`_SymbolResolver` (predicates/functions/constants) and :class:`_VarResolver`
+    (variables), through which every declaration AND usage goes. Do not emit ``_sanitize`` output
+    directly for a declaration or a usage.
     """
-    if name in _PRED_ALIAS:
-        return _PRED_ALIAS[name]
-    ascii_name = constant_name_to_ascii(name)
-    safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in ascii_name)
-    if not safe:
-        return "p"
-    if safe[0].isdigit() or safe[0] == "_":
-        safe = "p" + safe
-    return safe[:1].lower() + safe[1:]
+    return _PRED_ALIAS.get(name) or lower_word(name)
+
+
+def _isabelle_stem(name: str) -> str:
+    """:func:`_sanitize` for the Isabelle text: the same word without an underscore at the end,
+    which Isabelle refuses (:func:`~unicode_logic_kit.hol._names.isabelle_word`)."""
+    return _PRED_ALIAS.get(name) or isabelle_lower_word(name)
 
 
 # Backwards-compatible alias (older call sites / tests may reference ``_safe_name``).
@@ -163,8 +186,10 @@ def _signature(formula: Node):
         if isinstance(n, Atom):
             if truth_value(n) is None:      # `$true` / `$false` are written as THF's / HOL's own
                 preds.add((n.predicate, len(n.args)))
-        elif isinstance(n, Function):
+        elif isinstance(n, Function) and n.args:
             funcs.add((n.name, len(n.args)))
+        elif isinstance(n, Function):
+            consts.add(n.name)          # a function of no arguments is the constant of its name
         elif isinstance(n, Measure):
             # μ(entity, dimension) is the binary function ``measure`` — the same
             # symbol Measure.to_z3 / to_prover9 / to_tptp emit.
@@ -206,42 +231,44 @@ class _SymbolResolver:
     identifier at all), which also frees those stems for a user symbol literally
     named ``feq``/``fneq`` — there is no longer an alias target to collide with.
 
-    ``reserved`` are spellings no symbol takes: the words of the target's own syntax
-    (:data:`~unicode_logic_kit.hol._isabelle_words.ISABELLE_WORDS` for Isabelle, where a
-    constant ``open`` or ``o`` is no name at all). A symbol whose stem is one of them gets
-    the next numbered variant (``open_2``).
+    ``reserved`` are spellings no symbol takes, for Isabelle
+    :data:`~unicode_logic_kit.hol._names.ISABELLE_RESERVED` (a constant ``open`` or ``o`` is no
+    name at all there). A symbol whose stem is one of them gets the next numbered variant
+    (``open_2``). ``stem`` is the word of a name in the target, :func:`_sanitize` for THF and
+    Lean and :func:`_isabelle_stem` for Isabelle. ``signature`` is the ``(predicates, functions,
+    constants)`` to name when it is not :func:`_signature` of the formula, and ``first`` holds the
+    predicates that claim their stems before every other symbol (:mod:`~unicode_logic_kit.hol.free`
+    passes both: its guard predicates are part of its signature).
     """
 
     def __init__(self, formula: Node, native_equality: bool = False,
-                 reserved=frozenset()):
-        self._used = set(reserved)
-        self._map: Dict[Tuple[str, str, int], str] = {}
-        preds, funcs, consts = _signature(formula)
+                 reserved: Iterable[str] = frozenset(), *,
+                 stem: Callable[[str], str] = _sanitize,
+                 signature: Optional[Tuple[set, set, set]] = None,
+                 first: Iterable[str] = _PRED_ALIAS):
+        self._pool = NamePool(reserved)
+        self._stem = stem
+        first = frozenset(first)
+        preds, funcs, consts = _signature(formula) if signature is None else signature
         # Assign the equality/comparison alias predicates (=, ≠, …) FIRST so they
         # claim their natural alias names (feq, fneq, …); any user symbol that
         # would sanitise to the same stem is then de-collided away from them. This
         # makes the alias targets collision-proof while keeping = -> feq when there
-        # is no competing user 'feq'. Skip this for a (name, arity) that
-        # native_equality renders natively — it needs no alias/identifier.
-        for name, arity in sorted(preds):
-            if name in _PRED_ALIAS and not _is_native_eq(name, arity, native_equality):
-                self._assign(_CAT_PRED, name, arity)
-        # Deterministic assignment order so emitted problems are stable.
-        for name, arity in sorted(preds):
-            if name not in _PRED_ALIAS:
-                self._assign(_CAT_PRED, name, arity)
+        # is no competing user 'feq'. Deterministic order, so emitted problems are stable. A
+        # (name, arity) that is rendered natively needs no identifier.
+        for name, arity in sorted(preds, key=lambda pred: (pred[0] not in first, pred)):
+            if not _is_native_eq(name, arity, native_equality):
+                self.name(_CAT_PRED, name, arity)
         for name, arity in sorted(funcs):
-            self._assign(_CAT_FUNC, name, arity)
+            self.name(_CAT_FUNC, name, arity)
         for name in sorted(consts):
-            self._assign(_CAT_CONST, name, 0)
+            self.name(_CAT_CONST, name, 0)
 
-    def _assign(self, category: str, raw: str, arity: int) -> str:
-        key = (category, raw, arity)
-        if key in self._map:
-            return self._map[key]
-        cand = dedupe(_sanitize(raw), self._used)
-        self._map[key] = cand
-        return cand
+    @property
+    def taken(self) -> Set[str]:
+        """The set of identifiers no other symbol may take, shared and not copied: a resolver of
+        the bound variables that adds to it keeps clear of the symbols named later as well."""
+        return self._pool.used
 
     def name(self, category: str, raw: str, arity: int) -> str:
         """Return the unique emitted identifier for ``(category, raw, arity)``.
@@ -249,10 +276,9 @@ class _SymbolResolver:
         Assigns one on demand (covers any symbol not pre-seeded, e.g. an alias
         target) so declarations and usages always agree.
         """
-        key = (category, raw, arity)
-        if key not in self._map:
-            return self._assign(category, raw, arity)
-        return self._map[key]
+        if category == _CAT_FUNC and arity == 0:
+            category = _CAT_CONST       # f() is the constant f, see _signature
+        return self._pool.name((category, raw, arity), self._stem(raw))
 
 
 class _VarResolver:
@@ -353,7 +379,7 @@ def _thf_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
         if constant is not None:
             return "$true" if constant else "$false"    # THF's own constants
         if _is_native_eq(node.predicate, len(node.args), native_equality):
-            op = "=" if node.predicate == "=" else "!="
+            op = "=" if _is_equal_sign(node.predicate) else "!="
             left = _thf_term(node.args[0], syms, vars_)
             right = _thf_term(node.args[1], syms, vars_)
             return f"( {left} {op} {right} )"
@@ -375,7 +401,7 @@ def _thf_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
         return f"( {f(node.left)} <~> {f(node.right)} )"
     if isinstance(node, Quantifier):
         x = vars_.token(node.variable.name)
-        binder = "!" if node.type in (_FORALL, "forall") else "?"
+        binder = "!" if is_universal(node) else "?"
         return f"( {binder} [{x}: $i] : {f(node.formula)} )"
     raise NotImplementedError(
         f"to_thf_fol: {type(node).__name__} is outside the classical FOL fragment "
@@ -505,7 +531,7 @@ def _thf_problem(formula: Node, conjecture: bool, native_equality: bool,
     can use them but never has to prove them. ``where`` names the public writer that
     is calling, for the refusal of an asserted formula that has a free variable.
     """
-    formula = _reduce_nl_nodes(formula)   # Contrast → ∧, Count → witnesses
+    formula = _reduce_counting(formula)   # Contrast → ∧, Count → witnesses
     # A numeral is a constant identified by its value (1 and 1.0 are one), named ``n1``:
     # a user constant spelled like it is refused, not merged with it.
     [formula], _ = numerals_as_constants([formula], where="to_thf_fol",
@@ -526,10 +552,12 @@ def _thf_problem(formula: Node, conjecture: bool, native_equality: bool,
     # native binary arity — a formula without them emits byte-identical output
     # whether native_equality is True or False (nothing about it would differ).
     preds, _, _ = _signature(scope)
-    if any(_is_native_eq(n, a, native_equality) for n, a in preds):
+    if native_equality and _writes_equality(preds):
         lines.append("% '=' / '≠' are THF's native, built-in HOL identity (no axioms needed).")
     else:
         lines.append("% '=' / '≠' are uninterpreted predicates (feq / fneq), not HOL identity.")
+        if _counts(preds):
+            lines.append("% The witnesses of a counting quantifier are kept apart by HOL's identity.")
     if background:
         lines.append("% The sort facts below are axioms of the problem, not conjuncts of the goal.")
     lines += _thf_signature_decls(scope, syms, native_equality=native_equality)
@@ -544,6 +572,16 @@ def _thf_problem(formula: Node, conjecture: bool, native_equality: bool,
     lines.append(f"thf(goal, {role}, "
                  f"{_thf_formula(closed, syms, vars_, native_equality=native_equality)}).")
     return "\n".join(lines) + "\n"
+
+
+def _writes_equality(preds: Iterable[Tuple[str, int]]) -> bool:
+    """Whether the caller wrote ``=`` / ``≠`` at its binary arity (``preds`` from :func:`_signature`)."""
+    return any((name, 2) in preds for name in _NATIVE_EQ_NAMES)
+
+
+def _counts(preds: Iterable[Tuple[str, int]]) -> bool:
+    """Whether a counting quantifier put an identity between its witnesses into the formula."""
+    return any((name, 2) in preds for name in _WITNESS_EQ.values())
 
 
 def _msfol_split(formula: Node, conjecture: bool,
@@ -609,32 +647,39 @@ _ISA_BINOP = {And: "\\<and>", Or: "\\<or>", Implies: "\\<longrightarrow>",
               Iff: "\\<longleftrightarrow>"}
 
 
-def _isa_term(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver") -> str:
-    """Render an individual term in Isabelle/HOL term syntax (curried application)."""
+def _isa_term(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
+              bound: frozenset = frozenset()) -> str:
+    """Render an individual term in Isabelle/HOL term syntax (curried application).
+
+    ``bound`` are the variables an enclosing quantifier binds, whose binder carries their type; a
+    free variable of the lemma has no binder, so its occurrence does: ``(x::i)``.
+    """
     if isinstance(node, Variable):
-        return vars_.token(node.name)
+        token = vars_.token(node.name)
+        return token if node.name in bound else f"({token}::i)"
     if isinstance(node, Constant):
         return syms.name(_CAT_CONST, node.name, 0)
     if isinstance(node, Number):
         return syms.name(_CAT_CONST, "n" + str(node.value), 0)
     if isinstance(node, Function):
         head = syms.name(_CAT_FUNC, node.name, len(node.args))
-        return "(" + " ".join([head] + [_isa_term(a, syms, vars_) for a in node.args]) + ")"
+        return "(" + " ".join([head] + [_isa_term(a, syms, vars_, bound) for a in node.args]) + ")"
     if isinstance(node, Measure):
         head = syms.name(_CAT_FUNC, "measure", 2)
-        return ("(" + " ".join([head, _isa_term(node.entity, syms, vars_),
-                                _isa_term(node.dimension, syms, vars_)]) + ")")
+        return ("(" + " ".join([head, _isa_term(node.entity, syms, vars_, bound),
+                                _isa_term(node.dimension, syms, vars_, bound)]) + ")")
     raise NotImplementedError(
         f"to_isabelle_fol: unsupported term {type(node).__name__} (classical FOL terms only)."
     )
 
 
 def _isa_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
-                  native_equality: bool = False) -> str:
+                  native_equality: bool = False, bound: frozenset = frozenset()) -> str:
     """Render a classical FOL formula in Isabelle/HOL syntax (fully parenthesised).
 
     Uses Isabelle's logical-symbol control sequences (``\\<not>``, ``\\<and>`` …)
-    and meta/object quantifiers ``\\<forall> x. …`` / ``\\<exists> x. …``. Atoms
+    and object quantifiers ``\\<forall> x::i. …`` / ``\\<exists> x::i. …``, each with the
+    type of its variable (see the module docstring's "The type of a variable"). Atoms
     apply their predicate by curried juxtaposition. Xor is rendered as the negated
     biconditional ``\\<not>(l \\<longleftrightarrow> r)``. Every functor / variable
     name is routed through the resolvers so distinct source symbols stay distinct.
@@ -644,20 +689,20 @@ def _isa_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
     consts — genuine, polymorphic HOL identity, no declaration needed.
     """
     def g(n):
-        return _isa_formula(n, syms, vars_, native_equality)
+        return _isa_formula(n, syms, vars_, native_equality, bound)
     if isinstance(node, Atom):
         constant = truth_value(node)
         if constant is not None:
             return "True" if constant else "False"      # HOL's own constants
         if _is_native_eq(node.predicate, len(node.args), native_equality):
-            left = _isa_term(node.args[0], syms, vars_)
-            right = _isa_term(node.args[1], syms, vars_)
-            op = "=" if node.predicate == "=" else "\\<noteq>"
+            left = _isa_term(node.args[0], syms, vars_, bound)
+            right = _isa_term(node.args[1], syms, vars_, bound)
+            op = "=" if _is_equal_sign(node.predicate) else "\\<noteq>"
             return f"({left} {op} {right})"
         head = syms.name(_CAT_PRED, node.predicate, len(node.args))
         if not node.args:
             return head
-        return "(" + " ".join([head] + [_isa_term(a, syms, vars_) for a in node.args]) + ")"
+        return "(" + " ".join([head] + [_isa_term(a, syms, vars_, bound) for a in node.args]) + ")"
     if isinstance(node, Not):
         return f"(\\<not> {g(node.formula)})"
     if type(node) in _ISA_BINOP:
@@ -667,8 +712,10 @@ def _isa_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
         inner = f"({g(node.left)} \\<longleftrightarrow> {g(node.right)})"
         return f"(\\<not> {inner})"
     if isinstance(node, Quantifier):
-        binder = "\\<forall>" if node.type in (_FORALL, "forall") else "\\<exists>"
-        return f"({binder} {vars_.token(node.variable.name)}. {g(node.formula)})"
+        binder = "\\<forall>" if is_universal(node) else "\\<exists>"
+        body = _isa_formula(node.formula, syms, vars_, native_equality,
+                            bound | {node.variable.name})
+        return f"({binder} {vars_.token(node.variable.name)}::i. {body})"
     raise NotImplementedError(
         f"to_isabelle_fol: {type(node).__name__} is outside the classical FOL fragment "
         "supported by the Isabelle export (no modal / second-order / Łukasiewicz / "
@@ -716,8 +763,8 @@ def to_isabelle_fol(formula: Node, theory_name: str = "FOL_Export",
     The theory declares a single uninterpreted individual type ``i`` and a
     ``consts`` entry for every predicate / function / constant in the signature,
     then states the formula as ``lemma <lemma_name>: "⌜formula⌝"`` over those
-    uninterpreted symbols. Free variables are left as Isabelle schematic/free
-    term variables (HOL closes them implicitly at the lemma level). The lemma is a
+    uninterpreted symbols. A free variable is left as a free term variable of type ``i``
+    (``(x::i)``; HOL closes it implicitly at the lemma level). The lemma is a
     goal, never an assertion, so a free variable is the parameter it is: one
     individual, for which the lemma holds iff it holds for every individual (the
     refusal that :func:`to_thf_fol` makes for an asserted formula has no counterpart
@@ -749,7 +796,7 @@ def _isabelle_problem(formula: Node, theory_name: str, lemma_name: str, proof: s
     ``axiomatization`` fact is not — and the proof battery of
     :func:`~unicode_logic_kit.hol.isabelle_runner.isabelle_decide_fol` names no facts.
     """
-    formula = _reduce_nl_nodes(formula)   # Contrast → ∧, Count → witnesses
+    formula = _reduce_counting(formula)   # Contrast → ∧, Count → witnesses
     # A numeral is a constant identified by its value (1 and 1.0 are one), named ``n1``:
     # a user constant spelled like it is refused, not merged with it.
     [formula], _ = numerals_as_constants([formula], where="to_isabelle_fol",
@@ -759,10 +806,13 @@ def _isabelle_problem(formula: Node, theory_name: str, lemma_name: str, proof: s
     # native binary arity — a formula without them emits byte-identical output
     # whether native_equality is True or False (nothing about it would differ).
     preds, _, _ = _signature(scope)
-    if any(_is_native_eq(n, a, native_equality) for n, a in preds):
+    if native_equality and _writes_equality(preds):
         eq_comment = "   '=' / '≠' are Isabelle's own built-in HOL identity (no axioms needed)."
     else:
         eq_comment = "   '=' / '≠' are the uninterpreted predicates feq / fneq, NOT HOL identity."
+        if _counts(preds):
+            eq_comment += ("\n   The witnesses of a counting quantifier are kept apart by HOL's "
+                           "identity.")
     lines = [
         f"theory {theory_name}",
         "  imports Main",
@@ -775,11 +825,12 @@ def _isabelle_problem(formula: Node, theory_name: str, lemma_name: str, proof: s
         "",
         "typedecl i  \\<comment> \\<open>uninterpreted individuals\\<close>",
     ]
-    syms = _SymbolResolver(scope, native_equality=native_equality, reserved=ISABELLE_WORDS)
+    syms = _SymbolResolver(scope, native_equality=native_equality, reserved=ISABELLE_RESERVED,
+                           stem=_isabelle_stem)
     # A binder shadows the constants of its own name, so the bound variables take their
     # tokens from the pool the constants, functions and predicates already took theirs from
     # (which holds the words of Isabelle's syntax, too).
-    vars_ = _VarResolver(_sanitize, used=syms._used)
+    vars_ = _VarResolver(_isabelle_stem, used=syms.taken)
     lines += _isa_consts_block(scope, syms, native_equality=native_equality)
     lines.append("")
     statement = _isa_formula(formula, syms, vars_, native_equality=native_equality)

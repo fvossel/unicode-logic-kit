@@ -49,6 +49,7 @@ from unicode_logic_kit.fol.nodes import (
     Variable, Constant,
 )
 from unicode_logic_kit.fol._truth_constants import refuse_truth_constants
+from unicode_logic_kit.hol._ho_common import is_universal
 from ._common import AtomConsts, wrap_theory, NO_CONSTANT_WHY
 
 # --------------------------------------------------------------------------- #
@@ -293,11 +294,7 @@ def _encode(node: Node, bound: List[str], atoms: AtomConsts, consts: AtomConsts)
         return f"(DiaD {_encode(node.formula, bound, atoms, consts)})"
     if isinstance(node, Quantifier):
         inner = _encode(node.formula, bound + [node.variable.name], atoms, consts)
-        if node.type in ("∀", "forall"):
-            return f"(AllD {inner})"
-        if node.type in ("∃", "exists"):
-            return f"(ExD {inner})"
-        raise ValueError(f"qml_to_deep: unknown quantifier type {node.type!r}.")
+        return f"({'AllD' if is_universal(node) else 'ExD'} {inner})"
     spec = _CONNECTIVES.get(type(node))
     if spec is not None:
         name, arity = spec
@@ -330,8 +327,7 @@ def qml_to_deep(formula: Node, atoms: AtomConsts, consts: AtomConsts) -> str:
     does::
 
         atoms = AtomConsts()
-        consts = AtomConsts()
-        consts._used = atoms._used
+        consts = AtomConsts(atoms.pool)
         term = qml_to_deep(formula, atoms, consts)
 
     Any theory built from ``term`` — by hand, or via
@@ -399,8 +395,7 @@ def qml_deep_faithfulness_theory(
     extra = ""
     if formula is not None:
         atoms = AtomConsts()
-        consts = AtomConsts()
-        consts._used = atoms._used
+        consts = AtomConsts(atoms.pool)
         term = qml_to_deep(formula, atoms, consts)
         extra = _qml_formula_section(term, atoms, consts)
     return wrap_theory(theory_name, _QML_BODY, extra)

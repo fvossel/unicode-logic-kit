@@ -669,8 +669,8 @@ class TestClassicalHolExportsStateTheSortFacts:
         theory = to_isabelle_msfol(sorted_formula("P1"))
         statement = re.search(r'lemma goal: "(.*)"', theory).group(1)
         assert statement == (
-            "\\<lbrakk>(\\<exists> x0. (human x0)); (human socrates)\\<rbrakk> \\<Longrightarrow> "
-            "((\\<forall> x. ((human x) \\<longrightarrow> (mortal x))) \\<longrightarrow> (mortal socrates))")
+            "\\<lbrakk>(\\<exists> x0::i. (human x0)); (human socrates)\\<rbrakk> \\<Longrightarrow> "
+            "((\\<forall> x::i. ((human x) \\<longrightarrow> (mortal x))) \\<longrightarrow> (mortal socrates))")
         assert "axiomatization" not in theory      # a premise needs no `using` clause
         assert 'consts human :: "i \\<Rightarrow> bool"' in theory
 

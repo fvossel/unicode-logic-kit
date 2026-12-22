@@ -10,7 +10,7 @@ peeling λ-binders off a property argument — so it lives here rather than twic
 """
 
 import re
-from typing import Dict, Iterable, List, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..fol.nodes import (
     Node, Atom, Quantifier, SecondOrderQuantifier, PredicateTerm,
@@ -19,10 +19,15 @@ from ..fol.nodes import (
 from ..fol._msfl_nodes import (
     _SORTED_NODE_TYPES, nonempty_sort_axioms, sort_membership_axioms,
 )
+from ..fol._ho_nodes import rename_predicates_apart
+from ..fol._identifiers import symbol_names
 from ..fol._symbol_names import dedupe
-from ._isabelle_words import ISABELLE_WORDS
+from ._names import (
+    ISABELLE_RESERVED, NamePool, is_isabelle_identifier, isabelle_lower_word, isabelle_word,
+)
 from ..fol._truth_constants import truth_value
-from ..fol.qml import _thf_name
+from ..fol.frames import GeachSpec, resolve_frame
+from ..fol.qml import _ACTUALIST_MODES, _thf_name
 
 #: The two kinds of individual symbol a writer declares. A free variable is a PARAMETER of the
 #: problem: one unknown element, the same in every formula (see
@@ -32,6 +37,151 @@ from ..fol.qml import _thf_name
 #: key the free variable has always had.
 FREE_VARIABLE = "individual"
 CONSTANT = "constant"
+
+#: The kind of a hybrid nominal, the name of a world.
+NOMINAL = "nominal"
+
+
+def function_kind(arity: int) -> Hashable:
+    """The kind of a function symbol of ``arity`` arguments: ``f(a)`` and ``f(a, b)`` hold two
+    symbols that are spelled alike, so the arity is part of what a function symbol is. A function
+    of no arguments is the constant of its name, as everywhere in the kit."""
+    return ("function", arity) if arity else CONSTANT
+
+
+def is_universal(node: Node) -> bool:
+    """Whether the quantifier ``node`` (first or second order) is universal.
+
+    A quantifier spells its type as the glyph (``∀``, ``∃``) or as the word (``forall``,
+    ``exists``), and no third spelling means anything.
+
+    Raises:
+        ValueError: the type is none of the four, so the node says neither "for all" nor "there
+            is", and writing one of the two would be a guess.
+    """
+    kind = node.type        # type: ignore[attr-defined]
+    if kind in ("∀", "forall"):
+        return True
+    if kind in ("∃", "exists"):
+        return False
+    raise ValueError(
+        f"unknown quantifier type {kind!r}: a quantifier is '∀' / 'forall' or '∃' / 'exists'")
+
+
+def existing_parameters(names: Iterable[str], mode: str) -> Tuple[str, ...]:
+    """The free variables ``names`` that a goal of the modal embeddings has to assume to EXIST.
+
+    A free variable is a parameter: one unknown individual, which exists at the world of
+    evaluation (:mod:`unicode_logic_kit.fol.qml`, "A free variable is a parameter"), so
+    ``∃x (x = c)`` is valid under every domain regime. Under an actualist ``mode`` a writer
+    therefore states the goal ``φ`` as ``existsAt c → φ`` for each of them; under a constant
+    domain every individual exists at every world and there is nothing to assume.
+    """
+    return tuple(names) if mode in _ACTUALIST_MODES else ()
+
+
+#: The agent-indexed modal families a ``systems=`` option may constrain (``K_a``, ``B_a``,
+#: ``Say_a``, ``Want_a``).
+AGENT_FAMILIES = ("epistemic", "doxastic", "assertive", "bouletic")
+
+
+def checked_systems(systems: Optional[Mapping[str, str]], caller: str) -> Dict[str, str]:
+    """The ``systems=`` option of a modal writer as a dict (``{}`` for ``None``), checked whole.
+
+    The option SELECTS the logic of a relation, so a family or a system that does not exist is
+    refused, whether or not the formula uses it: dropping a mistyped ``"epistemc"`` would write
+    the problem of a weaker logic than the one asked for.
+
+    Raises:
+        ValueError: a key is not in :data:`AGENT_FAMILIES`, or a value is no system of
+            :data:`~unicode_logic_kit.fol.frames.FRAMES` and no spec ``G(m,n,r,s)``.
+    """
+    checked = dict(systems or {})
+    unknown = sorted(str(family) for family in checked if family not in AGENT_FAMILIES)
+    if unknown:
+        raise ValueError(
+            f"{caller}: unknown systems= famil{'y' if len(unknown) == 1 else 'ies'} {unknown} "
+            f"(use any of {sorted(AGENT_FAMILIES)}).")
+    for family, system in checked.items():
+        try:
+            resolve_frame(system)
+        except ValueError as exc:
+            detail = str(exc).replace(f"unknown frame {system!r}",
+                                      f"unknown system {system!r} for {family}", 1)
+            raise ValueError(f"{caller}: {detail}") from None
+    return checked
+
+
+def checked_frame(frame: str, caller: str) -> Tuple[str, ...]:
+    """The conditions of ``frame``, a system name or a Scott–Lemmon spec ``G(m,n,r,s)``.
+
+    Raises:
+        ValueError: ``frame`` is neither; the message starts with ``caller``.
+    """
+    try:
+        return resolve_frame(frame)
+    except ValueError as exc:
+        raise ValueError(f"{caller}: {exc}") from None
+
+
+def geach_unit(spec: GeachSpec) -> str:
+    """The part of a fact name that says which spec it states: ``geach_1_1_1_1``."""
+    return "geach_" + "_".join(map(str, spec))
+
+
+def _geach_parts(spec: GeachSpec, step: Callable[[str, str], str], equal: Callable[[str, str], str],
+                 exists: Callable[[List[str], str], str], conj: str,
+                 names: Tuple[str, str, str, str, str]) -> Tuple[str, str, str]:
+    """The three parts of the condition of ``G(m,n,r,s)``, in the syntax of one target.
+
+    ``∀w u v. w –m→ u ∧ w –r→ v → ∃t. u –n→ t ∧ v –s→ t``, where ``a –k→ b`` is a path of EXACTLY ``k``
+    steps, so ``a = b`` for ``k = 0``: the two premises, and what ``t`` has to satisfy. ``names`` are
+    the tokens of ``w u v t`` and the stem of the worlds between two steps.
+    """
+    w, u, v, t, stem = names
+    minted = 0
+
+    def path(a: str, b: str, length: int) -> str:
+        nonlocal minted
+        if length == 0:
+            return equal(a, b)
+        between = [f"{stem}{minted + k}" for k in range(length - 1)]
+        minted += len(between)
+        chain = [a, *between, b]
+        steps = conj.join(step(x, y) for x, y in zip(chain, chain[1:]))
+        return exists(between, steps) if between else steps
+
+    return (path(w, u, spec.m), path(w, v, spec.r),
+            path(u, t, spec.n) + conj + path(v, t, spec.s))
+
+
+def isabelle_geach(spec: GeachSpec, relation: str, world: str, agent: str = "") -> str:
+    r"""The condition of ``spec`` on ``relation`` as the text of an Isabelle fact.
+
+    Every variable is bound and carries its type (``world``, and ``agent`` for the first argument
+    of an agent-indexed relation): with four zeros the condition is made of equations alone, which fix
+    no type.
+    """
+    index = "a " if agent else ""
+    left, right, join = _geach_parts(
+        spec, lambda a, b: f"{relation} {index}{a} {b}", lambda a, b: f"{a} = {b}",
+        lambda names, body: f"(\\<exists>{' '.join(names)}. {body})", " \\<and> ",
+        ("w", "u", "v", "y", "z"))
+    binders = ([f"(a::{agent})"] if agent else []) + [f"({x}::{world})" for x in "wuv"]
+    return (f"\\<And>{' '.join(binders)}. {left} \\<Longrightarrow> {right} \\<Longrightarrow> "
+            f"\\<exists>y. {join}")
+
+
+def thf_geach(spec: GeachSpec, relation: str, agent: bool = False) -> str:
+    """The condition of ``spec`` on ``relation`` as a THF formula over the worlds ``mu``."""
+    index = "A @ " if agent else ""
+    left, right, join = _geach_parts(
+        spec, lambda a, b: f"( {relation} @ {index}{a} @ {b} )", lambda a, b: f"( {a} = {b} )",
+        lambda names, body: f"( ? [{', '.join(n + ': mu' for n in names)}] : ( {body} ) )", " & ",
+        ("W", "U", "V", "T", "Z"))
+    binders = ("A: $i, " if agent else "") + "W: mu, U: mu, V: mu"
+    return f"( ! [{binders}] : ( ( {left} & {right} ) => ( ? [T: mu] : ( {join} ) ) ) )"
+
 
 _LOWER_WORD = re.compile(r"[a-z][A-Za-z0-9_]*\Z")
 
@@ -169,21 +319,10 @@ def rename_apart(formulas: Sequence[Node]) -> Tuple[List[Node], Dict[str, str]]:
     Returns the renamed formulas and a ``{fresh name: original name}`` map. The
     renaming is for the ANALYSIS; emission renders the renamed tree but prints
     the original names back through that map, which is sound because the emitted
-    binders reproduce the original scoping exactly.
+    binders reproduce the original scoping exactly. No fresh name is one the formulas use, so a
+    free predicate of the caller called ``Bound1`` is captured by no binder.
     """
-    counter = [0]
-    original: Dict[str, str] = {}
-
-    def walk(node: Node) -> Node:
-        if isinstance(node, SecondOrderQuantifier):
-            counter[0] += 1
-            fresh = f"Bound{counter[0]}"
-            original[fresh] = node.predicate
-            renamed = rename_bound_pred(node.formula, node.predicate, fresh)
-            return SecondOrderQuantifier(node.type, fresh, node.arity, walk(renamed))
-        return node.map_children(walk)
-
-    return [walk(f) for f in formulas], original
+    return rename_predicates_apart(formulas)
 
 
 def bound_pred_names(node: Node, acc: Set[str] = None) -> Set[str]:
@@ -206,14 +345,12 @@ def atom_predicates(node: Node, acc: Set[str] = None) -> Set[str]:
     return acc
 
 
-def function_symbols(formulas: Sequence[Node], acc: Dict[str, int] = None) -> Dict[str, int]:
-    """Collect ``{function name: arity}`` over ``formulas``."""
-    acc = {} if acc is None else acc
-    for node in formulas:
-        if isinstance(node, Function):
-            acc[node.name] = len(node.args)
-        function_symbols(list(node._child_nodes()), acc)
-    return acc
+def function_symbols(formulas: Sequence[Node]) -> List[Tuple[str, int]]:
+    """The function symbols of ``formulas`` as sorted ``(name, arity)`` pairs: a name that is used
+    at two arities is two symbols, with one declaration each (see :func:`function_kind`). One of no
+    arguments is a constant and listed by :func:`individual_symbols`."""
+    return sorted({(node.name, len(node.args)) for formula in formulas for node in formula.walk()
+                   if isinstance(node, Function) and node.args})
 
 
 def constant_name(node: Constant) -> str:
@@ -233,7 +370,8 @@ def constant_name(node: Constant) -> str:
 def individual_symbols(formulas: Sequence[Node]) -> List[Tuple[str, str]]:
     """The individual symbols of ``formulas`` that a closed theory has to declare, as ``(kind, name)``.
 
-    ``kind`` is :data:`CONSTANT` for a :class:`~unicode_logic_kit.fol.nodes.Constant` and
+    ``kind`` is :data:`CONSTANT` for a :class:`~unicode_logic_kit.fol.nodes.Constant` (or a
+    function of no arguments, which is one) and
     :data:`FREE_VARIABLE` for an object variable bound by no quantifier or λ. A closed HOL theory
     has no free variables, so the second is declared as an individual constant too, but it stays
     the symbol it is: one unknown element, never the constant that is spelled like it.
@@ -247,6 +385,9 @@ def individual_symbols(formulas: Sequence[Node]) -> List[Tuple[str, str]]:
     def walk(node: Node, bound: frozenset) -> None:
         if isinstance(node, Constant):
             constants.add(constant_name(node))
+            return
+        if isinstance(node, Function) and not node.args:
+            constants.add(node.name)            # f() is the constant f, see function_kind
             return
         if isinstance(node, Variable):
             if node.name not in bound:
@@ -281,50 +422,38 @@ class ThfNames:
     and functions, and pushed off ``reserved`` (the embedding's own functors) so
     ``G`` and ``g``, or a user predicate named ``r``, cannot collide with each
     other or with the accessibility relation. The kinds a writer uses are
-    ``"predicate"``, ``"function"``, ``"nominal"`` and the two of an individual,
-    :data:`FREE_VARIABLE` and :data:`CONSTANT`: a free variable and a constant that
+    ``"predicate"``, :func:`function_kind` of an arity, ``"nominal"`` and the two of an
+    individual, :data:`FREE_VARIABLE` and :data:`CONSTANT`: a free variable and a constant that
     are spelled alike are two symbols with two functors. A bound variable is not
     named here; its token is upper-case (see :func:`bound_token`) and a functor
     lower-case, so a bound variable never has the token of a symbol of this class.
     """
 
     def __init__(self, reserved: Sequence[str] = ()):
-        self._used: Set[str] = set(reserved)
-        self._functors: Dict[Tuple[str, str], str] = {}
+        self._pool = NamePool(reserved)
         self._units: Set[str] = set()
 
-    def functor(self, kind: str, name: str) -> str:
+    def functor(self, kind: Hashable, name: str) -> str:
         """The unique THF constant for the free symbol ``name`` of ``kind``."""
-        key = (kind, name)
-        if key not in self._functors:
-            self._functors[key] = dedupe(functor_stem(name), self._used)
-        return self._functors[key]
+        return self._pool.name((kind, name), functor_stem(name))
 
     def unit(self, name: str) -> str:
         """Claim a unique annotated-formula name derived from ``name``."""
         return dedupe(functor_stem(name), self._units)
 
 
-_ISABELLE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_']*\Z")
-
-#: The constants of HOL that the text of an exporter names itself (``True`` and ``False`` for
-#: ``$true`` / ``$false``), and the words of Isabelle's syntax, which are no names at all
-#: (:data:`~unicode_logic_kit.hol._isabelle_words.ISABELLE_WORDS`: ``open``, ``o``,
-#: ``ML_file``): a symbol of the formula never takes one of these names.
-ISABELLE_BUILT_IN = frozenset({"True", "False"}) | ISABELLE_WORDS
-
-
-def is_isabelle_identifier(name: str) -> bool:
-    """Whether ``name`` is an Isabelle identifier as it stands: an ASCII letter, then ASCII
-    letters, digits, underscores and apostrophes."""
-    return _ISABELLE_IDENTIFIER.match(name) is not None
+#: The names no symbol of the formula takes in an Isabelle theory, the same for every writer
+#: (:data:`~unicode_logic_kit.hol._names.ISABELLE_RESERVED`): the constants of HOL that the text of
+#: an exporter names itself, and the words of Isabelle's syntax, which are no names at all.
+ISABELLE_BUILT_IN = ISABELLE_RESERVED
 
 
 class IsabelleNames:
     """Isabelle identifiers for the free symbols of one theory emitted by a third-order exporter.
 
-    A symbol is keyed by ``(kind, name)`` (``"predicate"``, ``"function"``, :data:`FREE_VARIABLE`,
-    :data:`CONSTANT`), and the identifiers are made unique over ONE pool, because an Isabelle
+    A symbol is keyed by ``(kind, name)`` (``"predicate"``, :func:`function_kind` of an arity,
+    :data:`FREE_VARIABLE`, :data:`CONSTANT`, ``"nominal"``), and the identifiers are made unique
+    over ONE pool (:class:`~unicode_logic_kit.hol._names.NamePool`), because an Isabelle
     theory has one namespace for the constants it declares: a constant ``P`` and a predicate
     ``P``, a free variable ``x`` and a constant ``x``, are four symbols and must not be declared
     under one name. ``reserved`` are the names the text already gives a meaning to (the
@@ -333,36 +462,106 @@ class IsabelleNames:
     A name that is an Isabelle identifier (:func:`is_isabelle_identifier`) is written as it is,
     so ``socrates`` and ``Alice`` keep their names and the text of a formula whose symbols are
     plain words is the text it always was. Any other name (``John Doe``, ``G-910``, ``C++``,
-    ``2008SummerOlympics``, ``θ``, ``_sk0``) is written under its :func:`functor_stem`. Names
-    that are identifiers claim their own spelling FIRST, so a name that merely sanitises onto
-    one (``a b`` next to ``a_b``) is the one pushed to ``a_b_2``.
+    ``2008SummerOlympics``, ``θ``, ``_sk0``, ``P_``) is written under its
+    :func:`~unicode_logic_kit.hol._names.isabelle_lower_word`. Names that are identifiers claim
+    their own spelling FIRST, so a name that merely sanitises onto one (``a b`` next to ``a_b``)
+    is the one pushed to ``a_b_2``.
     """
 
     def __init__(self, reserved: Iterable[str] = ()):
-        self._used: Set[str] = set(reserved)
-        self._tokens: Dict[Tuple[str, str], str] = {}
+        self._pool = NamePool(reserved)
 
-    def claim(self, symbols: Iterable[Tuple[str, str]]) -> None:
+    def claim(self, symbols: Iterable[Tuple[Hashable, str]]) -> None:
         """Name ``symbols`` (``(kind, name)`` pairs): those that are identifiers first, each
         group in the order given, so the order a caller gives decides who keeps a contested name."""
-        pending = [s for s in dict.fromkeys(symbols) if s not in self._tokens]
+        pending = list(symbols)
         for verbatim in (True, False):
             for kind, name in pending:
                 if is_isabelle_identifier(name) == verbatim:
-                    base = name if verbatim else functor_stem(name)
-                    self._tokens[(kind, name)] = dedupe(base, self._used)
+                    stem = name if verbatim else isabelle_lower_word(name)
+                    # A nominal is a WORLD, which its constant says (``nom_i``), as in the
+                    # standard translation and the other modal writers.
+                    self._pool.name((kind, name),
+                                    f"nom_{isabelle_word(name)}" if kind == NOMINAL else stem)
 
-    def symbol(self, kind: str, name: str) -> str:
+    def symbol(self, kind: Hashable, name: str) -> str:
         """The identifier of the symbol ``name`` of ``kind`` (named now when it has none yet)."""
-        if (kind, name) not in self._tokens:
-            self.claim([(kind, name)])
-        return self._tokens[(kind, name)]
+        self.claim([(kind, name)])
+        return self._pool.name((kind, name), name)
 
 
-def bound_token(name: str, suffix: str, scope: Dict[str, str]) -> str:
+#: What a binder of a formula binds: an individual (an object quantifier, a λ-parameter) or a
+#: predicate variable. The two are apart even under one name: in ``∀p p(p)`` the head is a predicate
+#: and the argument the bound individual, so a renderer keeps its binders by ``(kind, name)``.
+BOUND_INDIVIDUAL = "individual"
+BOUND_PREDICATE = "predicate"
+
+
+def with_arities(formula: Node, arity: Mapping[str, int]) -> Node:
+    """``formula`` with every predicate quantifier typed by ``arity`` (its own arity as fallback).
+
+    ``arity`` comes from :func:`~unicode_logic_kit.fol.nodes.analyse_signatures` over the WHOLE
+    problem. The arity a quantifier node carries was read off its own formula when that was
+    parsed: in ``∃P Pos(P)`` nothing there says that ``Pos`` is about binary predicates, only
+    another assumption does.
+    """
+    node = formula.map_children(lambda child: with_arities(child, arity))
+    if isinstance(node, SecondOrderQuantifier):
+        return SecondOrderQuantifier(node.type, node.predicate,
+                                     arity.get(node.predicate, node.arity), node.formula)
+    return node
+
+
+def name_copied_operands(formula: Node, copied: Callable[[Node], Sequence[str]]
+                         ) -> Tuple[Node, List[Tuple[Atom, Node]]]:
+    """``formula`` with every operand that would be copied again and again replaced by a letter.
+
+    A writer that spells a connective out at a world can need an operand more than once: ``A → B`` in
+    relevant logic is a case split with ``A`` and ``B`` in each case. One such connective costs a
+    fixed factor, but one inside the operand of another multiplies it, and the text grows
+    exponentially with the nesting. So an operand that is copied AND holds such a connective itself
+    is written once, as the definition of a letter, and the letter is what is copied.
+
+    ``copied`` returns the names of the fields of a node whose text its rendering repeats (nothing
+    for a connective that repeats none). The result is the rewritten formula and the definitions
+    ``(letter, subformula)``, each of which uses the letters before it only. A formula without a
+    nested operand of the kind comes back unchanged, without definitions. The letters are nullary
+    atoms ``sub1``, ``sub2``, …, spelled like no name of the formula, also after sanitising.
+    """
+    taken = {functor_stem(name) for name in symbol_names(formula)}
+    letters: Dict[Node, Atom] = {}
+    counter = 0
+
+    def letter(subformula: Node) -> Atom:
+        nonlocal counter
+        if subformula not in letters:
+            counter += 1
+            while f"sub{counter}" in taken:
+                counter += 1
+            letters[subformula] = Atom(f"sub{counter}", ())
+        return letters[subformula]
+
+    def rewrite(node: Node) -> Node:
+        operands = [getattr(node, name) for name in copied(node)]
+
+        def child(original: Node) -> Node:
+            inner = rewrite(original)
+            if any(original is operand for operand in operands) and any(
+                    copied(below) for below in inner.walk()):
+                return letter(inner)
+            return inner
+
+        return node.map_children(child)
+
+    rewritten = rewrite(formula)
+    return rewritten, [(name, subformula) for subformula, name in letters.items()]
+
+
+def bound_token(name: str, suffix: str, scope: Mapping[Any, str]) -> str:
     """An upper-case THF variable token for a binder of ``name``.
 
-    ``scope`` maps each source name bound further out to its token. The result
+    ``scope`` maps each binder further out (:data:`BOUND_INDIVIDUAL` or :data:`BOUND_PREDICATE`,
+    and its source name) to its token. The result
     differs from every one of those tokens: ``x`` and ``X`` share a stem, and
     reusing it for an inner binder of a DIFFERENT name would capture the outer
     variable's occurrences inside the body.

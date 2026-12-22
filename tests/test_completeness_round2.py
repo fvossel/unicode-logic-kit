@@ -147,12 +147,12 @@ class TestExporterNameSoundness:
 
     def test_isabelle_reserved_says(self):
         thy = isabelle_modal_theory(Says(Constant("alice"), Atom("says", [])))
-        assert "consts says_ ::" in thy
+        assert "consts says_2 ::" in thy         # Isabelle refuses a name that ends in "_"
         assert thy.count("abbreviation says ::") == 1
 
     def test_isabelle_reserved_muntil(self):
         thy = isabelle_modal_theory(Until(Atom("muntil", []), Atom("Q", [])))
-        assert "muntil_ ::" in thy
+        assert "consts muntil_2 ::" in thy
 
 
 class TestExporterConfigurationParity:

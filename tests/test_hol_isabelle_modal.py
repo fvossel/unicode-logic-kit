@@ -203,7 +203,8 @@ def test_constant_domain_axiom():
 
 
 def test_increasing_domain_axiom():
-    thy = to_isabelle_modal(Quantifier("∀", x, Atom("A", [x])), mode="increasing")
+    # the axiom speaks about the accessibility relation r, which a formula with a box declares
+    thy = to_isabelle_modal(Box(Quantifier("∀", x, Atom("A", [x]))), mode="increasing")
     assert "cumul_dom:" in thy
     assert "nonempty_dom:" in thy
 

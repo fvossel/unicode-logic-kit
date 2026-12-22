@@ -87,6 +87,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from unicode_logic_kit.fol.nodes import Node
+from unicode_logic_kit.hol._build_output import timeout_output
 from unicode_logic_kit.hol.isabelle_modal import (
     isabelle_modal_theory, modal_axiom_names,
 )
@@ -282,10 +283,7 @@ def _run_build(install: IsabelleInstall, session_dir: str,
             errors="replace", env=env, timeout=wall_timeout,
         )
     except subprocess.TimeoutExpired as e:
-        out = (e.stdout or "") + (e.stderr or "")
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        return 124, out + f"\n[runner] wall-clock timeout after {wall_timeout}s\n"
+        return 124, timeout_output(e, wall_timeout)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
@@ -445,13 +443,6 @@ class ModalVerdict:
         return f"ModalVerdict[{self.status}{extra}, frame={self.frame}, mode={self.mode}]"
 
 
-# Frame conditions on the alethic relation r (mirror the emitter's _FRAMES).
-_FRAME_CONDS = {
-    "K": (), "T": ("refl",), "S4": ("refl", "trans"),
-    "S5": ("refl", "trans", "sym"), "KD": ("serial",),
-    "KD45": ("serial", "trans", "eucl"),
-}
-
 # Node types of the purely propositional ALETHIC fragment the bounded countermodel
 # search can exhibit a witness for (no quantifiers / agents / deontic / temporal).
 _ALETHIC_OK = ("Atom", "Not", "And", "Or", "Xor", "Implies", "Iff", "Box", "Diamond")
@@ -484,72 +475,42 @@ def _is_alethic_propositional(formula: Node) -> bool:
     return True
 
 
-def _frame_ok(worlds, rel, conds) -> bool:
-    if "refl" in conds and not all((w, w) in rel for w in worlds):
-        return False
-    if "trans" in conds and any((a, b) in rel and (b, c) in rel and (a, c) not in rel
-                                for a in worlds for b in worlds for c in worlds):
-        return False
-    if "sym" in conds and any((a, b) in rel and (b, a) not in rel
-                              for a in worlds for b in worlds):
-        return False
-    if "serial" in conds and not all(any((w, v) in rel for v in worlds) for w in worlds):
-        return False
-    if "eucl" in conds and any((a, b) in rel and (a, c) in rel and (b, c) not in rel
-                               for a in worlds for b in worlds for c in worlds):
-        return False
-    return True
+#: How long the search for a counter-model to SHOW may take, in milliseconds. The verdict is
+#: already certified when it starts, so it gives up early rather than keep the caller waiting.
+_WITNESS_TIMEOUT_MS = 5000
 
 
 def _find_alethic_countermodel(formula: Node, frame: str,
-                               max_worlds: int = 4) -> Optional[str]:
+                               timeout: int = _WITNESS_TIMEOUT_MS) -> Optional[str]:
     """A concrete Kripke counter-model to ``formula`` over ``frame``, as a readable
-    string — or ``None`` if the formula is outside the propositional alethic fragment
-    or no counter-model exists within ``max_worlds``.
+    string — or ``None`` if the formula is outside the propositional alethic fragment,
+    the frame has no tableau rules, or none was found within ``timeout`` milliseconds.
 
     Isabelle/nitpick certifies the INVALID verdict; this exhibits a witness from the
-    toolkit's own evaluator (``isabelle build`` does not echo nitpick's model). Bounded
-    brute force over the frame's relations and valuations, decided by ``satisfies_modal``.
+    toolkit's own evaluator (``isabelle build`` does not echo nitpick's model): the
+    counter-model of the labelled tableau, which
+    :func:`~unicode_logic_kit.atp.modal_tableau.modal_countermodel` hands back only after
+    ``satisfies_modal`` has confirmed it.
     """
-    if frame not in _FRAME_CONDS or not _is_alethic_propositional(formula):
+    if not _is_alethic_propositional(formula):
         return None
-    from itertools import product
-    from unicode_logic_kit.fol.nodes import Atom
-    from unicode_logic_kit.semantics.kripke import KripkeModel, satisfies_modal
-
-    conds = _FRAME_CONDS[frame]
-    from unicode_logic_kit.fol._truth_constants import truth_value
-    from unicode_logic_kit.fol._msfl_nodes import key_text
-    # the valuation keys are the ones satisfies_modal looks up, and the ones the readable
-    # counter-model shows: every constant by its bare name, as ever
-    keys = sorted({key_text(n) for n in formula.walk()
-                   if isinstance(n, Atom) and truth_value(n) is None})
-    for n in range(1, max_worlds + 1):
-        worlds = list(range(n))
-        edges = [(i, j) for i in worlds for j in worlds]
-        for mask in product((False, True), repeat=len(edges)):
-            rel = frozenset(e for e, inc in zip(edges, mask) if inc)
-            if not _frame_ok(worlds, rel, conds):
-                continue
-            for bits in product((False, True), repeat=n * len(keys)):
-                val, idx = {}, 0
-                for w in worlds:
-                    cell = set()
-                    for k in keys:
-                        if bits[idx]:
-                            cell.add(k)
-                        idx += 1
-                    val[w] = cell
-                model = KripkeModel(worlds, {"alethic": rel}, val)
-                bad = [w for w in worlds if not satisfies_modal(formula, model, w)]
-                if bad:
-                    rels = "{" + ", ".join(f"{a}->{b}" for (a, b) in sorted(rel)) + "}"
-                    vals = ", ".join(f"{w}:{{{', '.join(sorted(val[w])) or '-'}}}"
-                                     for w in worlds)
-                    return (f"Kripke counter-model (frame {frame}, {n} world(s)): "
-                            f"worlds={{{', '.join(map(str, worlds))}}}, r={rels}, "
-                            f"valuation=[{vals}]; formula is false at world {bad[0]}")
-    return None
+    from unicode_logic_kit.atp.modal_tableau import modal_countermodel
+    try:
+        model = modal_countermodel(formula, frame, timeout=timeout)
+    except (NotImplementedError, ValueError):
+        return None                     # a frame or an atom the tableau refuses by name
+    if model is None:
+        return None
+    worlds = sorted(model.worlds)
+    # A formula without a modality does not read r, and the model then says nothing about it: the
+    # empty relation is a K frame, and the loops alone are a frame of every other system here.
+    rel = model.relations.get("alethic", set() if frame == "K" else {(w, w) for w in worlds})
+    rels = "{" + ", ".join(f"{a}->{b}" for (a, b) in sorted(rel)) + "}"
+    vals = ", ".join(f"{w}:{{{', '.join(sorted(model.valuation.get(w, ()))) or '-'}}}"
+                     for w in worlds)
+    return (f"Kripke counter-model (frame {frame}, {len(worlds)} world(s)): "
+            f"worlds={{{', '.join(map(str, worlds))}}}, r={rels}, "
+            f"valuation=[{vals}]; formula is false at world 0")
 
 
 def _battery_proof(axiom_ids: Sequence[str], methods: Sequence[str]) -> str:
@@ -695,7 +656,9 @@ def isabelle_decide_modal(
                 # its partner family to OCCUR, and every bridge has a non-alethic
                 # family, so _is_alethic_propositional already rejects such a formula —
                 # but the guard states the invariant instead of relying on it.)
-                ctex = _find_alethic_countermodel(formula, frame)
+                # Optional, so it has a limit of its own, never above the refutation's.
+                ctex = _find_alethic_countermodel(
+                    formula, frame, timeout=min(_WITNESS_TIMEOUT_MS, int(refute_timeout * 1000)))
             return ModalVerdict(status=INVALID, frame=frame, mode=mode,
                                 countermodel=ctex, prove_output=r1.output,
                                 refute_output=refute_output,

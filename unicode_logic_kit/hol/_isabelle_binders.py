@@ -16,8 +16,7 @@ text as in the source. A variable and a predicate variable of one name get two t
 import re
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
-from ..fol._symbol_names import dedupe
-from ._isabelle_words import ISABELLE_WORDS
+from ._names import ISABELLE_RESERVED, NamePool, is_isabelle_identifier, isabelle_word
 from ..fol.nodes import (
     Node, Quantifier, Cardinality, SortedCardinality, Lambda, SecondOrderQuantifier,
 )
@@ -28,13 +27,8 @@ __all__ = ["VARIABLE", "PREDICATE", "declared_names", "binder_tokens", "collect_
 VARIABLE = "variable"
 PREDICATE = "predicate"
 
-_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 _DECLARATION = re.compile(r"^\s*(?:consts|abbreviation|definition|fun|primrec|inductive)\s+"
                           r"([A-Za-z][A-Za-z0-9_']*)")
-
-#: Names the writers' own text gives a meaning to inside a binder's scope, and the words of
-#: Isabelle's syntax, which are no names at all (:data:`ISABELLE_WORDS`: ``o``, ``if``, ``THE``).
-_BUILT_IN = frozenset({"True", "False", "card"}) | ISABELLE_WORDS
 
 
 def declared_names(lines: Iterable[str]) -> FrozenSet[str]:
@@ -42,21 +36,15 @@ def declared_names(lines: Iterable[str]) -> FrozenSet[str]:
 
     These are the symbols of the theory a binder must keep clear of; they are read off the text
     the writer emits, so a symbol added to the vocabulary later is covered without being listed.
+    The names that no symbol takes (:data:`~unicode_logic_kit.hol._names.ISABELLE_RESERVED`: HOL's
+    own constants that the text prints, the words of the syntax) are no binder's either.
     """
-    names = set(_BUILT_IN)
+    names = set(ISABELLE_RESERVED)
     for line in "\n".join(lines).splitlines():      # an element may hold several lines
         match = _DECLARATION.match(line)
         if match:
             names.add(match.group(1))
     return frozenset(names)
-
-
-def _identifier(name: str) -> str:
-    """``name`` as a legal Isabelle identifier: letters, digits and underscores, a letter first."""
-    if _IDENTIFIER.match(name):
-        return name
-    safe = "".join(c if (c.isascii() and (c.isalnum() or c == "_")) else "_" for c in name)
-    return safe if safe[:1].isalpha() else "v" + safe
 
 
 def binder_tokens(binders: Iterable[Tuple[str, str]],
@@ -65,15 +53,15 @@ def binder_tokens(binders: Iterable[Tuple[str, str]],
 
     ``binders`` are ``(kind, name)`` pairs, ``kind`` being :data:`VARIABLE` or :data:`PREDICATE`;
     ``taken`` are the names of the theory (:func:`declared_names`). The token of a binder is its
-    own name (as a legal identifier) unless that is taken, by a symbol or by the token of another
+    own name (as a legal identifier, :func:`~unicode_logic_kit.hol._names.isabelle_word`, when it
+    is none as it stands) unless that is taken, by a symbol or by the token of another
     binder, in which case it is the first of ``name_2``, ``name_3``, … that is not. The order of
     ``binders`` does not matter: they are claimed in sorted order.
     """
-    used = set(taken)
-    tokens: Dict[Tuple[str, str], str] = {}
-    for kind, name in sorted(set(binders), key=lambda b: (b[1], b[0])):
-        tokens[(kind, name)] = dedupe(_identifier(name), used)
-    return tokens
+    pool = NamePool(taken)
+    return {(kind, name): pool.name(
+                (kind, name), name if is_isabelle_identifier(name) else isabelle_word(name, "v"))
+            for kind, name in sorted(set(binders), key=lambda b: (b[1], b[0]))}
 
 
 class BinderScope:
