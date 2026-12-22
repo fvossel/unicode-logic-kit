@@ -1219,6 +1219,11 @@ def prove(formula: Node, premises: Sequence[Node] = (), *,
     which backend can read it. A backend that still cannot is ``unknown`` /
     ``bound_hit`` and its detail names the nesting depth; nothing in this
     function raises ``RecursionError``.
+
+    Raises:
+        ValueError: on an unknown logic or backend, a backend that does not support the
+            logic, a backend listed twice in ``backends`` (agreement is counted over
+            different backends), and an option no backend of the chain reads.
     """
     question = _question("prove", formula, premises, logic=logic, backends=backends,
                          chain_of=default_chain, signature=signature, options=options)

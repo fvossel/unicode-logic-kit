@@ -746,6 +746,7 @@ class HetsClient:
 
     def consistency_check(self, iri: str, node: str, *,
                            reasoner: str = "darwin-non-fd",
+                           translation: Optional[str] = None,
                            time_limit: int = 10) -> List[dict]:
         """``POST /consistency-check/<iri>`` for one node; same shape as :meth:`prove`.
 
@@ -755,8 +756,10 @@ class HetsClient:
         to certify ``"Consistent"`` by exhibiting one — plain ``darwin`` and
         the broken ``eprover``/``Vampire`` reasoners in this image are not
         reliable for that (see :mod:`~unicode_logic_kit.hets.docker`'s
-        docstring on image quirks).
+        docstring on image quirks). ``translation`` names the comorphism the
+        theory is sent through, as in :meth:`prove`; ``None`` leaves the choice
+        to HETS.
         """
         return self._run_goal_endpoint(
-            "consistency-check", iri, node, reasoner=reasoner, translation=None,
+            "consistency-check", iri, node, reasoner=reasoner, translation=translation,
             time_limit=time_limit)

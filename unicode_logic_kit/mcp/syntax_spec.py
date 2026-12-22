@@ -285,11 +285,15 @@ def _dialects() -> dict:
                   "conjunction.",
         "tptp": "Annotated TPTP (fof/cnf/tff/thf). parse_formula handles ONE "
                 "formula; use a problem loader for whole files.",
-        "latex": "LaTeX math macros (\\forall, \\land, \\rightarrow, ...).",
-        "tptp_bare": "A bare TPTP formula without the fof(...) wrapper. "
-                     "Nominated only for pure-ASCII input.",
-        "prover9": "Prover9/LADR syntax (all/exists, ->, <->, &, |). "
-                   "Nominated only for pure-ASCII input.",
+        "latex": "LaTeX math macros: every command the LaTeX reader knows "
+                 "(\\forall, \\land, \\wedge, \\implies, \\neq, \\top, ...).",
+        "tptp_bare": "A bare TPTP formula without the fof(...) wrapper: a "
+                     "quantifier block ![X] / ?[X], one of =>, <=>, ~, or a "
+                     "defined word ($true, $less). Nominated only for "
+                     "pure-ASCII input.",
+        "prover9": "Prover9/LADR syntax: all/exists, ->, <-, <->, &, |, !=, "
+                   ">=, $T, $F, or a minus sign that is a negation. Nominated "
+                   "only for pure-ASCII input.",
         "unicode": "The kit's own surface syntax — the fallback, and the only "
                    "one covering every logic family the kit supports.",
     }

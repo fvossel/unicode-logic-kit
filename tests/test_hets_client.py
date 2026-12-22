@@ -117,6 +117,25 @@ def test_prove_body_is_json_serializable_and_round_trips():
     assert json.loads(json.dumps(body)) == body
 
 
+@pytest.mark.parametrize("translation, goal", [
+    ({}, {"node": "Test"}),                                      # HETS chooses the comorphism
+    ({"translation": "CASL2TPTP_FOF"}, {"node": "Test", "translation": "CASL2TPTP_FOF"}),
+])
+def test_a_consistency_check_names_the_comorphism_it_was_given(monkeypatch, translation, goal):
+    sent = {}
+
+    def record(self, endpoint, iri, node, **options):
+        sent["endpoint"] = endpoint
+        sent["body"] = HetsClient._prove_body(node, **options)
+        return []
+
+    monkeypatch.setattr(HetsClient, "_run_goal_endpoint", record)
+    assert HetsClient("http://localhost:1").consistency_check("iri", "Test", **translation) == []
+    assert sent["endpoint"] == "consistency-check"
+    asked, = sent["body"]["goals"]
+    assert {k: asked[k] for k in asked if k != "reasonerConfiguration"} == goal
+
+
 # --- goal extraction from a canned response fixture -------------------------
 
 # A real captured fragment of a /prove response (see the task's verified wire
