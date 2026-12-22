@@ -103,7 +103,7 @@ def test_a_float_needing_an_exponent_is_refused_by_name():
 
 @pytest.mark.parametrize("sort", ["int", "real"])
 def test_a_bool_is_no_numeral_and_is_refused_not_written_as_a_word(sort):
-    with pytest.raises(NotImplementedError, match="bool"):
+    with pytest.raises(ValueError, match="bool"):
         goal_text(P(Number(True)), sort)
 
 
