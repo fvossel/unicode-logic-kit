@@ -663,7 +663,7 @@ def _formula(node: Node, ctx: _Ctx) -> str:
         var = _mzn_var_name(node.variable.name)
         body = _formula(node.formula, ctx)
         count_expr = f"sum({var} in DOM)(bool2int({body}))"
-        bound = bound_at_size(node.n.value, ctx.size)
+        bound = bound_at_size(int(node.n.value), ctx.size)
         return f"({count_expr} {_COUNT_OP_TO_MZN[node.op]} {bound})"
     raise NotImplementedError(
         f"to_minizinc: {type(node).__name__} has no formula-position "

@@ -263,3 +263,18 @@ def test_a_declared_symbol_named_like_an_operator_is_not_the_operator():
 def test_the_text_of_a_kit_formula_keeps_its_uninterpreted_order():
     order = Atom("<", [Constant("a"), Constant("b")])
     assert from_z3(order.to_z3()) == order
+
+
+def test_reading_a_text_leaves_no_trace_in_later_answers(tmp_path):
+    # Z3 keeps a recursive function with its context, and lists it in every later model there. The
+    # countermodel of P(a) interprets P and a and nothing else, whatever was read before it.
+    from unicode_logic_kit.atp.protocol import run_backend
+    from unicode_logic_kit.atp.z3_input import load_smtlib
+
+    text = ("(declare-sort S 0)(declare-fun Q (S) Bool)(declare-const c S)"
+            "(define-fun-rec {f} ((n Int)) Int (ite (<= n 0) 0 ({f} (- n 1))))(assert (Q c))")
+    file = tmp_path / "text.smt2"
+    file.write_text(text.format(f="left_by_a_file"), encoding="utf-8")
+    assert parse_smtlib(text.format(f="left_by_a_text")) == load_smtlib(str(file)) == [Atom("Q", [Constant("c")])]
+    verdict = run_backend("z3", Atom("P", [Constant("a")]))
+    assert set(verdict.countermodel["assignment"]) == {"P", "a"}

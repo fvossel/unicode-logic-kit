@@ -677,7 +677,9 @@ def parse_smtlib(text: str) -> list:
     """Parse an SMT-LIB2 string and return its assertions as toolkit :class:`Node`\\ s.
 
     Uses Z3's own SMT-LIB2 parser (``z3.parse_smt2_string``) to read the assertions,
-    then converts each with :func:`from_z3`.
+    then converts each with :func:`from_z3`. The text is parsed in a Z3 context of its own:
+    a recursive function it defines (``define-fun-rec``) belongs to the context for as long as
+    that lives, and in the shared one it would turn up in the countermodels of later problems.
 
     Args:
         text: SMT-LIB2 source (``declare-fun`` / ``assert`` … ).
@@ -685,12 +687,12 @@ def parse_smtlib(text: str) -> list:
     Returns:
         A list of :class:`Node`, one per top-level ``assert``.
     """
-    return _from_assertions(z3.parse_smt2_string(text))
+    return _from_assertions(z3.parse_smt2_string(text, ctx=z3.Context()))
 
 
 def load_smtlib(path: str) -> list:
     """Read an SMT-LIB2 (``.smt2``) file and :func:`parse_smtlib` its contents."""
-    return _from_assertions(z3.parse_smt2_file(path))
+    return _from_assertions(z3.parse_smt2_file(path, ctx=z3.Context()))
 
 
 def _from_assertions(vector) -> list:

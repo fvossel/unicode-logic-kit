@@ -461,6 +461,7 @@ class _AspEncoder:
             )
         self.problem = problem
         self._parameters = frozenset(parameters)
+        assert problem.signature is not None         # inferred by FiniteDomainProblem when not given
         self.sig: Signature = problem.signature
         self._lines: List[str] = []
         self._fresh_n = 0
@@ -778,7 +779,7 @@ class _AspEncoder:
         elif isinstance(node, Count):
             count, aggregate = self._count_aggregate(node.variable, node.formula)
             op = {"ge": ">=", "le": "<=", "eq": "="}[node.op]
-            bound = bound_at_size(node.n.value, self.problem.size)
+            bound = bound_at_size(int(node.n.value), self.problem.size)
             self._rule(head, dom_lits + [aggregate, f"{count} {op} {bound}"])
         else:
             raise _EncodingError(
