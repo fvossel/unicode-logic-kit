@@ -28,6 +28,9 @@ Two checking regimes share one proof representation:
 
 Soundness design (the non-obvious parts):
 
+- Every line a rule may cite is either derived or counted as an open assumption. The one
+  line that is neither is the ``Flag`` head of an eigenvariable box: it marks the scope of
+  the eigenvariable, so it has to hold exactly that variable, and no rule may cite it.
 - The *open-assumption set* — the undischarged hypotheses in scope at a line,
   including the proof's premises — is threaded to every rule. Discharge rules
   (``→I``/``¬I``/``∨E``/``∀I``/``∃E``) are correct *relative to those
@@ -52,6 +55,7 @@ and the renderers :func:`render_fitch` / :func:`render_latex_fitch` /
 :meth:`Proof.to_html`.
 """
 
+import sys
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import Callable, Dict, List, Optional, Tuple, Union
@@ -66,13 +70,18 @@ from ..fol.nodes import (
     Always, Eventually, Next, Until,
     Historically, Once, Previous, Since,
     Obligatory, Permitted,
+    Lambda, Down, SecondOrderQuantifier,
     free_variables,
 )
+from ..fol._atom_keys import refuse_alike_agents
 from ..fol.frames import (
     FRAMES as _SHARED_FRAMES, UnsupportedFrameCondition,
     resolve_frame, unguarded_frame_axiom,
 )
-from ..fol._msfl_nodes import _rename, _fresh_binder_name, key_text, subst_slash_set
+from ..fol._msfl_nodes import (
+    _latex_escape, _rename, _fresh_binder_name, key_text, subst_slash_set,
+)
+from .._deadline import DeadlineReached
 from ._html import esc_html, html_page
 
 
@@ -356,7 +365,8 @@ def flag(number: int, var: "Variable") -> Line:
     """Build a boxed-variable head line (rule ``"Flag"``) for a ∀I subproof.
 
     The line's formula is the eigenvariable itself; it is a scope marker, not a
-    logical hypothesis. Pair it with ``Subproof(assumption=flag(n, e), …, flag=e)``.
+    logical hypothesis: the checker accepts no other content for it, and no rule may
+    cite the line. Pair it with ``Subproof(assumption=flag(n, e), …, flag=e)``.
     """
     return Line(number, var, Justification("Flag"))
 
@@ -474,6 +484,14 @@ def _index(proof: "Proof"):
                     # An 'Assume' head IS a hypothesis even when a flag is also set
                     # (∃E assumes φ(e) and flags e).
                     is_flag = a.justification.rule == "Flag"
+                    if is_flag and not (isinstance(st.flag, Variable)
+                                        and a.formula == st.flag):
+                        # A flag line is not counted as an open assumption, so anything
+                        # but the bare variable would be a hypothesis nobody discharges.
+                        raise _IndexError(a.number,
+                            "a 'Flag' head is a scope marker, not a hypothesis: its line "
+                            "must hold exactly the eigenvariable the subproof flags "
+                            "(flag(n, e) together with flag=e)")
                     role = "flag" if is_flag else "assume"
                     add(_Rec(a.number, _canon_q(a.formula), a.justification, inner, role))
                     sp_nums.append(a.number)
@@ -548,6 +566,9 @@ def _resolve(tok, citing: _Rec, lines, subs_by_span):
                           f"(it lies inside a closed subproof)")
         if rec.pos >= citing.pos:
             return None, f"line {tok} is not above line {citing.number}"
+        if rec.role == "flag":
+            return None, (f"cites line {tok}, the boxed-variable head of a subproof, "
+                          f"which states no formula")
         return _Ref("line", formula=rec.formula), None
 
     if isinstance(tok, tuple) and len(tok) == 2:
@@ -875,6 +896,25 @@ def _subst_var_inner(t: Node, var: Variable, repl: Node, fv: set) -> Node:
     return t.map_children(lambda c: _subst_var_inner(c, var, repl, fv))
 
 
+def _alpha_form(formula: Node) -> Node:
+    """``formula`` with its bound object variables in the kit's canonical spelling.
+
+    Two formulas have the same form iff they differ only in the names of bound variables.
+    An instance ``φ[x:=t]`` is defined up to exactly that: :func:`_subst_var` has to rename
+    an inner binder that would capture ``t``, and the name it mints is no part of the rule.
+    So a checker compares a stated instance with a computed one through this form.
+    """
+    from ..eval.canonical import _alpha_normalize
+    return _alpha_normalize(formula)
+
+
+def _alpha_equal(a: Node, b: Node) -> bool:
+    """True iff ``a`` and ``b`` are one formula up to the names of bound variables."""
+    if a is None or b is None:
+        return False
+    return a == b or _alpha_form(a) == _alpha_form(b)
+
+
 def _not_free_in_assumptions(e: Variable, oa: List[Node]) -> Optional[str]:
     """Return an error string if eigenvariable ``e`` is free in any open assumption."""
     for g in oa:
@@ -898,7 +938,7 @@ def _r_forall_e(concl, refs, extra, oa):
     if len(extra) != 1 or not _is_term(extra[0]):
         return "∀E needs the instantiation term in justification extra"
     t = extra[0]
-    if concl != _subst_var(src.formula, src.variable, t):
+    if not _alpha_equal(concl, _subst_var(src.formula, src.variable, t)):
         return "∀E: the conclusion must be φ[x:=t] for the cited ∀x φ and term t"
     return None
 
@@ -925,7 +965,7 @@ def _r_forall_i(concl, refs, extra, oa):
         # unsoundly licensing e.g. ⊢ ∀x P(x) from a box assuming P(e).
         return ("∀I: the subproof must be a pure eigenvariable box (a Flag head), "
                 "not one that discharges a hypothesis")
-    if s.conclusion != _subst_var(concl.formula, concl.variable, e):
+    if not _alpha_equal(s.conclusion, _subst_var(concl.formula, concl.variable, e)):
         return "∀I: the subproof must derive the body φ with the eigenvariable, φ(e)"
     err = _not_free_in_assumptions(e, oa)
     if err:
@@ -944,7 +984,7 @@ def _r_exists_i(concl, refs, extra, oa):
     if len(extra) != 1 or not _is_term(extra[0]):
         return "∃I needs the witness term in justification extra"
     t = extra[0]
-    if refs[0].formula != _subst_var(concl.formula, concl.variable, t):
+    if not _alpha_equal(refs[0].formula, _subst_var(concl.formula, concl.variable, t)):
         return "∃I: the cited line must be φ[x:=t] for the concluded ∃x φ and term t"
     return None
 
@@ -966,7 +1006,7 @@ def _r_exists_e(concl, refs, extra, oa):
     if not isinstance(e, Variable):
         return "∃E: the subproof must flag an eigenvariable"
     expected_assumption = _subst_var(ex.formula.formula, ex.formula.variable, e)
-    if s.assumption != expected_assumption:
+    if not _alpha_equal(s.assumption, expected_assumption):
         return "∃E: the subproof must assume φ[x:=e] (the body with the eigenvariable)"
     if s.conclusion != concl:
         return "∃E: the subproof's last line must be the rule's conclusion"
@@ -1074,9 +1114,40 @@ def verify_proof(proof: "Proof", logic: Optional[str] = None) -> ProofResult:
     (``"K"`` / ``"T"`` / ``"S4"`` / ``"S5"``) is certified against the standard
     translation to FOL plus the frame axioms, decided by Z3. The returned result
     names the certified sequent (premises ⊢ conclusion) and, on failure, the first
-    offending line and the reason.
+    offending line and the reason. A step the checker cannot certify — a formula the
+    oracle of its rule or logic does not read, or one nested deeper than the
+    interpreter's recursion limit — is a failure with that reason, not an exception.
     """
     logic = (logic or proof.logic or "fol").strip()
+    try:
+        return _verify_proof(proof, logic)
+    except RecursionError:
+        return ProofResult(
+            False, tuple(p.formula for p in proof.premises if isinstance(p, Line)),
+            _conclusion_of(proof), None,
+            "the proof holds a formula nested deeper than the interpreter's recursion "
+            f"limit ({sys.getrecursionlimit()}) lets the checker read: nothing was "
+            "certified", logic)
+
+
+def _certify(check: Callable, *args) -> Optional[str]:
+    """Run one step's rule function; its error, or the refusal of the oracle it asked.
+
+    A rule that asks an oracle (``=E`` asks Z3, the many-valued and the modal regimes ask
+    their decision procedures) meets formulas the oracle does not read. That is a step
+    nobody certified, so it becomes an error of the line. A limit that was reached
+    (recursion, time) is not about the step and passes through.
+    """
+    try:
+        return check(*args)
+    except (RecursionError, TimeoutError, DeadlineReached):
+        raise
+    except Exception as exc:  # noqa: BLE001 - whatever the oracle raises, the step stays uncertified
+        return f"the step cannot be certified: {exc}"
+
+
+def _verify_proof(proof: "Proof", logic: str) -> ProofResult:
+    """The body of :func:`verify_proof` (which turns a ``RecursionError`` into a result)."""
     # Filter to Line premises so a malformed premise is reported by _index (below)
     # rather than crashing here on a missing .formula.
     premise_formulas = tuple(_canon_q(p.formula) for p in proof.premises if isinstance(p, Line))
@@ -1104,8 +1175,8 @@ def verify_proof(proof: "Proof", logic: Optional[str] = None) -> ProofResult:
     for rec in order:
         # Premises / assumptions / flags are free; only sanity-check their tags.
         if rec.role in ("premise", "assume", "flag"):
-            expected = {"premise": "Premise", "assume": "Assume", "flag": "Assume"}[rec.role]
-            if rec.just.rule not in (expected, "Flag"):
+            expected = {"premise": "Premise", "assume": "Assume", "flag": "Flag"}[rec.role]
+            if rec.just.rule != expected:
                 return ProofResult(False, premise_formulas, conclusion, rec.number,
                                    f"line {rec.number} should be justified "
                                    f"'{expected}', not {rec.just.rule!r}", logic)
@@ -1136,15 +1207,12 @@ def verify_proof(proof: "Proof", logic: Optional[str] = None) -> ProofResult:
                 return ProofResult(False, premise_formulas, conclusion, rec.number,
                                    f"line {rec.number}: unknown rule "
                                    f"{rec.just.rule!r} for logic {logic!r}", logic)
-            err = fn(rec.formula, refs, rec.just.extra, oa)
-            if err is not None:
-                return ProofResult(False, premise_formulas, conclusion, rec.number,
-                                   f"line {rec.number}: {err}", logic)
+            err = _certify(fn, rec.formula, refs, rec.just.extra, oa)
         else:
-            ok, reason = semantic_checker(oa, rec.formula)
-            if not ok:
-                return ProofResult(False, premise_formulas, conclusion, rec.number,
-                                   f"line {rec.number}: {reason}", logic)
+            err = _certify(lambda: semantic_checker(oa, rec.formula)[1])
+        if err is not None:
+            return ProofResult(False, premise_formulas, conclusion, rec.number,
+                               f"line {rec.number}: {err}", logic)
 
     return ProofResult(True, premise_formulas, conclusion, None, None, logic)
 
@@ -1163,8 +1231,11 @@ def check_proof(proof: "Proof", logic: Optional[str] = None) -> bool:
 # ---------------------------------------------------------------------------
 
 def _has_quantifier(node: Node) -> bool:
-    """Return True iff a (first- or second-order) quantifier occurs anywhere in ``node``."""
-    return any(isinstance(n, (Quantifier, SortedQuantifier)) for n in node.walk())
+    """Return True iff a binder occurs anywhere in ``node``: a first- or second-order
+    quantifier, a counting quantifier, a cardinality term, a slashed existential, a λ or
+    the hybrid ``↓``."""
+    return any(isinstance(n, (*_VAR_BINDERS, SecondOrderQuantifier, Lambda, Down))
+               for n in node.walk())
 
 
 _MANYVALUED_LOGICS = {"k3": "K3", "lp": "LP"}
@@ -1188,9 +1259,7 @@ def _make_manyvalued_checker(canonical: str):
                         f"fragment, but a quantifier is present")
         try:
             ok = entails(list(oa), formula, logic=canonical)
-        except NotImplementedError as e:
-            return False, f"{canonical}: {e}"
-        except ValueError as e:
+        except (NotImplementedError, ValueError, TypeError) as e:
             return False, f"{canonical}: {e}"
         if not ok:
             return (False, f"the line is not a {canonical} consequence of its "
@@ -1286,6 +1355,14 @@ def _make_modal_checker(alethic_system: str):
 
     def check(oa: List[Node], formula: Node):
         nodes = [formula, *oa]
+        # The line and its open assumptions are ONE obligation, so two symbols that share a
+        # name are looked for in all of them together. Two agents printed alike would get
+        # one accessibility relation, below and in the translation, which sees one formula
+        # at a time.
+        try:
+            refuse_alike_agents(nodes, "standard_translation")
+        except NotImplementedError as e:
+            return False, f"modal: {e}"
         frames, unsupported = _collect_modal_frames(nodes, alethic_system)
         if unsupported:
             return False, f"modal checking does not support {unsupported}"
@@ -1337,6 +1414,8 @@ def _make_modal_checker(alethic_system: str):
                       if antecedents else st_concl)
         try:
             valid = is_valid(obligation)
+        except (RecursionError, TimeoutError, DeadlineReached):
+            raise
         except Exception as e:  # noqa: BLE001 — never crash on a Z3 backend error
             return False, f"modal certification could not be decided ({e})"
         if valid:
@@ -1390,28 +1469,28 @@ def _just_text(just: "Justification") -> str:
 def _visual_rows(proof: "Proof") -> List[dict]:
     """Flatten the proof into ordered render rows (line rows and Fitch-bar rows).
 
-    A ``line`` row carries its number, nesting depth, formula, and justification
-    text; a ``bar`` row carries the depth at which the horizontal Fitch rule sits
-    (under the premises, and under each subproof's assumption).
+    A ``line`` row carries its number, nesting depth, formula, justification and the
+    justification's text; a ``bar`` row carries the depth at which the horizontal Fitch
+    rule sits (under the premises, and under each subproof's assumption).
     """
     rows: List[dict] = []
+
+    def line_row(ln: Line, depth: int) -> dict:
+        return {"kind": "line", "number": ln.number, "depth": depth,
+                "formula": ln.formula, "justification": ln.justification,
+                "just": _just_text(ln.justification)}
+
     for pl in proof.premises:
-        rows.append({"kind": "line", "number": pl.number, "depth": 0,
-                     "formula": pl.formula, "just": _just_text(pl.justification)})
+        rows.append(line_row(pl, 0))
     if proof.premises and proof.steps:
         rows.append({"kind": "bar", "depth": 0})
 
     def walk(steps, depth):
         for st in steps:
             if isinstance(st, Line):
-                rows.append({"kind": "line", "number": st.number, "depth": depth,
-                             "formula": st.formula,
-                             "just": _just_text(st.justification)})
+                rows.append(line_row(st, depth))
             elif isinstance(st, Subproof) and st.assumption is not None:
-                a = st.assumption
-                rows.append({"kind": "line", "number": a.number, "depth": depth + 1,
-                             "formula": a.formula,
-                             "just": _just_text(a.justification)})
+                rows.append(line_row(st.assumption, depth + 1))
                 rows.append({"kind": "bar", "depth": depth + 1})
                 walk(st.body, depth + 1)
 
@@ -1464,15 +1543,25 @@ def render_fitch(proof: "Proof", ascii: bool = False) -> str:
 _RULE_GLYPH_LATEX = {
     "∧": r"\land", "∨": r"\lor", "→": r"\rightarrow",
     "↔": r"\leftrightarrow", "¬": r"\lnot", "⊕": r"\oplus",
-    "∀": r"\forall", "∃": r"\exists", "⊥": r"\bot",
+    "∀": r"\forall", "∃": r"\exists", "⊥": r"\bot", "⊤": r"\top",
     "–": "--",
 }
 
 
-def _latex_just(text: str) -> str:
-    """Render a justification string for LaTeX, mapping operator glyphs to macros."""
+def _latex_just(just: "Justification") -> str:
+    """Render a justification for LaTeX: ``\\text{rule cites [terms]}``.
+
+    The rule tag and the citations are text, with the operator glyphs mapped to macros; a
+    term is written by the term renderer of the formula column, in math mode, so a name
+    that needs an escape (``new_york``) gets the same one in both columns.
+    """
+    text = _latex_escape(_just_text(replace(just, extra=())))
     for glyph, macro in _RULE_GLYPH_LATEX.items():
         text = text.replace(glyph, f"${macro}$")
+    if just.extra:
+        terms = ", ".join(f"${e.to_latex()}$" if isinstance(e, Node) else _latex_escape(str(e))
+                          for e in just.extra)
+        text += f" [{terms}]"
     return r"\text{" + text + "}"
 
 
@@ -1491,7 +1580,7 @@ def render_latex_fitch(proof: "Proof") -> str:
         if r["kind"] == "line":
             bars = r"\mid " * r["depth"]
             out.append(f"{r['number']} & {bars}{r['formula'].to_latex()} & "
-                       f"{_latex_just(r['just'])} \\\\")
+                       f"{_latex_just(r['justification'])} \\\\")
         else:
             out.append(r"\cline{2-2}")
     out.append(r"\end{array}")

@@ -53,7 +53,7 @@ from ..fol._truth_constants import (
 from ..semantics._modal_reject import reject_equality_in
 from .sequent import (
     Sequent, Derivation, SequentResult, sequent, derive, axiom,
-    _ms_eq, _seq_eq, _candidates, _two_match, _canon_derivation, _eigenvar_not_free,
+    _ms, _ms_eq, _seq_eq, _candidates, _two_match, _checked, _eigenvar_not_free,
 )
 from .fitch import _subst_var, _q_kind, _is_term
 from .._deadline import time_limited
@@ -81,7 +81,7 @@ def _r_axiom(concl, prems, extra):
         return "an LJ axiom has exactly one succedent formula"
     if is_true_constant(concl.succedent[0]):
         return None                                     # Γ ⊢ $true
-    if concl.succedent[0] not in concl.antecedent:
+    if not set(_ms(concl.succedent)) & set(_ms(concl.antecedent)):
         return "Ax: the succedent formula must occur in the antecedent"
     return None
 
@@ -353,8 +353,6 @@ def _multi_succedent(deriv: "Derivation") -> Optional["Sequent"]:
 
 def _verify(deriv: "Derivation"):
     """Recursive worker: return ``(rule, error)`` or ``(None, None)`` on success."""
-    if not isinstance(deriv, Derivation):
-        return ("?", f"expected a Derivation, got {type(deriv).__name__}")
     for child in deriv.premises:
         rule, err = _verify(child)
         if err is not None:
@@ -376,26 +374,23 @@ def verify_lj_proof(derivation: "Derivation") -> SequentResult:
     failure, the first offending rule and reason.
 
     Malformed input (``None``, a bare :class:`~unicode_logic_kit.fol.nodes.Node`, a bare
-    :class:`Sequent` not wrapped in a :class:`Derivation`, …) is reported the same clean
-    way as :func:`~unicode_logic_kit.atp.sequent.verify_sequent_proof` does: ``ok=False``
+    :class:`Sequent` not wrapped in a :class:`Derivation`, …), at the root or in the place
+    of a premise, is reported the same clean way as
+    :func:`~unicode_logic_kit.atp.sequent.verify_sequent_proof` does: ``ok=False``
     with ``error_rule="?"`` and an ``error`` saying what type was expected — never a raw
     ``AttributeError`` from probing a ``.conclusion`` that is not there.
     """
-    if isinstance(derivation, Derivation):
-        derivation = _canon_derivation(derivation)
-        bad = _multi_succedent(derivation)
+    def check(tree: "Derivation") -> SequentResult:
+        bad = _multi_succedent(tree)
         if bad is not None:
             return SequentResult(
-                False, derivation.conclusion,
+                False, tree.conclusion,
                 "LJ", "intuitionistic (LJ) sequents have at most one succedent formula; "
                       f"found {len(bad.succedent)} in '{bad}'")
-    # Non-Derivation input (None, a bare Node, a bare Sequent, ...) skips the
-    # multi-succedent probe above (it needs a real Derivation tree) and falls through
-    # to _verify, whose own isinstance check reports the same clean "expected a
-    # Derivation" shape that atp.sequent._verify uses -- never an AttributeError.
-    err_rule, err = _verify(derivation)
-    end = derivation.conclusion if isinstance(derivation, Derivation) else None
-    return SequentResult(err is None, end, err_rule, err)
+        err_rule, err = _verify(tree)
+        return SequentResult(err is None, tree.conclusion, err_rule, err)
+
+    return _checked(derivation, check)
 
 
 def check_lj_proof(derivation: "Derivation") -> bool:

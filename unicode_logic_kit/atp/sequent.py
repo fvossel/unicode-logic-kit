@@ -23,12 +23,22 @@ Design notes:
   between a rule's premises and conclusion; weakening and contraction are explicit
   structural rules. Contexts are compared as **multisets** (formula order does not
   matter; multiplicity does).
+- **Formulas are compared up to the names of bound variables**, object and predicate
+  variables alike. An instance ``A[x:=t]`` is defined only up to such a renaming, so a
+  derivation may write it with any bound name that keeps it the same formula.
 - **Eigenvariable conditions.** ``∀R`` / ``∃L`` carry an object eigenvariable that
   must not occur free in the lower sequent; ``∀²R`` / ``∃²L`` carry a *predicate*
-  eigenvariable with the analogous condition. Both are enforced.
+  eigenvariable with the analogous condition. Both are enforced. A predicate
+  eigenvariable stands for an arbitrary relation, so a symbol with a fixed meaning
+  (``$true``, ``$false``, ``=``, ``≠``, an order relation) is refused as one.
 - **Comprehension.** ``∀²L`` / ``∃²R`` instantiate the bound predicate variable
   ``X`` with a comprehension term ``λx̄.ψ`` (arity = ``X``'s arity), replacing each
   ``X(t̄)`` by ``ψ[x̄ := t̄]`` via a fresh, capture-avoiding predicate substitution.
+- **A predicate in argument position** (``Positive(X)``, a
+  :class:`~unicode_logic_kit.fol._ho_nodes.PredicateTerm`) is an occurrence of ``X`` like
+  any other: it is seen by the freshness condition and renamed with ``X``. Only a
+  comprehension that is itself a name (``λx.Q(x)``) can replace it; any other one is
+  refused there, because the slot holds a name and not a formula.
 
 Public API: :class:`Sequent`, :class:`Derivation`, :class:`SequentResult`, the
 helpers :func:`sequent`, :func:`derive`, :func:`axiom`, the comprehension wrapper
@@ -37,6 +47,7 @@ helpers :func:`sequent`, :func:`derive`, :func:`axiom`, the comprehension wrappe
 :meth:`Derivation.to_html`.
 """
 
+import sys
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
@@ -44,12 +55,14 @@ from typing import Callable, Dict, List, Optional, Tuple
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Variable,
-    SortedQuantifier, SecondOrderQuantifier, SlashedExists,
+    SortedQuantifier, SortedConstant, SortedCount, SortedCardinality,
+    SecondOrderQuantifier, SlashedExists,
 )
+from ..fol._ho_nodes import PredicateTerm
 from ..fol._identifiers import fresh_variables, variable_names
 from ..fol._msfl_nodes import _rename, _fresh_name, _names_in
-from ..fol._truth_constants import is_true_constant, is_false_constant
-from .fitch import _subst_var, _free_vars, _is_term, _q_kind, _VAR_BINDERS
+from ..fol._truth_constants import is_true_constant, is_false_constant, truth_value
+from .fitch import _alpha_form, _subst_var, _free_vars, _is_term, _q_kind, _VAR_BINDERS
 from ._html import esc_html, html_page
 
 
@@ -247,14 +260,26 @@ def axiom(conclusion: Sequent) -> Derivation:
 # Multiset helpers
 # ---------------------------------------------------------------------------
 
+def _formula_key(formula: Node) -> Node:
+    """What two formulas share iff they differ only in the names of bound variables.
+
+    Every comparison of a rule goes through this key: the instance ``A[x:=t]`` a rule asks
+    for is defined up to such a renaming, and the name the checker's own substitution
+    mints for a binder that would capture ``t`` is no part of the rule.
+    """
+    return _alpha_form(_canonical_pred_binders(formula))
+
+
 def _ms(formulas: Tuple[Node, ...]) -> Counter:
-    """Return the multiset (Counter) of a tuple of formulas."""
-    return Counter(formulas)
+    """Return the multiset (Counter) of a tuple of formulas, up to bound names."""
+    return Counter(_formula_key(f) for f in formulas)
 
 
 def _ms_eq(a: Tuple[Node, ...], b: Tuple[Node, ...]) -> bool:
-    """Return True iff two formula tuples are equal as multisets."""
-    return _ms(a) == _ms(b)
+    """Return True iff two formula tuples are equal as multisets, up to bound names."""
+    if len(a) != len(b):
+        return False
+    return Counter(a) == Counter(b) or _ms(a) == _ms(b)
 
 
 def _seq_eq(s: Sequent, antecedent: Tuple[Node, ...], succedent: Tuple[Node, ...]) -> bool:
@@ -301,8 +326,7 @@ def _r_axiom(concl, prems, extra):
     """
     if prems:
         return "Ax takes no premises"
-    shared = set(concl.antecedent) & set(concl.succedent)
-    if shared:
+    if set(_ms(concl.antecedent)) & set(_ms(concl.succedent)):
         return None
     if any(is_true_constant(f) for f in concl.succedent):
         return None
@@ -625,35 +649,81 @@ def _so_kind(node: Node) -> Optional[str]:
     return None
 
 
-def _free_pred_vars(node: Node, bound: frozenset = frozenset()) -> set:
-    """Return predicate names applied free in ``node`` (not bound by an enclosing ∀²/∃²).
+def _pred_name_at(node: Node) -> Optional[str]:
+    """The predicate name that ``node`` itself is an occurrence of, or None.
 
-    ``=`` / ``≠`` are excluded (built-in identity, never a predicate variable). Used
-    for the second-order eigenvariable freshness condition.
+    A predicate occurs as the head of an atom and, one level up, as an ARGUMENT
+    (``Positive(X)``). ``=`` / ``≠`` are no names (built-in identity, never a predicate
+    variable; :func:`_fixed_meaning` keeps them from being bound or used as one). The one
+    place that says where a predicate variable can stand: collecting, renaming and
+    substituting all ask it.
+    """
+    if isinstance(node, Atom) and node.predicate not in ("=", "≠"):
+        return node.predicate
+    if isinstance(node, PredicateTerm):
+        return node.name
+    return None
+
+
+def _sorts_at(node: Node) -> set:
+    """The sort names ``node`` itself mentions."""
+    if isinstance(node, (SortedQuantifier, SortedConstant, SortedCount, SortedCardinality)):
+        return {node.sort}
+    return set()
+
+
+def _free_pred_vars(node: Node, bound: frozenset = frozenset()) -> set:
+    """Return the predicate names free in ``node`` (not bound by an enclosing ∀²/∃²).
+
+    Every position counts, head or argument (:func:`_pred_name_at`), and so does a sort:
+    a sort is the unary predicate of its name wherever the kit gives it a first-order
+    reading. Used for the second-order eigenvariable freshness condition.
     """
     if isinstance(node, SecondOrderQuantifier):
         return _free_pred_vars(node.formula, bound | {node.predicate})
-    result: set = set()
-    if isinstance(node, Atom):
-        if node.predicate not in ("=", "≠") and node.predicate not in bound:
-            result.add(node.predicate)
+    result: set = _sorts_at(node)
+    name = _pred_name_at(node)
+    if name is not None and name not in bound:
+        result.add(name)
     for child in node._child_nodes():
         result |= _free_pred_vars(child, bound)
     return result
 
 
 def _all_pred_names(node: Node) -> set:
-    """Return every predicate name occurring in ``node`` (applied or as an ∀²/∃² binder).
+    """Return every predicate name occurring in ``node``, bound ones included.
 
-    Includes bound predicate names (needed for freshness), excludes ``=`` / ``≠``.
+    Head and argument occurrences, ∀²/∃² binders and sorts; excludes ``=`` / ``≠``. A
+    fresh name is minted against this set.
     """
     names: set = set()
     for n in node.walk():
-        if isinstance(n, Atom) and n.predicate not in ("=", "≠"):
-            names.add(n.predicate)
-        elif isinstance(n, SecondOrderQuantifier):
-            names.add(n.predicate)
+        names |= _sorts_at(n)
+        name = n.predicate if isinstance(n, SecondOrderQuantifier) else _pred_name_at(n)
+        if name is not None:
+            names.add(name)
     return names
+
+
+def _canonical_pred_binders(node: Node) -> Node:
+    """``node`` with its ∀²/∃² binders renamed to ``X_0``, ``X_1``, … in the order they occur.
+
+    The names avoid every free predicate name of ``node``, so two formulas get the same
+    result iff they differ only in the names of their bound predicate variables.
+    """
+    if not any(isinstance(n, SecondOrderQuantifier) for n in node.walk()):
+        return node
+    taken = _free_pred_vars(node)
+
+    def rewrite(n: Node) -> Node:
+        if isinstance(n, SecondOrderQuantifier):
+            fresh = _fresh_pred_name("X", taken)
+            taken.add(fresh)
+            return SecondOrderQuantifier(n.type, fresh, n.arity,
+                                         rewrite(_rename_pred(n.formula, n.predicate, fresh)))
+        return n.map_children(rewrite)
+
+    return rewrite(node)
 
 
 def _fresh_pred_name(base: str, avoid: set) -> str:
@@ -679,7 +749,8 @@ def _rename_pred(node: Node, x_name: str, y_name: str) -> Node:
     Capture-avoiding in BOTH directions: it stops at an inner ∀²/∃² that rebinds the
     SOURCE ``x_name`` (shadowing), and α-renames an inner ∀²/∃² that binds the
     TARGET ``y_name`` to a fresh predicate name first, so the introduced ``Y(…)``
-    atoms are never captured by an inner binder of the same name. Used for the
+    atoms are never captured by an inner binder of the same name. An occurrence in
+    argument position is renamed like one at the head of an atom. Used for the
     predicate-eigenvariable instantiation A[X:=Y] of ∀²R / ∃²L.
     """
     if isinstance(node, SecondOrderQuantifier):
@@ -694,8 +765,10 @@ def _rename_pred(node: Node, x_name: str, y_name: str) -> Node:
                                          _rename_pred(renamed_body, x_name, y_name))
         return SecondOrderQuantifier(node.type, node.predicate, node.arity,
                                      _rename_pred(node.formula, x_name, y_name))
-    if isinstance(node, Atom) and node.predicate == x_name and x_name not in ("=", "≠"):
-        return Atom(y_name, node.args)
+    if _pred_name_at(node) == x_name:
+        if isinstance(node, PredicateTerm):
+            return PredicateTerm(y_name)
+        node = Atom(y_name, node.args)      # the arguments may hold x_name as well
     return node.map_children(lambda c: _rename_pred(c, x_name, y_name))
 
 
@@ -733,24 +806,43 @@ def _subst_pred(node: Node, x_name: str, params: Tuple[Variable, ...], psi: Node
     ∀²/∃² that rebinds ``X``; α-renames an object binder of ``A`` that would capture
     a free OBJECT variable of ``ψ``, and an inner ∀²/∃² binder of ``A`` that would
     capture a free PREDICATE variable of ``ψ``. Raises ValueError on an application
-    of ``X`` whose arity differs from ``len(params)``.
+    of ``X`` whose arity differs from ``len(params)``, and on ``X`` in argument position
+    unless the comprehension is a predicate name (``λx̄.Q(x̄)``), which is what the slot
+    can hold.
     """
     psi_fv = _free_vars(psi) - set(params)
     psi_pred_fv = _free_pred_vars(psi)
     return _subst_pred_inner(node, x_name, params, psi, psi_fv, psi_pred_fv)
 
 
+def _comprehension_name(params: Tuple[Variable, ...], psi: Node) -> Optional[str]:
+    """``Q`` when ``λx̄.ψ`` is ``λx̄.Q(x̄)`` for a predicate name ``Q``, else None."""
+    if (isinstance(psi, Atom) and tuple(psi.args) == tuple(params)
+            and len(set(params)) == len(params) and not _fixed_meaning(psi.predicate)):
+        return psi.predicate
+    return None
+
+
 def _subst_pred_inner(node, x_name, params, psi, psi_fv, psi_pred_fv):
     """Recursive worker for :func:`_subst_pred`."""
     if isinstance(node, SecondOrderQuantifier) and node.predicate == x_name:
         return node  # inner binder shadows X
-    if isinstance(node, Atom) and node.predicate == x_name and x_name not in ("=", "≠"):
+    if _pred_name_at(node) == x_name:
+        if isinstance(node, PredicateTerm):
+            name = _comprehension_name(params, psi)
+            if name is None:
+                raise ValueError(
+                    f"{x_name} stands in argument position, where only a predicate name "
+                    f"can replace it, and the comprehension is not of the form λx̄.Q(x̄)")
+            return PredicateTerm(name)
         if len(node.args) != len(params):
             raise ValueError(
                 f"comprehension arity {len(params)} does not match an application "
                 f"of {x_name} at arity {len(node.args)}"
             )
-        return _subst_simultaneous(psi, params, node.args)
+        args = tuple(_subst_pred_inner(a, x_name, params, psi, psi_fv, psi_pred_fv)
+                     for a in node.args)
+        return _subst_simultaneous(psi, params, args)
     if isinstance(node, _VAR_BINDERS):
         y = node.variable
         body = node.formula
@@ -797,9 +889,63 @@ def _pred_eigenvar_not_free(y_name: str, seq: Sequent) -> Optional[str]:
     return None
 
 
+#: Predicate names with a meaning of their own: identity and the order relations.
+_BUILT_IN_PREDICATES = frozenset(Atom.INFIX_PREDS_P9)
+
+
+def _fixed_meaning(name: str) -> bool:
+    """True iff ``name`` is a symbol whose meaning is fixed, so no arbitrary relation.
+
+    The truth constants, identity and its negation, the order relations, and every
+    ``$``-word (TPTP reserves those for its defined symbols).
+    """
+    return (name in _BUILT_IN_PREDICATES or name.startswith("$")
+            or truth_value(Atom(name, ())) is not None)
+
+
+def _bound_name_error(principal: SecondOrderQuantifier) -> Optional[str]:
+    """Return an error if the ``X`` of ``∀X A`` / ``∃X A`` cannot be read as a variable of ``A``."""
+    name = principal.predicate
+    if _fixed_meaning(name):
+        return f"{name} has a fixed meaning and is no predicate variable"
+    if any(name in _sorts_at(n) for n in principal.formula.walk()):
+        return (f"the bound predicate variable {name} is also the name of a sort in "
+                f"{principal.formula.to_unicode_str()}; rename one of the two")
+    return None
+
+
+def _pred_eigenvar_error(y_name: str, seq: Sequent) -> Optional[str]:
+    """Return an error if ``y_name`` is no predicate eigenvariable for the lower sequent."""
+    if _fixed_meaning(y_name):
+        return (f"{y_name} has a fixed meaning, so it cannot be the predicate "
+                "eigenvariable, which stands for an arbitrary relation")
+    return _pred_eigenvar_not_free(y_name, seq)
+
+
 # ---------------------------------------------------------------------------
 # Rule checkers — second-order quantifiers
 # ---------------------------------------------------------------------------
+
+def _comprehension_step(formulas, kind, comp, matches, shape):
+    """The shared body of ∀²L / ∃²R: some ``∀X A`` / ``∃X A`` in ``formulas`` instantiates.
+
+    ``matches(rest, inst)`` says whether the premise is the one the rule asks for. When no
+    principal fits, the reason names what kept a principal from being instantiated.
+    """
+    reason = None
+    for principal, rest in _candidates(formulas, lambda f: _so_kind(f) == kind):
+        reason = _bound_name_error(principal)
+        if reason is not None or comp.arity != principal.arity:
+            continue
+        try:
+            inst = _subst_pred(principal.formula, principal.predicate, comp.params, comp.body)
+        except ValueError as exc:
+            reason = str(exc)
+            continue
+        if matches(rest, inst):
+            return None
+    return shape if reason is None else f"{shape}: {reason}"
+
 
 def _r_so_forall_l(concl, prems, extra):
     """∀²L: from ``Γ, A[X:=λx̄.ψ] ⊢ Δ`` infer ``Γ, ∀X A ⊢ Δ`` (Comprehension in extra)."""
@@ -807,17 +953,10 @@ def _r_so_forall_l(concl, prems, extra):
         return "∀²L has one premise"
     if len(extra) != 1 or not isinstance(extra[0], Comprehension):
         return "∀²L needs a Comprehension λx̄.ψ in extra"
-    comp = extra[0]
-    for principal, rest in _candidates(concl.antecedent, lambda f: _so_kind(f) == "∀"):
-        if comp.arity != principal.arity:
-            continue
-        try:
-            inst = _subst_pred(principal.formula, principal.predicate, comp.params, comp.body)
-        except ValueError:
-            continue
-        if _seq_eq(prems[0], rest + (inst,), concl.succedent):
-            return None
-    return "needs ∀X A on the left and premise Γ, A[X:=λx̄.ψ] ⊢ Δ (arity must match)"
+    return _comprehension_step(
+        concl.antecedent, "∀", extra[0],
+        lambda rest, inst: _seq_eq(prems[0], rest + (inst,), concl.succedent),
+        "needs ∀X A on the left and premise Γ, A[X:=λx̄.ψ] ⊢ Δ (arity must match)")
 
 
 def _r_so_exists_r(concl, prems, extra):
@@ -826,17 +965,10 @@ def _r_so_exists_r(concl, prems, extra):
         return "∃²R has one premise"
     if len(extra) != 1 or not isinstance(extra[0], Comprehension):
         return "∃²R needs a Comprehension λx̄.ψ in extra"
-    comp = extra[0]
-    for principal, rest in _candidates(concl.succedent, lambda f: _so_kind(f) == "∃"):
-        if comp.arity != principal.arity:
-            continue
-        try:
-            inst = _subst_pred(principal.formula, principal.predicate, comp.params, comp.body)
-        except ValueError:
-            continue
-        if _seq_eq(prems[0], concl.antecedent, rest + (inst,)):
-            return None
-    return "needs ∃X A on the right and premise Γ ⊢ Δ, A[X:=λx̄.ψ] (arity must match)"
+    return _comprehension_step(
+        concl.succedent, "∃", extra[0],
+        lambda rest, inst: _seq_eq(prems[0], concl.antecedent, rest + (inst,)),
+        "needs ∃X A on the right and premise Γ ⊢ Δ, A[X:=λx̄.ψ] (arity must match)")
 
 
 def _r_so_forall_r(concl, prems, extra):
@@ -849,8 +981,7 @@ def _r_so_forall_r(concl, prems, extra):
     for principal, rest in _candidates(concl.succedent, lambda f: _so_kind(f) == "∀"):
         inst = _rename_pred(principal.formula, principal.predicate, y_name)
         if _seq_eq(prems[0], concl.antecedent, rest + (inst,)):
-            err = _pred_eigenvar_not_free(y_name, concl)
-            return err if err else None
+            return _bound_name_error(principal) or _pred_eigenvar_error(y_name, concl)
     return "needs ∀X A on the right and premise Γ ⊢ Δ, A[X:=Y]"
 
 
@@ -864,8 +995,7 @@ def _r_so_exists_l(concl, prems, extra):
     for principal, rest in _candidates(concl.antecedent, lambda f: _so_kind(f) == "∃"):
         inst = _rename_pred(principal.formula, principal.predicate, y_name)
         if _seq_eq(prems[0], rest + (inst,), concl.succedent):
-            err = _pred_eigenvar_not_free(y_name, concl)
-            return err if err else None
+            return _bound_name_error(principal) or _pred_eigenvar_error(y_name, concl)
     return "needs ∃X A on the left and premise Γ, A[X:=Y] ⊢ Δ"
 
 
@@ -919,24 +1049,65 @@ def _canon_derivation(d: "Derivation") -> "Derivation":
     return Derivation(conclusion, d.rule, premises, extra)
 
 
+def _malformed(derivation) -> Optional[str]:
+    """What keeps ``derivation`` from being a tree of derivations, or None.
+
+    Looks at EVERY node before any pass reads a field of one: a bare :class:`Sequent` in
+    the place of a premise is as easily written as one at the root.
+    """
+    stack = [derivation]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, Derivation):
+            return f"expected a Derivation, got {type(node).__name__}"
+        if not isinstance(node.conclusion, Sequent):
+            return ("expected a Sequent as the conclusion of a Derivation, got "
+                    f"{type(node.conclusion).__name__}")
+        for formula in node.conclusion.antecedent + node.conclusion.succedent:
+            if not isinstance(formula, Node):
+                return f"expected a formula in a Sequent, got {type(formula).__name__}"
+        stack.extend(reversed(node.premises))
+    return None
+
+
+def _checked(derivation, check: Callable[["Derivation"], SequentResult]) -> SequentResult:
+    """Run ``check`` on a well-formed tree; the shared frame of the LK and the LJ checker.
+
+    A malformed tree and a formula nested deeper than the interpreter's recursion limit
+    are results with ``ok=False`` and the reason, never an exception.
+    """
+    malformed = _malformed(derivation)
+    if malformed is not None:
+        end = derivation.conclusion if isinstance(derivation, Derivation) else None
+        return SequentResult(False, end, "?", malformed)
+    try:
+        return check(_canon_derivation(derivation))
+    except RecursionError:
+        return SequentResult(
+            False, derivation.conclusion, "?",
+            "the derivation or one of its formulas is nested deeper than the "
+            f"interpreter's recursion limit ({sys.getrecursionlimit()}) lets the checker "
+            "read: nothing was certified")
+
+
 def verify_sequent_proof(derivation: "Derivation") -> SequentResult:
     """Check ``derivation`` and return a :class:`SequentResult`.
 
     Recursively verifies that every node's conclusion follows from its premises'
     conclusions by the node's rule, returning the end-sequent and, on failure, the
-    first offending rule and reason.
+    first offending rule and reason. Malformed input — anything but a
+    :class:`Derivation`, at the root or in the place of a premise — is ``ok=False`` with
+    ``error_rule="?"`` and an ``error`` that says what was expected.
     """
-    if isinstance(derivation, Derivation):
-        derivation = _canon_derivation(derivation)
-    err_rule, err = _verify(derivation)
-    end = derivation.conclusion if derivation is not None else None
-    return SequentResult(err is None, end, err_rule, err)
+    def check(tree: "Derivation") -> SequentResult:
+        err_rule, err = _verify(tree)
+        return SequentResult(err is None, tree.conclusion, err_rule, err)
+
+    return _checked(derivation, check)
 
 
 def _verify(deriv: "Derivation"):
     """Recursive worker: return ``(rule, error)`` or ``(None, None)`` on success."""
-    if not isinstance(deriv, Derivation):
-        return ("?", f"expected a Derivation, got {type(deriv).__name__}")
     # Children first, so the deepest error surfaces.
     for child in deriv.premises:
         rule, err = _verify(child)
