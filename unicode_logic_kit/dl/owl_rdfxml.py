@@ -49,7 +49,11 @@ refusal or of a consumed axiom that step 2's reader reports is an offset into it
 A named class with ``owl:intersectionOf`` / ``owl:unionOf`` /
 ``owl:complementOf`` / ``owl:oneOf`` of its own (the OWL 1 form of a complete
 class definition) is read as ``EquivalentClasses`` of the class and the
-expression, which is what such a triple states.
+expression, which is what such a triple states. The type triples OWL 1 wrote beside
+a more specific one (``rdfs:Class`` beside ``owl:Class``, ``rdf:Property`` beside
+``owl:ObjectProperty``, ``owl:Class`` beside ``owl:Restriction``, ...) say nothing
+the other does not, and are read with it, as section 3 has it for backward
+compatibility.
 
 What the mapping itself refuses
 -------------------------------
@@ -72,6 +76,11 @@ N-Triples form and ``reason`` the cause. The causes:
   ``owl:propertyDisjointWith`` gives the other side its kind, the range of
   ``rdfs:range`` tells a class from a datatype, and a property chain or one of
   the characteristics only object properties have makes an object property;
+- an entity at a position of another kind than its declaration says: a literal value
+  of a declared object property, a declared class as the filler of a data
+  restriction, a declared datatype where a class belongs, a name declared as a class
+  and as a datatype (a name declared as a class AND used as an individual is allowed
+  in OWL 2 and read as both);
 - ``rdf:type`` of something that is not a declared class or a class expression;
 - a malformed construct: an RDF list that does not end in ``rdf:nil``, a
   restriction without ``owl:onProperty`` or with no filler or two, a cardinality
@@ -79,6 +88,11 @@ N-Triples form and ``reason`` the cause. The causes:
   two members, a blank node reached from itself;
 - an n-ary data restriction (``owl:onProperties``), which the Functional-Syntax
   reader has no form for;
+- an ``owl:Axiom`` / ``owl:Annotation`` node whose annotated triple is not in the
+  document: it annotates a statement nobody makes, and states none itself;
+- an IRI spelled like one of the prefixed names of the OWL 2 vocabulary
+  (``rdf:resource="xsd:integer"``, which RDF/XML does not expand: it is the IRI with
+  the scheme ``xsd``, not the datatype);
 - every triple left over at the end that no construct read (a restriction no
   axiom uses, the reification an ``rdf:ID`` on a property element states, ...).
 
@@ -107,8 +121,9 @@ Names
 ``names="local"`` (the default) names an entity by the local name of its IRI,
 the part after the last ``#`` or ``/``
 (``http://purl.obolibrary.org/obo/ENVO_01000201`` is ``ENVO_01000201``), and by
-the full IRI when the local name is empty, holds a ``:``, or is also the local
-name of another IRI the result names. ``names="iri"`` names every entity by its
+the full IRI when the local name is empty, holds a ``:``, is also the local
+name of another IRI the result names, or is itself such an IRI (a relative one, in a
+document without a base). ``names="iri"`` names every entity by its
 full IRI, which is what the Functional-Syntax reader stores for ``<...>``.
 Either way ``iris`` maps every name the result uses to its IRI, one to one. The
 vocabulary of OWL 2 itself keeps its prefixed spelling (``owl:Thing``,
@@ -133,11 +148,12 @@ from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
 from typing import (
-    Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Set, Tuple,
+    Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Set, Tuple,
     TypeGuard, Union, cast,
 )
 
-from .datatypes import is_builtin_datatype
+from ._lexical import is_node_id, natural_number
+from .datatypes import is_builtin_datatype, processed_lexical
 from .owl_functional import OwlFunctionalResult, RefusedAxiom, parse_owl_functional_axioms
 
 __all__ = ["parse_owl_rdfxml", "OwlRdfResult", "AcceptedAxiom", "OwlRdfXmlSyntaxError"]
@@ -171,7 +187,8 @@ class _Literal(NamedTuple):
 
 
 # An IRI is a str, a blank node is a str starting with "_:" (no IRI does: a
-# scheme starts with a letter), a literal is a _Literal.
+# scheme starts with a letter, and _TripleReader._iri refuses the text), a literal is
+# a _Literal.
 _Term = Union[str, _Literal]
 _Triple = Tuple[str, str, _Term]
 
@@ -275,20 +292,50 @@ _TYPE_ATTR = "{%s}type" % RDF
 _XML_BASE = "{%s}base" % _XML
 _XML_LANG = "{%s}lang" % _XML
 _SYNTAX_ATTRS = frozenset({_ABOUT, _ID, _NODE_ID, _RESOURCE, _DATATYPE, _PARSE_TYPE})
+# The names that are no node element, no property element and no property attribute
+# (RDF 1.1 XML Syntax, 7.2.2 to 7.2.7: the core syntax terms, and the withdrawn ones).
+_NO_TERM = frozenset(RDF + name for name in (
+    "RDF", "ID", "about", "parseType", "resource", "nodeID", "datatype",
+    "aboutEach", "aboutEachPrefix", "bagID"))
+_NO_NODE_ELEMENT = _NO_TERM | {RDF + "li"}
+_NO_PROPERTY_ELEMENT = _NO_TERM | {RDF + "Description"}
+_NO_PROPERTY_ATTRIBUTE = _NO_TERM | {RDF + "li", RDF + "Description"}
 
 
-def _qname_iri(name: str, what: str) -> str:
-    """The IRI an ElementTree name ``{namespace}local`` stands for."""
+def _qname_iri(name: str, what: str, excluded: FrozenSet[str]) -> str:
+    """The IRI an ElementTree name ``{namespace}local`` stands for; one of ``excluded``
+    is a word of the syntax and cannot be a ``what``."""
     if not name.startswith("{"):
         raise OwlRdfXmlSyntaxError(
             f"the {what} {name!r} has no namespace, and RDF/XML gives no IRI to "
             f"a name without one")
     namespace, _, local = name[1:].partition("}")
+    if namespace + local in excluded:
+        raise OwlRdfXmlSyntaxError(f"rdf:{local} is a word of the RDF/XML syntax and no {what}")
     return namespace + local
 
 
 def _has_text(text: Optional[str]) -> bool:
-    return text is not None and text.strip() != ""
+    """True iff ``text`` holds more than XML's own white space (a no-break space is
+    text)."""
+    return text is not None and text.strip(" \t\r\n") != ""
+
+
+def _is_xml(key: str) -> bool:
+    """True iff an attribute belongs to XML and not to RDF/XML, which leaves out every
+    attribute of the ``xml:`` namespace and every one without a namespace whose name
+    begins with ``xml`` (RDF 1.1 XML Syntax, 6.1.2)."""
+    return key.startswith("{%s}" % _XML) or key[:3].lower() == "xml"
+
+
+def _reject_other_attributes(elem, allowed: FrozenSet[str], what: str) -> None:
+    """Raise if ``elem`` carries an attribute that its production of the grammar does not
+    have. Every production names its attributes, so an attribute left over means that the
+    document is no RDF/XML; skipping it would drop what it says."""
+    other = sorted(key for key in elem.attrib if key not in allowed and not _is_xml(key))
+    if other:
+        raise OwlRdfXmlSyntaxError(
+            f"{what} cannot carry the attribute(s) {', '.join(other)}")
 
 
 class _TripleReader:
@@ -310,6 +357,15 @@ class _TripleReader:
         if isinstance(o, str):
             o = terms.setdefault(o, o)
         self.triples.append((s, p, o))
+
+    @staticmethod
+    def _iri(base: str, ref: str) -> str:
+        """The IRI a reference in the document names."""
+        iri = _resolve(base, ref)
+        if is_node_id(iri):
+            raise OwlRdfXmlSyntaxError(
+                f"{ref!r} is no IRI reference (a blank node is written rdf:nodeID in RDF/XML)")
+        return iri
 
     @staticmethod
     def _scope(elem, base: str, lang: Optional[str]) -> Tuple[str, Optional[str]]:
@@ -364,25 +420,25 @@ class _TripleReader:
                 f"a node element carries more than one of rdf:about, rdf:ID and "
                 f"rdf:nodeID: {sorted(named)}")
         if _ABOUT in attrs:
-            subject = _resolve(base, attrs[_ABOUT])
+            subject = self._iri(base, attrs[_ABOUT])
         elif _ID in attrs:
-            subject = _resolve(base, "#" + attrs[_ID])
+            subject = self._iri(base, "#" + attrs[_ID])
         elif _NODE_ID in attrs:
             subject = "_:n" + attrs[_NODE_ID]
         else:
             subject = self._fresh()
-        kind = _qname_iri(elem.tag, "element")
+        kind = _qname_iri(elem.tag, "node element", _NO_NODE_ELEMENT)
         if kind != RDF + "Description":
             self._add(subject, _TYPE, kind)
         for key, value in attrs.items():
-            if key in (_ABOUT, _ID, _NODE_ID) or key.startswith("{%s}" % _XML):
+            if key in (_ABOUT, _ID, _NODE_ID) or _is_xml(key):
                 continue
             if key in _SYNTAX_ATTRS:
                 raise OwlRdfXmlSyntaxError(
                     f"the attribute {key!r} belongs on a property element, not on a node element")
-            prop = _qname_iri(key, "attribute")
+            prop = _qname_iri(key, "attribute", _NO_PROPERTY_ATTRIBUTE)
             if prop == _TYPE:
-                self._add(subject, _TYPE, _resolve(base, value))
+                self._add(subject, _TYPE, self._iri(base, value))
             else:
                 self._add(subject, prop, _Literal(value, None, lang))
         if _has_text(elem.text):
@@ -399,12 +455,24 @@ class _TripleReader:
     def property(self, subject: str, elem, base: str, lang: Optional[str], items) -> None:
         """A property element of ``subject``."""
         base, lang = self._scope(elem, base, lang)
-        prop = _qname_iri(elem.tag, "element")
+        prop = _qname_iri(elem.tag, "property element", _NO_PROPERTY_ELEMENT)
         if prop == RDF + "li":
             prop = f"{RDF}_{next(items)}"
         attrs = elem.attrib
         children = list(elem)
         parse_type = attrs.get(_PARSE_TYPE)
+        if parse_type is not None:
+            _reject_other_attributes(
+                elem, frozenset({_ID, _PARSE_TYPE}),
+                f"the property element {prop} of {subject}, which has an rdf:parseType,")
+        elif children:
+            _reject_other_attributes(
+                elem, frozenset({_ID}),
+                f"the property element {prop} of {subject}, which holds a node element,")
+        elif _ABOUT in attrs:
+            raise OwlRdfXmlSyntaxError(
+                f"the property element {prop} of {subject} carries rdf:about, which belongs "
+                f"on a node element (a property element names its value with rdf:resource)")
         obj: _Term
         if parse_type == "Resource":
             obj = self._fresh()
@@ -432,7 +500,7 @@ class _TripleReader:
             self._add(subject, prop, obj)
         else:
             extra = [(key, value) for key, value in attrs.items()
-                     if key not in _SYNTAX_ATTRS and not key.startswith("{%s}" % _XML)]
+                     if key not in _SYNTAX_ATTRS and not _is_xml(key)]
             if _RESOURCE in attrs or _NODE_ID in attrs or extra:
                 if _has_text(elem.text) or _DATATYPE in attrs:
                     raise OwlRdfXmlSyntaxError(
@@ -443,7 +511,7 @@ class _TripleReader:
                         f"the property element {prop} of {subject} carries both "
                         f"rdf:resource and rdf:nodeID")
                 if _RESOURCE in attrs:
-                    node = _resolve(base, attrs[_RESOURCE])
+                    node = self._iri(base, attrs[_RESOURCE])
                 elif _NODE_ID in attrs:
                     node = "_:n" + attrs[_NODE_ID]
                 else:
@@ -451,20 +519,20 @@ class _TripleReader:
                 obj = node
                 self._add(subject, prop, node)
                 for key, value in extra:
-                    inner_prop = _qname_iri(key, "attribute")
+                    inner_prop = _qname_iri(key, "attribute", _NO_PROPERTY_ATTRIBUTE)
                     if inner_prop == _TYPE:
-                        self._add(node, _TYPE, _resolve(base, value))
+                        self._add(node, _TYPE, self._iri(base, value))
                     else:
                         self._add(node, inner_prop, _Literal(value, None, lang))
             else:
                 text = elem.text or ""
                 if _DATATYPE in attrs:
-                    obj = _Literal(text, _resolve(base, attrs[_DATATYPE]), None)
+                    obj = _Literal(text, self._iri(base, attrs[_DATATYPE]), None)
                 else:
                     obj = _Literal(text, None, lang)
                 self._add(subject, prop, obj)
         if _ID in attrs:
-            statement = _resolve(base, "#" + attrs[_ID])
+            statement = self._iri(base, "#" + attrs[_ID])
             self._add(statement, _TYPE, RDF + "Statement")
             self._add(statement, RDF + "subject", subject)
             self._add(statement, RDF + "predicate", prop)
@@ -536,6 +604,8 @@ _DECLARATIONS = {
     OWL + "Class": "Class", RDFS + "Datatype": "Datatype",
     OWL + "ObjectProperty": "ObjectProperty", OWL + "DatatypeProperty": "DataProperty",
     OWL + "AnnotationProperty": "AnnotationProperty", OWL + "NamedIndividual": "NamedIndividual",
+    # OWL 1's word for a property that relates ontologies
+    OWL + "OntologyProperty": "AnnotationProperty",
 }
 _KIND_OF_DECLARATION = {"ObjectProperty": "object", "DataProperty": "data",
                         "AnnotationProperty": "annotation"}
@@ -557,6 +627,17 @@ _OBJECT_CHARACTERISTICS = {
     OWL + "AsymmetricProperty": "AsymmetricObjectProperty",
     OWL + "ReflexiveProperty": "ReflexiveObjectProperty",
     OWL + "IrreflexiveProperty": "IrreflexiveObjectProperty",
+}
+# "Triples to be Removed for Backwards Compatibility with OWL 1 DL" (OWL 2 Mapping to
+# RDF Graphs, section 3): the type of the key says nothing beside one of its values. (The
+# row for rdf:List is applied where a list is read.)
+_REDUNDANT_BESIDE = {
+    RDFS + "Class": frozenset({OWL + "Class", OWL + "DeprecatedClass", RDFS + "Datatype",
+                               OWL + "DataRange", OWL + "Restriction"}),
+    OWL + "Class": frozenset({OWL + "Restriction"}),
+    RDF + "Property": frozenset({
+        OWL + "ObjectProperty", OWL + "DatatypeProperty", OWL + "AnnotationProperty",
+        OWL + "OntologyProperty", OWL + "FunctionalProperty", *_OBJECT_CHARACTERISTICS}),
 }
 # rdf:type objects of a node that is read as part of something else.
 _STRUCTURAL_TYPES = frozenset({
@@ -583,6 +664,11 @@ _STRUCTURAL_PREDICATES = frozenset({
     OWL + "targetValue", OWL + "annotatedSource", OWL + "annotatedProperty",
     OWL + "annotatedTarget", *_RESTRICTION_FILLERS,
 })
+# The predicates a blank node that spells an expression or a list has (one of them each).
+_EXPRESSION_PREDICATES = frozenset({
+    _FIRST, OWL + "onProperty", OWL + "onProperties", OWL + "onDatatype",
+    OWL + "datatypeComplementOf", OWL + "inverseOf", *_CLASS_OPERATORS,
+})
 _INTEGER_DATATYPES = (None, XSD + "nonNegativeInteger", XSD + "integer")
 _PREFIXES = (("owl:", OWL), ("rdfs:", RDFS), ("rdf:", RDF), ("xsd:", XSD))
 _PREFIXED_LOCAL = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*\Z")
@@ -597,10 +683,29 @@ def _builtin_spelling(iri: str) -> Optional[str]:
     return None
 
 
+def _why_no_name(iri: str) -> Optional[str]:
+    """Why an IRI outside the OWL 2 vocabulary has no spelling of its own in
+    Functional-Style text, or None when it has one."""
+    if ">" in iri or any(ch.isspace() for ch in iri):
+        return "holds '>' or white space and has no Functional-Syntax spelling"
+    for prefix, namespace in _PREFIXES:
+        if iri.startswith(prefix) and _PREFIXED_LOCAL.match(iri, len(prefix)):
+            return (f"has the scheme {prefix[:-1]!r}; RDF/XML does not expand it to "
+                    f"<{namespace}{iri[len(prefix):]}>, and Functional-Syntax text would "
+                    f"spell the two alike. Write the full IRI")
+    return None
+
+
 def _local_name(iri: str) -> Optional[str]:
     cut = max(iri.rfind("#"), iri.rfind("/"))
     local = iri[cut + 1:] if cut >= 0 else ""
     return local if local and ":" not in local else None
+
+
+def _is_true(term: _Term) -> bool:
+    """True iff ``term`` is a literal that spells the truth value *true*."""
+    return isinstance(term, _Literal) and \
+        processed_lexical(term.lexical, "xsd:boolean") in ("true", "1")
 
 
 def _ntriples_term(term: _Term) -> str:
@@ -647,7 +752,9 @@ class _Mapper:
         self.deprecated: List[str] = []
         self.imports: List[str] = []
         self.ontology_iri: Optional[str] = None
-        self._reified: List[str] = []
+        self._shapes: Dict[FrozenSet[Tuple[str, object]], int] = {}
+        self._shape_of: Dict[str, object] = {}
+        self._pairs: Dict[str, Set[Tuple[object, object]]] = {}
         self._memo: Dict[str, str] = {}
         self._active: Set[str] = set()
         self._order = {triple: i for i, triple in enumerate(self.triples)}
@@ -694,9 +801,9 @@ class _Mapper:
         if builtin is not None:
             self.vocabulary.setdefault(iri, len(self.vocabulary))
             return builtin
-        if ">" in iri or any(ch.isspace() for ch in iri):
-            raise _Refusal("IRI", f"the IRI {iri!r} holds '>' or white space and has no "
-                                  f"Functional-Syntax spelling")
+        why = _why_no_name(iri)
+        if why is not None:
+            raise _Refusal("IRI", f"the IRI {iri!r} {why}")
         index = self.vocabulary.setdefault(iri, len(self.vocabulary))
         return f"\x00{index}\x01"
 
@@ -743,6 +850,20 @@ class _Mapper:
         return (builtin is not None and is_builtin_datatype(builtin)) or \
             "Datatype" in self.kinds.get(term, ())
 
+    def _reject_other_kind(self, term: str, wanted: str) -> None:
+        """Refuse a named ``term`` at the position of a ``wanted`` (``"class"`` or
+        ``"datatype"``) when it is declared, or built in, as the other of the two, which
+        OWL 2 DL keeps apart. An undeclared name is what its position makes it."""
+        kinds = {"class": self.is_class(term), "datatype": self.is_data_range(term)}
+        if all(kinds.values()):
+            raise _Refusal("Declaration", f"{term} is declared as a class and as a datatype, "
+                                          f"and OWL 2 DL keeps those apart")
+        if any(kinds.values()) and not kinds[wanted]:
+            keyword, position, is_a = (
+                ("class expression", "a class expression", "datatype") if wanted == "class"
+                else ("data range", "a data range", "class"))
+            raise _Refusal(keyword, f"the {is_a} {term} stands where {position} belongs")
+
     def _members(self, node: str, p: str) -> List[_Term]:
         """The members of the list under ``p``, without marking anything read."""
         heads = self.values(node, p)
@@ -770,6 +891,7 @@ class _Mapper:
             raise _Refusal("class expression", f"the literal {_ntriples_term(term)} stands "
                                                f"where a class expression belongs")
         if not _is_blank(term):
+            self._reject_other_kind(term, "class")
             return self.ref(term)
         if term in self._memo:
             return self._memo[term]
@@ -852,7 +974,7 @@ class _Mapper:
                                                f"individual value {value}")
             return f"ObjectHasValue({self.ope(prop)} {self.individual(value)})"
         if local == "hasSelf":
-            if not (isinstance(value, _Literal) and value.lexical.strip() in ("true", "1")):
+            if not _is_true(value):
                 raise _Refusal("owl:hasSelf", f"owl:hasSelf of {node} is not true")
             if kind == "data":
                 raise _Refusal("owl:hasSelf", f"the data property {prop} in a self restriction")
@@ -886,9 +1008,11 @@ class _Mapper:
 
     @staticmethod
     def _cardinality(node: str, p: str, value: _Term) -> int:
-        if (isinstance(value, _Literal) and value.datatype in _INTEGER_DATATYPES
-                and re.fullmatch(r"\+?[0-9]+", value.lexical.strip())):
-            return int(value.lexical.strip())
+        if isinstance(value, _Literal) and value.datatype in _INTEGER_DATATYPES:
+            digits = processed_lexical(value.lexical, "xsd:integer")
+            number = natural_number(digits[1:] if digits.startswith(("+", "-")) else digits)
+            if number is not None and (number == 0 or not digits.startswith("-")):
+                return number
         raise _Refusal(_short(p), f"{_short(p)} of {node} is {_ntriples_term(value)}, "
                                   f"not a non-negative integer")
 
@@ -897,6 +1021,7 @@ class _Mapper:
             raise _Refusal("data range", f"the literal {_ntriples_term(term)} stands where "
                                          f"a data range belongs")
         if not _is_blank(term):
+            self._reject_other_kind(term, "datatype")
             return self.ref(term)
         if term in self._memo:
             return self._memo[term]
@@ -952,7 +1077,7 @@ class _Mapper:
             parts.append(f"{self.ref(facet)} {self.literal(value)}")
         if not parts:
             raise _Refusal("owl:withRestrictions", f"the datatype restriction {node} has no facet")
-        return f"DatatypeRestriction({self.ref(datatype)} {' '.join(parts)})"
+        return f"DatatypeRestriction({self.data_range(datatype)} {' '.join(parts)})"
 
     def ope(self, term: _Term) -> str:
         """An object property expression."""
@@ -974,6 +1099,9 @@ class _Mapper:
         if not isinstance(term, str) or _is_blank(term):
             raise _Refusal("property", f"{_ntriples_term(term)} stands where a data "
                                        f"property belongs")
+        if self.kind(term) not in (None, "data"):
+            raise _Refusal("property", f"the {self.kind(term)} property {term} stands "
+                                       f"where a data property belongs")
         return self.ref(term)
 
     def iri(self, term: _Term, what: str) -> str:
@@ -996,11 +1124,12 @@ class _Mapper:
             return f"{text}@{term.language}"
         if term.datatype is None:
             return text
-        return f"{text}^^{self.ref(term.datatype)}"
+        return f"{text}^^{self.data_range(term.datatype)}"
 
     # -- the passes ----------------------------------------------------------- #
 
     def run(self) -> None:
+        self._redundant_types()
         self._declarations()
         self._header()
         self._reifications()
@@ -1011,7 +1140,6 @@ class _Mapper:
                 self._axiom(triple)
             except _Refusal as refusal:
                 self._refuse(triple, refusal.keyword, refusal.reason)
-        self._reification_copies()
         for triple in self.triples:
             if triple not in self.used:
                 self._refuse(triple, *self._leftover(triple))
@@ -1026,7 +1154,8 @@ class _Mapper:
 
     def _use_closure(self, stack: List[str]) -> List[_Triple]:
         """Mark read every triple of the blank nodes reachable from ``stack``
-        through blank nodes, and return them in document order."""
+        through blank nodes, and return them in document order. An axiom about one of
+        them stays to be read (:meth:`_spelling`)."""
         seen: Set[str] = set()
         reached: Set[_Triple] = set()
         while stack:
@@ -1034,12 +1163,27 @@ class _Mapper:
             if node in seen:
                 continue
             seen.add(node)
-            for p, o in self.by_subject.get(node, ()):
+            for p, o in self._spelling(node):
                 reached.add((node, p, o))
                 if _is_blank(o):
                     stack.append(o)
         self.used.update(reached)
         return sorted(reached, key=self._order.__getitem__)
+
+    def _redundant_types(self) -> None:
+        """Mark read every type triple that a more specific one of the same node makes
+        redundant (:data:`_REDUNDANT_BESIDE`)."""
+        for s, p, o in self.triples:
+            if p == _TYPE and isinstance(o, str) and o in _REDUNDANT_BESIDE \
+                    and not _REDUNDANT_BESIDE[o].isdisjoint(
+                        t for t in self.values(s, _TYPE) if isinstance(t, str)):
+                self.use(s, p, o)
+
+    def _spelling(self, node: str) -> List[Tuple[str, _Term]]:
+        """The (predicate, object) pairs of a blank node that say what it IS, without the
+        axioms about it (``_:x rdfs:subClassOf B``)."""
+        return [(p, o) for p, o in self.by_subject.get(node, ())
+                if p not in _AXIOM_PREDICATES or p in _EXPRESSION_PREDICATES]
 
     def _declarations(self) -> None:
         for s, p, o in self.triples:
@@ -1093,25 +1237,84 @@ class _Mapper:
             return False
 
     def _reifications(self) -> None:
-        structure = (_TYPE, OWL + "annotatedSource", OWL + "annotatedProperty",
-                     OWL + "annotatedTarget")
+        """The ``owl:Axiom`` and ``owl:Annotation`` nodes: annotations OF a triple, so
+        read when the triple they name is in the graph (where it is read itself, or
+        refused itself) and refused otherwise."""
+        structure = (OWL + "annotatedSource", OWL + "annotatedProperty", OWL + "annotatedTarget")
         for s, p, o in self.triples:
-            if p == _TYPE and o in (OWL + "Axiom", OWL + "Annotation"):
-                for q, value in self.by_subject.get(s, ()):
-                    if q not in structure and not self._is_annotation_property(q):
-                        continue
+            if p != _TYPE or o not in (OWL + "Axiom", OWL + "Annotation"):
+                continue
+            named = [self.values(s, q) for q in structure]
+            wrong = [f"{len(found)} values for {_short(q)}"
+                     for q, found in zip(structure, named) if len(found) != 1]
+            if wrong:
+                self._refuse((s, p, o), _short(o), f"the {_short(o)} node {s} has {wrong[0]}, "
+                                                   f"where OWL 2 has exactly one")
+                continue
+            source, prop, target = (found[0] for found in named)
+            if not (isinstance(source, str) and isinstance(prop, str)
+                    and self._is_stated(source, prop, target)):
+                self._refuse((s, p, o), _short(o), (
+                    f"the {_short(o)} node {s} annotates the triple "
+                    f"{' '.join(_ntriples_term(t) for t in (source, prop, target))}, which is not "
+                    f"in the document, so there is no axiom it is an annotation of (and it states "
+                    f"none itself)"))
+                continue
+            for q, value in self.by_subject[s]:
+                if q in structure or (q, value) == (_TYPE, o):
                     self.use(s, q, value)
-                    if q not in structure:
-                        self.annotations += 1
-                    elif q in (OWL + "annotatedSource", OWL + "annotatedTarget") and _is_blank(value):
-                        self._reified.append(value)
+                elif self._is_annotation_property(q):
+                    self.use(s, q, value)
+                    self.annotations += 1
+            # The copy of a class expression the OWL API writes under an annotated axiom
+            # is no statement of its own. (A node the triple itself points to is read, or
+            # reported, with the triple.)
+            if (source, prop, target) not in self._set:
+                self._use_closure([t for t in (source, target) if _is_blank(t)])
 
-    def _reification_copies(self) -> None:
-        """The blank nodes a reified axiom points to and no axiom read: the copy
-        of a class expression the OWL API writes for an annotated axiom."""
-        stack = [node for node in self._reified
-                 if any((node, p, o) not in self.used for p, o in self.by_subject.get(node, ()))]
-        self._use_closure(stack)
+    def _is_stated(self, source: str, prop: str, target: _Term) -> bool:
+        """True iff the graph has the triple, a copy of an anonymous class expression
+        counting as the expression."""
+        if (source, prop, target) in self._set:
+            return True
+        if not _is_blank(source):
+            wanted = self._shape(target)
+            return any(self._shape(o) == wanted for o in self.values(source, prop))
+        if prop not in self._pairs:
+            self._pairs[prop] = {(self._shape(s), self._shape(o)) for s, p, o in self.triples
+                                 if p == prop and _is_blank(s)}
+        return (self._shape(source), self._shape(target)) in self._pairs[prop]
+
+    def _shape(self, term: _Term) -> object:
+        """Something equal for two terms that say the same: a literal or an IRI is its
+        own shape, a blank node that spells an expression or a list is the number of the
+        set of its (predicate, shape) pairs, and any other blank node (an individual, an
+        annotation) is itself. Worked off a stack, since a list is as deep as it is long."""
+        if isinstance(term, _Literal):
+            return term if term.datatype or term.language else term._replace(datatype=XSD + "string")
+        if not _is_blank(term):
+            return term
+        stack, entered = [term], set()
+        while stack:
+            node = stack[-1]
+            if node in self._shape_of:
+                stack.pop()
+                continue
+            pairs = [(p, o) for p, o in self._spelling(node) if (p, o) != (_TYPE, RDF + "List")]
+            if not any(p in _EXPRESSION_PREDICATES for p, _ in pairs):
+                self._shape_of[node] = node
+                continue
+            open_nodes = [o for _, o in pairs if _is_blank(o) and o not in self._shape_of]
+            if any(o in entered for o in open_nodes):    # reached from itself: no expression
+                self._shape_of[node] = node
+                continue
+            if open_nodes:
+                entered.add(node)
+                stack.extend(open_nodes)
+                continue
+            shape = frozenset((p, self._shape(o)) for p, o in pairs)
+            self._shape_of[node] = self._shapes.setdefault(shape, len(self._shapes))
+        return self._shape_of[term]
 
     def _emit(self, text: str, triple: _Triple) -> None:
         """One axiom, from ``triple`` and the constructs it reaches; the
@@ -1137,8 +1340,7 @@ class _Mapper:
             self.annotations += 1
             self.annotation_assertions += 1
             self.use(s, p, o)
-            if (p == OWL + "deprecated" and isinstance(o, _Literal)
-                    and o.lexical.strip() in ("true", "1") and not _is_blank(s)):
+            if p == OWL + "deprecated" and _is_true(o) and not _is_blank(s):
                 self._deprecate(s)
         elif kind == "object":
             self._emit(f"ObjectPropertyAssertion({self.ope(p)} {self.individual(s)} "
@@ -1259,11 +1461,14 @@ class _Mapper:
 
     def _disjoint_union(self, triple: _Triple) -> None:
         s, p, o = triple
+        if _is_blank(s):
+            raise _Refusal("owl:disjointUnionOf", f"owl:disjointUnionOf of {s}, which is no "
+                                                  f"class IRI")
         members = self.rdf_list(o, f"owl:disjointUnionOf of {s}")
         if len(members) < 2:
             raise _Refusal("owl:disjointUnionOf", f"owl:disjointUnionOf of {s} has "
                                                   f"{len(members)} member(s)")
-        self._emit(f"DisjointUnion({self.ref(s)} {' '.join(self.ce(m) for m in members)})", triple)
+        self._emit(f"DisjointUnion({self.ce(s)} {' '.join(self.ce(m) for m in members)})", triple)
 
     def _has_key(self, triple: _Triple) -> None:
         s, _, o = triple
@@ -1348,7 +1553,7 @@ class _Mapper:
         s, p, o = triple
         if _is_blank(s):
             return                  # a class expression, read where it is used
-        self._emit(f"EquivalentClasses({self.ref(s)} {self._class_operator(s, p, o)})", triple)
+        self._emit(f"EquivalentClasses({self.ce(s)} {self._class_operator(s, p, o)})", triple)
 
 
 def _property_pair(object_keyword: str, data_keyword: str):
@@ -1461,7 +1666,14 @@ class OwlRdfResult(OwlFunctionalResult):
 
 
 def _assign_names(vocabulary: Mapping[str, int], mode: str) -> Dict[str, str]:
-    """IRI -> name, one to one (see "Names" in the module docstring)."""
+    """IRI -> name, one to one (see "Names" in the module docstring).
+
+    Three kinds of names are handed out. The prefixed names of the OWL 2 vocabulary are
+    no other IRI's own spelling (:func:`_why_no_name` keeps those out of the
+    vocabulary), and full IRIs differ among themselves. A local name can equal an IRI
+    only when that IRI is a bare relative one, which has no other name; so a local name
+    is given last, and only when it is free.
+    """
     names: Dict[str, str] = {}
     by_local: Dict[str, List[str]] = {}
     for iri in vocabulary:
@@ -1473,9 +1685,10 @@ def _assign_names(vocabulary: Mapping[str, int], mode: str) -> Dict[str, str]:
             by_local.setdefault(local, []).append(iri)
         else:
             names[iri] = iri
+    taken = set(names.values())
     for local, iris in by_local.items():
         for iri in iris:
-            names[iri] = local if len(iris) == 1 else iri
+            names[iri] = local if len(iris) == 1 and local not in taken else iri
     return names
 
 
@@ -1524,15 +1737,16 @@ def parse_owl_rdfxml(source: Union[str, bytes, "os.PathLike[str]"], *,
     mapper.run()
     # The declared and the deprecated entities are names of the result too.
     for iri in list(mapper.kinds) + mapper.deprecated:
-        if ">" not in iri and not any(ch.isspace() for ch in iri):
+        if _why_no_name(iri) is None:
             mapper.ref(iri)
     by_iri = _assign_names(mapper.vocabulary, names)
     by_index = {index: by_iri[iri] for iri, index in mapper.vocabulary.items()}
     head = "Ontology("
     if mapper.ontology_iri is not None and ">" not in mapper.ontology_iri:
         head += f"<{mapper.ontology_iri}>"
-    # A name outside the OWL 2 vocabulary is written in angle brackets, which
-    # the reader takes for a name whatever they hold; the vocabulary is bare.
+    # A name outside the OWL 2 vocabulary is written in angle brackets, which the reader
+    # takes for a name whatever word of the syntax they hold (the vocabulary's own names,
+    # which it recognises there as well, are never such a name); the vocabulary is bare.
     parts = [head + "\n"]
     length = len(parts[0])
     spans: List[Tuple[int, str, Optional[str]]] = []
