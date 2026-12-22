@@ -265,7 +265,8 @@ def _at_transform(items):
 # Both token classes are accepted because the lexer splits lowercase identifiers
 # by shape: single letters (+digits) are VARIABLE, multi-letter names are NAME —
 # and the standard hybrid nominals i, j, k fall in the VARIABLE class. ATNOM has
-# lexer priority 5 so '@i' lexes as one token.
+# lexer priority 5 so '@i' lexes as one token, and the name in it has the patterns of
+# the same two terminals (%%BARE_NAME%%), so @world_1 and @é name what world_1 and é do.
 #
 # The bare-name form is emitted as a SEPARATE rule at grammar priority -1 (injected
 # via the terminal-defs hook) rather than an inline prefix alternative. A lambda
@@ -280,7 +281,7 @@ register_parser_op(Nominal, "modal", "prefix", "nominal_", "nominal",
                    terminal_def="?nominal.-1: (NAME | VARIABLE)")
 register_parser_op(At, "modal", "prefix", "at_", "ATNOM prefix",
                    _at_transform,
-                   terminal_name="ATNOM", terminal_def="ATNOM.5: /@[a-z][a-zA-Z0-9]*/")
+                   terminal_name="ATNOM", terminal_def="ATNOM.5: /@%%BARE_NAME%%/")
 
 
 def _down_transform(items):

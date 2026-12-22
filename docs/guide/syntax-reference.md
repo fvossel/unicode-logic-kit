@@ -116,7 +116,7 @@ constant_text("it's")            # → "'it\\'s'"
 
 `constant_text` raises `ValueError` for a name that has no text at all: the empty name, and a name that holds one of the excluded characters; the message names the constant.
 
-**What has no quoted form.** Only a constant can be quoted. The name of a function, of a predicate, of a variable or a binder, of a sort, the subscript of `K_a` (and of the other agent operators), and a nominal (`@i`) are written as they are, and `'f'(x)` is a syntax error. So `Function("foo", [])` still prints `foo()`, a predicate named `hasChild` still prints `hasChild(x)` (which does not read back, because a predicate starts upper-case), and a variable with an underscore (`var_gn_x1`, as a TPTP import can produce one) still prints as it is and does not read back. A quoted name never stands for one of these; `∀'x' P(x)`, `K_'a' P`, `@'i' P`, `'P'(x)` and `∀x:'S' P(x)` are all syntax errors.
+**What has no quoted form.** Only a constant can be quoted. The name of a function, of a predicate, of a variable or a binder, of a sort, the subscript of `K_a` (and of the other agent operators), and a nominal (`@i`) are written as they are, and `'f'(x)` is a syntax error. So `Function("foo", [])` still prints `foo()`, a predicate named `hasChild` still prints `hasChild(x)` (which does not read back, because a predicate starts upper-case), and a variable with an underscore (`var_gn_x1`, as a TPTP import can produce one) still prints as it is and does not read back. A name that the text would give to the wrong binder is refused instead (`ValueError`): the constant agent `a` under `∀a` would read as the bound agent, a predicate `P` under `λP` as the parameter. `substitute` and `beta_reduce` rename the binder, so their results always have a text. A quoted name never stands for one of these; `∀'x' P(x)`, `K_'a' P`, `@'i' P`, `'P'(x)` and `∀x:'S' P(x)` are all syntax errors.
 
 **A stray apostrophe.** A quote opens a name that runs to the next quote, whatever lies between, so a text with a single apostrophe in two places can read as something other than what was meant: `P('x) ∧ Q(y')` is the atom `P` of one constant named `x) ∧ Q(y`.
 
@@ -124,7 +124,7 @@ constant_text("it's")            # → "'it\\'s'"
 p.parse("P('x) ∧ Q(y')")             # → Atom(predicate='P', args=(Constant(name='x) ∧ Q(y'),))
 ```
 
-Two more limits belong to the text of a formula. `to_latex()` writes a constant by its name, without quotes, and the LaTeX reader (`parse_latex`) refuses an input that holds a quote, so the LaTeX text of a formula with a quoted constant does not read back; the Unicode text does. And a key of a valuation or a model table (`"P(a)"`, in the evaluators over a finite domain) is not formula text: it writes every constant by its bare name, as it always did.
+Two more limits belong to the text of a formula. `to_latex()` writes a constant by its name, without quotes (every LaTeX special in it escaped: `'50% off'` is `50\% off`), and the LaTeX reader (`parse_latex`) refuses an input that holds a quote, so the LaTeX text of a formula with a quoted constant does not read back; the Unicode text does. And a key of a valuation or a model table (`"P(a)"`, in the evaluators over a finite domain) is not formula text: it writes every constant by its bare name, as it always did.
 
 ## Atomic formulas
 

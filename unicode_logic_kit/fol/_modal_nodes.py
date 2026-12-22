@@ -31,9 +31,17 @@ def _coerce_agent(agent):
     return Constant(agent) if isinstance(agent, str) else agent
 
 
+def _agent_text(agent: Node) -> str:
+    """The text of one agent in a group: its name, or the whole term when it is no plain name."""
+    from ._msfl_nodes import _uni_agent, _uni_term  # lazy: avoid a module-load-order cycle
+    name = _uni_agent(agent)
+    return _uni_term(agent) if name is None else name
+
+
 def _agent_label(agent: Node) -> str:
-    """Render an agent term as the short name used in K_<agent> / relation keys."""
-    return getattr(agent, "name", None) or agent.to_unicode_str()
+    """The text of the agent of ``K_<agent>``: a name as it is, any other term whole, in braces."""
+    from ._msfl_nodes import _uni_agent
+    return "{" + _agent_text(agent) + "}" if _uni_agent(agent) is None else _agent_text(agent)
 
 
 def _coerce_agent_group(group) -> Tuple[Node, ...]:
@@ -43,7 +51,7 @@ def _coerce_agent_group(group) -> Tuple[Node, ...]:
 
 def _group_label(group: Tuple[Node, ...]) -> str:
     """Render a group of agent terms as the comma-joined list used inside ``{…}``."""
-    return ",".join(_agent_label(a) for a in group)
+    return ",".join(_agent_text(a) for a in group)
 
 
 def parse_agent_token(token_text: str, prefix_len: int = 2) -> Node:
@@ -322,8 +330,8 @@ class EverybodyKnows(Node):
 
     def to_latex(self) -> str:
         """Render as LaTeX ``\\mathsf{E}_{\\{a,b,c\\}} φ``."""
-        from ._msfl_nodes import _latex_escape  # lazy: avoid a module-load-order cycle
-        agents = ", ".join(_latex_escape(_agent_label(a)) for a in self.group)
+        from ._msfl_nodes import _latex_agent  # lazy: avoid a module-load-order cycle
+        agents = ", ".join(_latex_agent(a) for a in self.group)
         post = _pal_wrap(self.formula, 4, lambda n: n.to_latex())
         return f"\\mathsf{{E}}_{{\\{{{agents}\\}}}} {post}"
 
@@ -408,8 +416,8 @@ class DistributedKnowledge(Node):
 
     def to_latex(self) -> str:
         """Render as LaTeX ``\\mathsf{D}_{\\{a,b,c\\}} φ``."""
-        from ._msfl_nodes import _latex_escape  # lazy: avoid a module-load-order cycle
-        agents = ", ".join(_latex_escape(_agent_label(a)) for a in self.group)
+        from ._msfl_nodes import _latex_agent  # lazy: avoid a module-load-order cycle
+        agents = ", ".join(_latex_agent(a) for a in self.group)
         post = _pal_wrap(self.formula, 4, lambda n: n.to_latex())
         return f"\\mathsf{{D}}_{{\\{{{agents}\\}}}} {post}"
 
@@ -477,8 +485,8 @@ class CommonKnowledge(Node):
 
     def to_latex(self) -> str:
         """Render as LaTeX ``\\mathsf{C}_{\\{a,b,c\\}} φ``."""
-        from ._msfl_nodes import _latex_escape  # lazy: avoid a module-load-order cycle
-        agents = ", ".join(_latex_escape(_agent_label(a)) for a in self.group)
+        from ._msfl_nodes import _latex_agent  # lazy: avoid a module-load-order cycle
+        agents = ", ".join(_latex_agent(a) for a in self.group)
         post = _pal_wrap(self.formula, 4, lambda n: n.to_latex())
         return f"\\mathsf{{C}}_{{\\{{{agents}\\}}}} {post}"
 
@@ -1272,7 +1280,9 @@ register_operator(Might, "binary_until", "◇→", "\\mathbin{\\Diamond\\!\\righ
 #     ``?implication: until`` layering. Its grammar field is the bare TUNTIL
 #     terminal; build_grammar wraps it as ``same_level_ops TUNTIL until``.
 #   * Knows/Believes carry their agent in the matched token (e.g. "K_alice"); the
-#     transform strips the two-character "K_"/"B_" prefix.
+#     transform strips the two-character "K_"/"B_" prefix. The name in the token is a
+#     NAME or a VARIABLE, by the patterns of those terminals (%%BARE_NAME%%, see
+#     _identifiers.bare_name_pattern), so an agent is called the same here and in a group.
 #
 # Named terminals (with their lexer priorities) are declared via terminal_def so
 # the generated grammar lexes K_a / B_a as KNOWS/BELIEVES (priority 5) ahead of
@@ -1296,19 +1306,19 @@ register_parser_op(Next, "modal", "prefix", "next_", "TNEXT prefix",
                    terminal_name="TNEXT", terminal_def='TNEXT: "Ⓝ"')
 register_parser_op(Knows, "modal", "prefix", "knows_", "KNOWS prefix",
                    lambda items: Knows(parse_agent_token(items[0]), items[1]),
-                   terminal_name="KNOWS", terminal_def='KNOWS.5: /K_[a-z][a-zA-Z0-9]*/')
+                   terminal_name="KNOWS", terminal_def='KNOWS.5: /K_%%BARE_NAME%%/')
 register_parser_op(Believes, "modal", "prefix", "believes_", "BELIEVES prefix",
                    lambda items: Believes(parse_agent_token(items[0]), items[1]),
-                   terminal_name="BELIEVES", terminal_def='BELIEVES.5: /B_[a-z][a-zA-Z0-9]*/')
+                   terminal_name="BELIEVES", terminal_def='BELIEVES.5: /B_%%BARE_NAME%%/')
 # Assertive Say_<agent> / bouletic Want_<agent>: agent_prefix like Knows/Believes.
 # The "Say_"/"Want_" prefix is 4/5 characters; parse_agent_token strips it to get
 # the agent name. Priority 5 so the token wins over PREDICATE (Say_alice, Want_x).
 register_parser_op(Says, "modal", "prefix", "says_", "SAYS prefix",
                    lambda items: Says(parse_agent_token(items[0], 4), items[1]),
-                   terminal_name="SAYS", terminal_def='SAYS.5: /Say_[a-z][a-zA-Z0-9]*/')
+                   terminal_name="SAYS", terminal_def='SAYS.5: /Say_%%BARE_NAME%%/')
 register_parser_op(Wants, "modal", "prefix", "wants_", "WANTS prefix",
                    lambda items: Wants(parse_agent_token(items[0], 5), items[1]),
-                   terminal_name="WANTS", terminal_def='WANTS.5: /Want_[a-z][a-zA-Z0-9]*/')
+                   terminal_name="WANTS", terminal_def='WANTS.5: /Want_%%BARE_NAME%%/')
 register_parser_op(Obligatory, "modal", "prefix", "obligatory_", "OBLIG prefix",
                    lambda items: Obligatory(items[1]),
                    terminal_name="OBLIG", terminal_def='OBLIG: "Ⓞ"')
@@ -1423,7 +1433,7 @@ register_parser_op(AnnounceDiamond, "modal", "prefix", "announce_diamond_",
 #
 # After the opening terminal, each agent is an ordinary VARIABLE (a, b, x1 —
 # single term-valued letter + digits) or NAME (alice, carol_smith — ≥2
-# letters, matching what Knows'/Believes' own agent regex already accepts)
+# letters: the two patterns the name in a K_/B_/Say_/Want_ token has)
 # token, comma-separated, closed by a bare "}" — the SAME anonymous "}"
 # terminal Cardinality's "|{v : φ}|" and (in the dependence mode) the slashed
 # existential's "∃x/{y, z}" already use, so no new terminal is introduced for

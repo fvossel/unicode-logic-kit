@@ -1502,6 +1502,72 @@ def _uni_prec(node) -> float:
     return _UNI_BASE_PREC.get(cls, 5)
 
 
+#: The binders that enclose what is being rendered: ``(name -> kind of its innermost binder,
+#: names some binder of object variables binds)``. A context variable for the reason
+#: :data:`_BARE_CONSTANTS` is one.
+_ENCLOSING_BINDERS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
+    "unicode_logic_kit_enclosing_binders", default=({}, frozenset()))
+
+
+def _uni_scope(node, min_prec: float) -> str:
+    """Render the scope of the binder ``node``, parenthesised like :func:`_uni_wrap` does."""
+    binding = node._binding()
+    scope = getattr(node, binding.scope_field)
+    innermost, objects = _ENCLOSING_BINDERS.get()
+    if binding.kind == "individual":
+        objects = objects | {binding.name}
+    token = _ENCLOSING_BINDERS.set(({**innermost, binding.name: binding.kind}, objects))
+    try:
+        s = _uni(scope)
+    finally:
+        _ENCLOSING_BINDERS.reset(token)
+    return f"({s})" if _uni_prec(scope) < min_prec else s
+
+
+def _uni_name(name: str, kind: str) -> str:
+    """The bare text of a name of the given kind, refused where the text would say another thing.
+
+    The parser gives a bare name to the innermost binder of that name, whatever kind of name the
+    node holds: under ``λP.`` the predicate ``P`` reads as the parameter, and under an inner
+    ``∀x`` the parameter ``x`` of an outer ``λ`` reads as the quantified variable. Such a name has
+    no quoted form (only a constant has), so a node that holds one there has no text. A
+    substitution of the kit renames the binder and never builds one. A key (:func:`key_text`) is no
+    formula text and is never refused.
+
+    Raises:
+        ValueError: the text would bind the name, or bind it otherwise than the node does.
+    """
+    innermost, objects = _ENCLOSING_BINDERS.get()
+    if name not in innermost or _BARE_CONSTANTS.get():
+        return name
+    if ((innermost[name] == "lambda") != (kind == "lambda")
+            or (kind == "agent" and name in objects)):
+        what = {"individual": "variable", "lambda": "lambda parameter",
+                "agent": "constant agent"}.get(kind, kind)
+        raise ValueError(
+            f"to_unicode_str: the {what} {name!r} stands in the scope of a binder of the same name "
+            f"that does not bind it, and the text of the formula would say that it does. Rename the "
+            f"binder or the {what}; substitute() and beta_reduce() rename a binder themselves.")
+    return name
+
+
+def _uni_agent(agent) -> Optional[str]:
+    """The name an agent term is written by in a subscript, or ``None`` for a term that is no name.
+
+    ``K_a`` carries the name of a variable, a parameter or a constant. Any other term (a function
+    application that a beta-reduction put there, a constant with its sort) is written whole, in
+    braces, never by its head symbol: ``K_{father(alice)}``. The grammar has no such subscript, so
+    the text does not read back as another formula.
+    """
+    if isinstance(agent, str):
+        return agent
+    if type(agent) is Constant:
+        return _uni_name(agent.name, "agent")
+    if agent._NAMES is not None and not agent._child_nodes() and not hasattr(agent, "sort"):
+        return _uni_name(agent.name, agent._NAMES[0])
+    return None
+
+
 def _uni_wrap(node, min_prec: float) -> str:
     """Render node, parenthesising it when it binds looser than the slot allows."""
     s = _uni(node)
@@ -1531,9 +1597,10 @@ def _uni_atom(node) -> str:
     if not node.args and node.predicate in _TRUTH_GLYPH:
         # The truth constants, which every unicode grammar mode reads back.
         return _TRUTH_GLYPH[node.predicate][0]
+    name = _uni_name(node.predicate, "predicate")
     if not node.args:
-        return node.predicate
-    return f"{node.predicate}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
+        return name
+    return f"{name}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
 
 
 def _uni_term_prec(node) -> int:
@@ -1602,8 +1669,17 @@ def key_text(node) -> str:
 
 
 def _constant_name_text(name) -> str:
-    """The text of the name of a constant in the rendering that is running."""
-    return name if _BARE_CONSTANTS.get() else constant_text(name)
+    """The text of the name of a constant in the rendering that is running.
+
+    Under a ``λ`` of its name a constant is quoted although its bare name is a word: ``λfoo. P(foo)``
+    applies ``P`` to the parameter and ``λfoo. P('foo')`` to the constant.
+    """
+    if _BARE_CONSTANTS.get():
+        return name
+    text = constant_text(name)
+    if text == name and _ENCLOSING_BINDERS.get()[0].get(name) == "lambda":
+        return f"'{name}'"
+    return text
 
 
 def _uni_term(node) -> str:
@@ -1625,7 +1701,7 @@ def _uni_term(node) -> str:
     if cls == "Constant":
         return _constant_name_text(node.name)
     if cls in ("Variable", "LambdaVar", "PredicateTerm"):
-        return node.name
+        return _uni_name(node.name, node._NAMES[0])
     if cls == "Number":
         return _number_text(node.value)
     if cls == "SortedConstant":
@@ -1635,22 +1711,24 @@ def _uni_term(node) -> str:
         return f"μ({_uni_term(node.entity)}, {_uni_term(node.dimension)})"
     if cls == "Cardinality":
         # |{v : φ}| — a set-cardinality term; φ renders at the full formula level.
-        return "|{" + node.variable.name + " : " + _uni(node.formula) + "}|"
+        return "|{" + node.variable.name + " : " + _uni_scope(node, 0) + "}|"
     if cls == "SortedCardinality":
         # |{v:S : φ}| — a sort-restricted set-cardinality term.
         return ("|{" + node.variable.name + ":" + node.sort + " : "
-                + _uni(node.formula) + "}|")
+                + _uni_scope(node, 0) + "}|")
     if cls == "Function":
         if node.name in _UNI_ARITH_OPS and len(node.args) == 2:
             p = _uni_term_prec(node)
             left = _uni_term_wrap(node.args[0], p, is_right=False)
             right = _uni_term_wrap(node.args[1], p, is_right=True)
             return f"{left} {node.name} {right}"
-        return f"{node.name}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
+        return (f"{_uni_name(node.name, 'function')}("
+                + ", ".join(_uni_term(a) for a in node.args) + ")")
     if cls == "Application":
         head, args = _uni_spine(node)
         if isinstance(head, (LambdaVar, Variable, Constant)) and args:
-            return f"{head.name}(" + ", ".join(_uni_term(a) for a in args) + ")"
+            return (f"{_uni_name(head.name, head._NAMES[0])}("
+                    + ", ".join(_uni_term(a) for a in args) + ")")
         return f"({_uni(node.func)})({_uni(node.arg)})"
     # Atoms / other formula nodes are not valid terms; best-effort fall-through.
     return _uni(node)
@@ -1677,10 +1755,11 @@ def _uni(node) -> str:
             # wrapped at the prefix level.
             return spec.unicode + _uni_wrap(node.formula, 4)
         if fix == "agent_prefix":
-            # K_<agent> / B_<agent>: glyph, agent's name, space, then wrapped operand.
+            # K_<agent> / B_<agent>: glyph, the agent, space, then wrapped operand.
             # The agent is a term (Variable/Constant); a bare string is also accepted.
-            agent = node.agent
-            agent = agent if isinstance(agent, str) else getattr(agent, "name", None) or agent.to_unicode_str()
+            agent = _uni_agent(node.agent)
+            if agent is None:
+                agent = "{" + _uni_term(node.agent) + "}"
             return f"{spec.unicode}{agent} " + _uni_wrap(node.formula, 4)
         if fix == "binary_until":
             # Ⓤ right-assoc: left slot same_level_ops (≥3), right slot until (≥2.5).
@@ -1697,26 +1776,26 @@ def _uni(node) -> str:
             return f"{left} {spec.unicode} {right}"
 
     if cls == "Quantifier":
-        return f"{node.type}{node.variable.name} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.variable.name} " + _uni_scope(node, 4)
     if cls == "Count":
         # ∃≥n / ∃≤n / ∃=n x  body  (binds as tightly as a quantifier).
         return (f"{_COUNT_OPS[node.op]}{node.n.value} {node.variable.name} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "SortedCount":
         # ∃≥n / ∃≤n / ∃=n x:S  body  (sorted counting quantifier).
         return (f"{_COUNT_OPS[node.op]}{node.n.value} {node.variable.name}:{node.sort} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "SlashedExists":
         # ∃x/{y, z}  body  (IF-logic slashed existential; binds like a quantifier).
         return (f"∃{node.variable.name}/{{{', '.join(node.slashed)}}} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "Nominal":
         # A hybrid nominal renders as its bare (NAME-legal) name.
-        return node.name
+        return _uni_name(node.name, "nominal")
     if cls == "Down":
         # ↓x.body  (binds as tightly as a quantifier — see _UNI_BASE_PREC; the
         # "." separator mirrors the grammar and Lambda's own "λx. body").
-        return f"↓{node.variable.name}." + _uni_wrap(node.formula, 4)
+        return f"↓{node.variable.name}." + _uni_scope(node, 4)
     if cls == "One":
         # The multiplicative unit of the linear mode.
         return "𝟙"
@@ -1736,15 +1815,15 @@ def _uni(node) -> str:
         # The dependence atom =(t1, …, tn); terms render at the term level.
         return "=(" + ", ".join(_uni_term(a) for a in node.args) + ")"
     if cls == "SortedQuantifier":
-        return f"{node.type}{node.variable.name}:{node.sort} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.variable.name}:{node.sort} " + _uni_scope(node, 4)
     if cls == "SecondOrderQuantifier":
         # Arity is NOT printed: it is re-inferred from the body on re-parse, so
         # printing it would break the round-trip. e.g. ∀P P(x, y).
-        return f"{node.type}{node.predicate} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.predicate} " + _uni_scope(node, 4)
 
     if cls == "Lambda":
         # Body extends rightward through the whole formula; never wrapped here.
-        return f"λ{node.param.name}. " + _uni(node.body)
+        return f"λ{node.param.name}. " + _uni_scope(node, 0)
     if cls == "Application":
         # (func)(arg): both sides are delimited by parens in the grammar.
         return f"({_uni(node.func)})({_uni(node.arg)})"
@@ -1776,15 +1855,29 @@ _LATEX_ARITH = {"+": "+", "-": "-", "*": "\\cdot", "/": "/"}
 _LATEX_QUANT = {"∀": "\\forall", "∃": "\\exists"}
 
 
-def _latex_escape(name: str) -> str:
-    """Escape LaTeX math-mode specials in a verbatim symbol name.
+#: The ten characters LaTeX does not read as themselves, and what writes each in math mode.
+_LATEX_SPECIALS = str.maketrans({
+    "\\": "\\backslash ", "{": "\\{", "}": "\\}", "$": "\\$", "&": "\\&", "#": "\\#",
+    "%": "\\%", "_": "\\_", "^": "\\hat{\\ }", "~": "\\tilde{\\ }",
+})
 
-    Only the underscore can occur in a grammar-produced name (a c_-prefixed
-    constant such as ``c_zero``); left bare it would be read as the subscript
-    operator, so it is backslash-escaped. Other name classes (variables,
-    predicates, functions, sorts) cannot contain LaTeX specials.
+
+def _latex_escape(name: str) -> str:
+    """A symbol name as LaTeX math-mode text, with every LaTeX special escaped.
+
+    Every place that writes a name of the formula writes it through this function: a constant (in
+    quotes it may hold any character, ``'50% off'``), and also a variable, a predicate
+    (``Has_bond_to``), a function, a sort, an agent and a nominal. Left bare, ``%`` would
+    turn the rest of the formula into a comment and ``_`` would be the subscript operator.
     """
-    return name.replace("_", "\\_")
+    return name.translate(_LATEX_SPECIALS)
+
+
+def _latex_agent(agent) -> str:
+    """An agent term as the text of a subscript: its name, or the whole term when it is no name."""
+    if isinstance(agent, str):
+        return _latex_escape(agent)
+    return _latex_term(agent)
 
 
 def _latex_wrap(node, min_prec: float) -> str:
@@ -1809,7 +1902,7 @@ def _latex_term(node) -> str:
     if cls == "Number":
         return _number_text(node.value)
     if cls == "SortedConstant":
-        return f"{_latex_escape(node.name)}{{:}}\\mathrm{{{node.sort}}}"
+        return f"{_latex_escape(node.name)}{{:}}\\mathrm{{{_latex_escape(node.sort)}}}"
     if cls == "Measure":
         return f"\\mu({_latex_term(node.entity)}, {_latex_term(node.dimension)})"
     if cls == "Cardinality":
@@ -1817,7 +1910,7 @@ def _latex_term(node) -> str:
                 + _latex(node.formula) + "\\}\\rvert")
     if cls == "SortedCardinality":
         return ("\\lvert\\{" + _latex_escape(node.variable.name)
-                + "{:}\\mathrm{" + node.sort + "} : "
+                + "{:}\\mathrm{" + _latex_escape(node.sort) + "} : "
                 + _latex(node.formula) + "\\}\\rvert")
     if cls == "Function":
         if node.name in _UNI_ARITH_OPS and len(node.args) == 2:
@@ -1831,11 +1924,11 @@ def _latex_term(node) -> str:
             if _uni_term_prec(right) < p or (_uni_term_prec(right) == p):
                 rs = f"({rs})"
             return f"{ls} {_LATEX_ARITH[node.name]} {rs}"
-        return f"{node.name}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
+        return f"{_latex_escape(node.name)}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
     if cls == "Application":
         head, args = _uni_spine(node)
         if isinstance(head, (LambdaVar, Variable, Constant)) and args:
-            return f"{head.name}(" + ", ".join(_latex_term(a) for a in args) + ")"
+            return f"{_latex_escape(head.name)}(" + ", ".join(_latex_term(a) for a in args) + ")"
         return f"({_latex(node.func)})({_latex(node.arg)})"
     return _latex(node)
 
@@ -1845,9 +1938,10 @@ def _latex_atom(node) -> str:
         return f"{_latex_term(node.args[0])} {_LATEX_COMPARE[node.predicate]} {_latex_term(node.args[1])}"
     if not node.args and node.predicate in _TRUTH_GLYPH:
         return _TRUTH_GLYPH[node.predicate][1]
+    name = _latex_escape(node.predicate)
     if not node.args:
-        return node.predicate
-    return f"{node.predicate}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
+        return name
+    return f"{name}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
 
 
 def _latex(node) -> str:
@@ -1870,9 +1964,8 @@ def _latex(node) -> str:
         if fix == "prefix":
             return spec.latex + _latex_wrap(node.formula, 4)
         if fix == "agent_prefix":
-            agent = node.agent
-            agent = agent if isinstance(agent, str) else getattr(agent, "name", None) or agent.to_unicode_str()
-            return f"{spec.latex}_{{{agent}}} " + _latex_wrap(node.formula, 4)
+            agent = node.agent.name if type(node.agent).__name__ == "Nominal" else node.agent
+            return f"{spec.latex}_{{{_latex_agent(agent)}}} " + _latex_wrap(node.formula, 4)
         if fix == "binary_until":
             return f"{_latex_wrap(node.left, 3)} {spec.latex} {_latex_wrap(node.right, 2.5)}"
         if fix == "binary_iff":
@@ -1885,18 +1978,20 @@ def _latex(node) -> str:
             return f"{left} {spec.latex} {right}"
 
     if cls == "Quantifier":
-        return f"{_LATEX_QUANT[node.type]} {node.variable.name}\\, " + _latex_wrap(node.formula, 4)
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.variable.name)}\\, "
+                + _latex_wrap(node.formula, 4))
     if cls == "Count":
         rel = {"ge": "\\geq", "le": "\\leq", "eq": "="}[node.op]
-        return (f"\\exists^{{{rel} {node.n.value}}} {node.variable.name}\\, "
+        return (f"\\exists^{{{rel} {node.n.value}}} {_latex_escape(node.variable.name)}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SortedCount":
         rel = {"ge": "\\geq", "le": "\\leq", "eq": "="}[node.op]
-        return (f"\\exists^{{{rel} {node.n.value}}} {node.variable.name}{{:}}\\mathrm{{{node.sort}}}\\, "
+        return (f"\\exists^{{{rel} {node.n.value}}} {_latex_escape(node.variable.name)}"
+                f"{{:}}\\mathrm{{{_latex_escape(node.sort)}}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SlashedExists":
         slashed = ", ".join(_latex_escape(n) for n in node.slashed)
-        return (f"\\exists {node.variable.name} / \\{{{slashed}\\}}\\, "
+        return (f"\\exists {_latex_escape(node.variable.name)} / \\{{{slashed}\\}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "Nominal":
         return f"\\mathsf{{{_latex_escape(node.name)}}}"
@@ -1917,14 +2012,16 @@ def _latex(node) -> str:
     if cls == "Dependence":
         return "{=}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
     if cls == "SortedQuantifier":
-        return (f"{_LATEX_QUANT[node.type]} {node.variable.name}{{:}}\\mathrm{{{node.sort}}}\\, "
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.variable.name)}"
+                f"{{:}}\\mathrm{{{_latex_escape(node.sort)}}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SecondOrderQuantifier":
         # Arity is not rendered (mirrors the Unicode renderer). e.g. \forall P\, P(x).
-        return f"{_LATEX_QUANT[node.type]} {node.predicate}\\, " + _latex_wrap(node.formula, 4)
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.predicate)}\\, "
+                + _latex_wrap(node.formula, 4))
 
     if cls == "Lambda":
-        return f"\\lambda {node.param.name}.\\, " + _latex(node.body)
+        return f"\\lambda {_latex_escape(node.param.name)}.\\, " + _latex(node.body)
     if cls == "Application":
         return f"({_latex(node.func)})({_latex(node.arg)})"
 

@@ -528,7 +528,15 @@ class Node:
         U+2029 or a surrogate (``ValueError``), and a name that is not a string
         (``TypeError``). The names of functions, predicates, variables, sorts,
         the subscript of a modal operator (``K_a``) and nominals have no quoted
-        form and are written as they are.
+        form and are written as they are. A compound agent term is written whole,
+        in braces (``K_{father(alice)} P``), which no parser reads.
+
+        **A name is refused where the text would bind it otherwise than the node.**
+        The text gives a name to the innermost binder that has it. The constant agent
+        ``a`` under ``∀a`` would read as the bound agent, and the predicate ``P`` under
+        ``λP`` as the parameter, so a node that holds one has no text. (A constant in
+        term position has the quoted form: ``λfoo. P('foo')``.) ``substitute`` and
+        ``beta_reduce`` rename the binder and never make such a node.
 
         A route that uses the printed text of an atom as a KEY (a valuation, a
         table of a model, an order, an identifier of a target) does not use this
@@ -536,7 +544,8 @@ class Node:
         form existed (``key_text`` in ``_msfl_nodes.py``).
 
         Raises:
-            ValueError: a constant of the node has a name that has no text.
+            ValueError: a constant of the node has a name that has no text, or a name
+                stands in the scope of a binder the text would wrongly give it to.
             TypeError: a constant of the node has a name that is not a string.
         """
         from ._msfl_nodes import _uni
@@ -546,8 +555,9 @@ class Node:
         """Render this node as a LaTeX math-mode string (no surrounding $…$).
 
         Uses the same precedence-driven parenthesisation as to_unicode_str.
-        Symbol/function/predicate names are emitted verbatim (no \\mathrm
-        wrapping). The renderer lives in _msfl_nodes.py (imported lazily) so it
+        Symbol/function/predicate names are emitted without a \\mathrm
+        wrapping, with the characters LaTeX reads as commands escaped
+        (``Has\\_bond\\_to``, ``50\\% off``). The renderer lives in _msfl_nodes.py (imported lazily) so it
         can dispatch over both FOL and MSFL/lambda nodes.
 
         A constant is written by its name here, never in quotes: the LaTeX text
@@ -2891,7 +2901,9 @@ class ParserOp:
                 connectives — kept inline so the error-path terminal patterns
                 match the legacy grammars byte-for-byte).
     terminal_def  : the full terminal declaration line (e.g. 'BOX: "□"' or
-                'KNOWS.5: /K_.../'), or "" when terminal_name is "".
+                'KNOWS.5: /K_%%BARE_NAME%%/', where the marker stands for the
+                pattern of a name, see _identifiers.BARE_NAME_MARKER), or ""
+                when terminal_name is "".
     grammar  : the right-hand side of the grammar alternative this op contributes,
                 already referencing the shared rule names (e.g. '"¬" prefix',
                 'BOX prefix', or '(FORALL | EXISTS) VARIABLE prefix'). For a
@@ -3206,7 +3218,11 @@ def build_grammar(mode: str) -> str:
     for op in ops:
         if op.terminal_def and op.terminal_name not in seen_terms:
             seen_terms.add(op.terminal_name)
-            term_defs.append(op.terminal_def)
+            definition = op.terminal_def
+            if _identifiers.BARE_NAME_MARKER in definition:
+                definition = definition.replace(_identifiers.BARE_NAME_MARKER,
+                                                _identifiers.bare_name_pattern())
+            term_defs.append(definition)
     # The generated identifier terminals (PREDICATE, CONSTANT, NAME, VARIABLE,
     # and SORT for the sorted modes) go first, ahead of any modal/temporal
     # operator terminal — see fol/_identifiers.py's module docstring for why

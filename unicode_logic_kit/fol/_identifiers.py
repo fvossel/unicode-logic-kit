@@ -983,6 +983,23 @@ def variable_pattern() -> str:
     return f"{_lowerish_atom()}[0-9]*"
 
 
+#: What stands for :func:`bare_name_pattern` in the terminal definition of a token that has a name
+#: fused into it (``KNOWS.5: /K_%%BARE_NAME%%/``). The definitions are registered at import time,
+#: when the character classes must not be computed yet; ``build_grammar`` puts the pattern in.
+BARE_NAME_MARKER = "%%BARE_NAME%%"
+
+
+def bare_name_pattern() -> str:
+    """A NAME or a VARIABLE: what an agent (``K_alice``, ``K_a``) and a nominal (``@world_1``,
+    ``@i``) may be called.
+
+    The agent operators and ``@`` fuse the name into one token, and this is the name in it. It is
+    built from the patterns of the two terminals a group agent (``E_{alice, a}``) and a bare
+    nominal are read with, so one name is legal in every place that takes one.
+    """
+    return f"(?:{name_pattern()}|{variable_pattern()})"
+
+
 def constant_pattern() -> str:
     """CONSTANT: the ``c_`` form (accepting Unicode letters/digits/combining
     marks after the literal ``c_``, e.g. ``c_świątek``) or the plain lowercase
