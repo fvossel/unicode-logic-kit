@@ -130,6 +130,7 @@ Public API: :func:`dependence_to_eso`, :func:`dependence_holds_eso`.
 
 from typing import FrozenSet, List, Optional, Tuple
 
+from ..fol._identifiers import fresh_variables
 from ..fol.nodes import (
     Node, Variable, Atom, Not, And, Or, Implies, Quantifier,
     Dependence, SlashedExists, SecondOrderQuantifier,
@@ -196,10 +197,11 @@ def _totality_axiom(fname: str, arity: int) -> Node:
 
     A bare ``∃y F(y)`` when ``arity == 0``, i.e. ``F`` is non-empty. That ``F`` is not
     said to be functional is the point (see the module docstring, "Total relations say
-    what functions say").
+    what functions say"). The axiom is closed, so its variables need no more than
+    names the parser reads back.
     """
-    xs = [Variable(f"_{fname}_x{i}") for i in range(arity)]
-    y0 = Variable(f"_{fname}_y0")
+    xs = [Variable(name) for name in fresh_variables(arity, letter="x")]
+    y0 = Variable(fresh_variables(1, letter="y")[0])
     return _forall_chain(xs, Quantifier("∃", y0, Atom(fname, tuple(xs) + (y0,))))
 
 

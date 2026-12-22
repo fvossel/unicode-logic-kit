@@ -8,7 +8,7 @@ import itertools
 
 import pytest
 
-from unicode_logic_kit import MSFLParser, Structure, dependence_to_eso, team_models
+from unicode_logic_kit import MSFLParser, Structure, api, dependence_to_eso, team_models
 from unicode_logic_kit.fol.nodes import Atom, SecondOrderQuantifier
 from unicode_logic_kit.hol.secondorder import to_isabelle_so, to_thf_so
 from unicode_logic_kit.semantics.secondorder import holds
@@ -32,6 +32,26 @@ def test_the_translation_writes_no_equality_the_sentence_does_not_have(text):
     assert isinstance(eso, SecondOrderQuantifier)
     assert not any(isinstance(n, Atom) and n.predicate == "=" for n in eso.walk())
     assert "feq" not in to_isabelle_so(eso) and "feq" not in to_thf_so(eso)
+
+
+@pytest.mark.parametrize("text", NO_EQUALITY + [
+    "∀x ∃z (z = x ∧ ∃y/{x} (y = x))",
+    # the sentence binds the names the axioms use as well
+    "∀x0 ∃y0 R(x0, y0)", "∀y0 ∀x1 ∃x0 (=(y0, x0) ∧ R(x0, x1))", "∀x ∃y ∃z (R(x, y) ∧ R(y, z))",
+])
+def test_the_printed_translation_reads_back_as_the_formula(text):
+    eso = dependence_to_eso(parse(text))
+    read = api.parse_any(eso.to_unicode_str())
+    assert read.ok and read.formula == eso, read.errors
+
+
+def test_a_sentence_that_uses_the_names_of_the_axioms_keeps_its_meaning():
+    # ∀x0 ∃y0 R(x0, y0) and ∀x ∃y R(x, y) are one statement: every element has a successor
+    for relation in ({(0, 1), (1, 0)}, {(0, 1)}, {(0, 0), (1, 0)}, set()):
+        structure = Structure([0, 1], predicates={("R", 2): relation})
+        expected = {a for a, _b in relation} == {0, 1}
+        for text in ("∀x0 ∃y0 R(x0, y0)", "∀x ∃y R(x, y)"):
+            assert holds(dependence_to_eso(parse(text)), structure) is expected
 
 
 @pytest.mark.parametrize("text, valid", [

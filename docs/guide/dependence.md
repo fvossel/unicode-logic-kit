@@ -161,7 +161,7 @@ dp = MSFLParser(dependence=True).parse
 sink = dp("∀x ∃y (=(y) ∧ Edge(x, y))")        # the universal-sink sentence from above
 
 eso = dependence_to_eso(sink)
-eso.to_unicode_str()[:16]              # → '∃F_y (∃_F_y_y0 F'   (∃F, then its totality axiom, then the body)
+eso.to_unicode_str()[:16]              # → '∃F_y (∃y0 F_y(y0'   (∃F, then its totality axiom, then the body)
 
 # The two independent oracles agree on both structures from above:
 holds(eso, SINK), team_models(SINK, sink)      # → (True, True)
