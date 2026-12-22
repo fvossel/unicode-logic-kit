@@ -150,7 +150,7 @@ In general, though, dependence atoms take you strictly beyond first-order logic:
 
 ## Translating to existential second-order logic: `dependence_to_eso`
 
-Väänänen's Σ¹₁ theorem is constructive: `dependence_to_eso(sentence)` realises the half that matters here, translating a dependence-logic sentence into a **classical** formula headed by existential second-order quantifiers — one `∃F` per Skolemised existential, `F` a fresh graph predicate playing the role of the witness function, plus the two first-order axioms making it total and functional. The result is an ordinary `Node` for `satisfies_so` / `hol.secondorder`, not a team-semantic object, so it is a genuine *alternative* evaluator to `team_models` rather than a wrapper around it:
+Väänänen's Σ¹₁ theorem is constructive: `dependence_to_eso(sentence)` realises the half that matters here, translating a dependence-logic sentence into a **classical** formula headed by existential second-order quantifiers — one `∃F` per Skolemised existential, `F` a fresh predicate playing the role of the witness function, plus the first-order axiom making it total: `F(x, ·)` is a non-empty set of witnesses, and the body is asked of each of them (`∀y (F(x, y) → …)`). Any function inside such an `F` is a witness function, and the graph of a witness function is such an `F`, so nothing has to say that `F` is functional, and the translation adds no `=` to the sentence. The result is an ordinary `Node` for `satisfies_so` / `hol.secondorder`, not a team-semantic object, so it is a genuine *alternative* evaluator to `team_models` rather than a wrapper around it:
 
 ```python
 from unicode_logic_kit import MSFLParser, dependence_to_eso, Structure
@@ -161,7 +161,7 @@ dp = MSFLParser(dependence=True).parse
 sink = dp("∀x ∃y (=(y) ∧ Edge(x, y))")        # the universal-sink sentence from above
 
 eso = dependence_to_eso(sink)
-eso.to_unicode_str()[:16]              # → '∃F_y (∃_F_y_y0 F'   (∃F, then its totality/functionality axioms, then the body)
+eso.to_unicode_str()[:16]              # → '∃F_y (∃_F_y_y0 F'   (∃F, then its totality axiom, then the body)
 
 # The two independent oracles agree on both structures from above:
 holds(eso, SINK), team_models(SINK, sink)      # → (True, True)
@@ -177,7 +177,7 @@ dependence_to_eso(loose)
 # guard its own existential. ... evaluate with team_satisfies / team_models instead.
 ```
 
-Faithfulness is pinned by exhaustive structure-enumeration differentials against `team_models` over the covered fragment (the development process caught and fixed a real slashed-∃ scoping subtlety this way). Once translated, the sentence also feeds `hol.secondorder`'s Isabelle/THF exporters — a route to an unbounded proof attempt that `team_models`'s brute-force search cannot offer.
+Faithfulness is pinned by exhaustive structure-enumeration differentials against `team_models` over the covered fragment (the development process caught and fixed a real slashed-∃ scoping subtlety this way). Once translated, the sentence also feeds `hol.secondorder`'s Isabelle/THF exporters — a route to an unbounded proof attempt that `team_models`'s brute-force search cannot offer. An `=` that the sentence itself writes is exported the way {doc}`second-order` describes for those exporters.
 
 ## The honest boundary
 
