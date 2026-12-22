@@ -7,7 +7,11 @@ breaking changes.
 
 ## [Unreleased]
 
-Three gaps the (F^4)OL capability survey of 2026-11-19 turned up, each closed for its whole class: a name in an Isabelle theory that is a word of Isabelle's syntax, a logic the kit decides that `api.prove` did not reach, and a search with no time limit.
+## [0.36.0] - 2026-12-22
+
+A review of every module: 334 defects fixed ("Every module reviewed" below lists them by area). A construct a function cannot treat is now refused by name where it was misread, so some calls raise that returned a wrong answer before, and exported Isabelle, THF and Lean names can differ.
+
+Before that, three gaps the (F^4)OL capability survey of 2026-11-19 turned up, each closed for its whole class: a name in an Isabelle theory that is a word of Isabelle's syntax, a logic the kit decides that `api.prove` did not reach, and a search with no time limit.
 
 ### No name in an Isabelle theory is a word of Isabelle's syntax
 
@@ -104,6 +108,7 @@ A review of all 235 modules found 334 defects, each reproduced by a script. They
 - `hets_symbol_table` raises for a class and a property that share an IRI, its lookups take `kind=`, labels are stored without escapes, and `untranslated_axioms` reports axioms it cannot match to a formula.
 - `IlpTask` refuses (or leaves out, when inferred) a predicate whose Prolog name is the target's, `pos/1` or `neg/1`, or a Prolog built-in's; `clause_to_formula` refuses a membership atom with a constant and a negated goal called before its variable has a value.
 - `HetsClient.consistency_check` takes the `translation=` that `prove` takes.
+- Measured against HETS 0.108.0 in Docker, whose live tests all pass: `owl_to_tptp` gives a file whose name or extension HETS cannot read (`a&b.owl`, no extension) one it can; `hets_symbol_table` keeps the IRI and the labels of a name of the empty prefix (`:Cat`); and the CASL and DOL writers refuse the 31 words HETS reserves beside CASL's own (`ontology`, `of`, `refined`, …), which gave a text it could not parse.
 
 #### Evaluators, model finders and evaluation
 

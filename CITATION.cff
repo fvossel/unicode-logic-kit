@@ -23,8 +23,8 @@ keywords:
   - semantic-parsing
   - autoformalization
   - NL-to-FOL
-version: 0.35.0
-date-released: "2026-10-25"
+version: 0.36.0
+date-released: "2026-12-22"
 preferred-citation:
   type: article
   title: "Advancing Natural Language Formalization to First Order Logic with Fine-tuned LLMs"
