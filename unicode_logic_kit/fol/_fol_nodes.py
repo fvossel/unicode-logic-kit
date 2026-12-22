@@ -1263,6 +1263,21 @@ def _prover9_refuse_merged_variables(node: "Node") -> None:
                               where="Node.to_prover9", subject="formula", dialect="prover9")
 
 
+def constant_symbol_name(node: "Node") -> Optional[str]:
+    """The name of the constant ``node`` is, or ``None`` when it is none.
+
+    A plain constant and a sorted one are, and so is a function of no arguments: the kit defines
+    it as the constant of its name. A route that keeps constants and functions apart asks this
+    function which of the two a node is, so that ``foo`` and ``foo()`` are one symbol on all of them.
+    """
+    if node._NAMES is None:
+        return None
+    kind, name_field = node._NAMES
+    if kind == "constant" or (kind == "function" and not getattr(node, "args")):
+        return getattr(node, name_field)
+    return None
+
+
 def _prover9_refuse_merged_constants(node: "Node") -> None:
     """Refuse ``node`` by name when two of its constants would be written as one word.
 
@@ -1274,9 +1289,9 @@ def _prover9_refuse_merged_constants(node: "Node") -> None:
     """
     written: Dict[str, str] = {}
     for inner in node.walk():
-        if inner._NAMES is None or inner._NAMES[0] not in ("constant", "function") or getattr(inner, "args", ()):
+        name = constant_symbol_name(inner)
+        if name is None:
             continue
-        name = inner.name
         word = constant_name_to_ascii(name)
         first = written.setdefault(word, name)
         if first != name:
@@ -1905,7 +1920,11 @@ class Number(Node):
 
 @dataclass(frozen=True)
 class Function(Node):
-    """A function application node, covering both named functions and arithmetic operators."""
+    """A function application node, covering both named functions and arithmetic operators.
+
+    A function of no arguments is the constant of its name (:func:`constant_symbol_name`): the two
+    nodes are not equal, and every route reads them as one symbol.
+    """
 
     _IS_TERM = True
     _NAMES = ("function", "name")

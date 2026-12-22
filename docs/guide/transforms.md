@@ -507,9 +507,9 @@ comp_formula.to_prover9()
 
 ```
 
-`to_tptp()` of one formula writes the arithmetic spelling: `$less`, `$sum` and a bare numeral are TPTP's own arithmetic, which a prover reads as arithmetic. `to_prover9()` writes no arithmetic, because Prover9 has none: `<` and `+` are uninterpreted symbols there, and a numeral is a quoted constant (`"5"`, see below). The TPTP problem writers (see "Building a TPTP problem for a prover" in {doc}`classical-reasoning`) write a comparison, an arithmetic operator and a numeral as an ordinary renamed predicate, function and constant of the problem, and record the renaming; only the typed arithmetic writer (the TFA writer, `sort="int"` / `sort="real"`) keeps the dollar-words.
+`to_tptp()` of one formula writes the arithmetic spelling: `$less`, `$sum` and a bare numeral are TPTP's own arithmetic, which a prover reads as arithmetic. Each of these words has one number of arguments: the minus of one argument is `$uminus`, and a symbol at a number of arguments TPTP has no word for is refused. `to_prover9()` writes no arithmetic, because Prover9 has none: `<` and `+` are uninterpreted symbols there, and a numeral is a quoted constant (`"5"`, see below). The TPTP problem writers (see "Building a TPTP problem for a prover" in {doc}`classical-reasoning`) write a comparison, an arithmetic operator and a numeral as an ordinary renamed predicate, function and constant of the problem, and record the renaming; only the typed arithmetic writer (the TFA writer, `sort="int"` / `sort="real"`) keeps the dollar-words.
 
-`to_latex()` renders sorts as `\forall x{:}\mathrm{Human}\,` and the strong Łukasiewicz operators as `\otimes` / `\oplus`; symbol and predicate names are emitted verbatim. TPTP lowercases predicates and uppercases variables per its convention. Second-order formulas reject `to_z3` / `to_prover9` / `to_tptp` — round-trip those (and modal / fuzzy) through LaTeX or JSON instead.
+`to_latex()` renders sorts as `\forall x{:}\mathrm{Human}\,` and the strong Łukasiewicz operators as `\otimes` / `\oplus`; names are emitted as they are, with the characters LaTeX reads as commands escaped (`Has\_part`). TPTP lowercases predicates and uppercases variables per its convention. Second-order formulas reject `to_z3` / `to_prover9` / `to_tptp` — round-trip those (and modal / fuzzy) through LaTeX or JSON instead.
 
 ```python
 # Sorts, modal operators, and strong Łukasiewicz connectives in LaTeX:
@@ -756,14 +756,15 @@ names.reverse()[s.formula.predicate]           # → 'Http___ex_org_Thing'  (rec
 
 Pass the returned `NameMapping` back in (`sanitize_names(node, names)`) — or use
 `sanitize_all` — to keep the same IRI mapped to the same token across every formula of a
-problem. Predicates become `[A-Z]…`, functions multi-letter lowercase, constants keep a
+problem. Predicates (and sorts) become `[A-Z]…`, functions `[a-z]…`, constants keep a
 legal bare name or take the `c_…` form, and variables keep `[a-z][0-9]*` or map to
-`v0`/`v1`/….
+`v0`/`v1`/…. A legal name keeps its token whatever other names the problem has, and the truth
+constants `⊤` / `⊥` are not names and stay.
 
 Each symbol class is rewritten to its own legal shape. A single-letter constant takes the
 explicit `c_…` form, a bare word that is no variable (the printer's own spelling of that
-constant, `'a'`, keeps the name but is a quoted constant, not a bare word), and a function
-that is too short to be a `NAME` is padded:
+constant, `'a'`, keeps the name but is a quoted constant, not a bare word), while a function is
+told from a variable by its arguments, so `f1(x)` stays:
 
 ```python
 from unicode_logic_kit import Atom, Constant, Function, Variable
@@ -771,7 +772,7 @@ from unicode_logic_kit import Atom, Constant, Function, Variable
 g = Atom("Likes", [Constant("a"), Function("f1", [Variable("x")])])
 s, _ = sanitize_names(g)
 s.to_unicode_str()
-# → 'Likes(c_a, f1fn(x))'   (constant a → c_a; one-letter function f1 → f1fn)
+# → 'Likes(c_a, f1(x))'     (constant a → c_a; the function f1 is legal as it is)
 MSFLParser().parse(s.to_unicode_str()) == s     # → True
 ```
 
