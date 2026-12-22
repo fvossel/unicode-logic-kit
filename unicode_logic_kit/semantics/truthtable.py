@@ -160,6 +160,7 @@ class TruthTable:
                 f"<tbody>{''.join(body_rows)}</tbody></table>")
 
 
+@time_limited
 def truth_table(formula: Node, logic: str = "classical") -> TruthTable:
     """Compute the :class:`TruthTable` of a propositional ``formula`` under ``logic``.
 
@@ -193,6 +194,7 @@ def is_tautology(formula: Node, logic: str = "classical") -> bool:
     return truth_table(formula, logic).is_tautology
 
 
+@time_limited
 def is_contradiction(formula: Node, logic: str = "classical") -> bool:
     """True iff ``formula`` is designated under no assignment."""
     return truth_table(formula, logic).is_contradiction

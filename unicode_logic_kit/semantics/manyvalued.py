@@ -51,6 +51,10 @@ valuation as it stands: the atom ``P(x)`` of a free variable is one more key of 
 An atom is a letter named by the text it prints as. Two different atoms that print alike
 (the numeral ``1`` and a constant named ``1``, a free variable ``x`` and a constant named
 ``x``) would be read as one letter, so a problem that has such a pair is refused by name.
+An identity (``a = b``, ``a ≠ b``) and an atom that holds a cardinality term are no letters:
+their truth is fixed by what the terms denote and by the formula inside, and no term is
+interpreted here, so ``a = a`` would come out not valid. They are refused by name too, by the
+deciders and the evaluator alike.
 
 Łukasiewicz (fuzzy), sorted, lambda, and modal nodes carry no classical
 three-valued reading here and raise ``NotImplementedError``. A sorted constant
@@ -79,6 +83,7 @@ from ..fol.nodes import (
     substitute,
 )
 from ..fol._truth_constants import truth_value as _truth_value
+from ._modal_reject import reject_equality_in
 from .._deadline import time_limited
 
 # The three truth values, smallest first: false < undefined/both < true.
@@ -230,7 +235,29 @@ def kleene_value(formula: Node,
         TypeError: the node is a bare term, not a formula, or otherwise
             unsupported.
     """
+    refuse_interpreted_atoms([formula], "manyvalued.kleene_value")
     return _kleene_value(formula, valuation, domain, AtomKeys("manyvalued.kleene_value", "refuse"))
+
+
+def refuse_interpreted_atoms(formulas: Sequence[Node], caller: str) -> None:
+    """Refuse an identity atom, and an atom over a cardinality term, anywhere in ``formulas``.
+
+    Shared by every many-valued route (the deciders and evaluators here and in
+    :mod:`~unicode_logic_kit.semantics.matrix`): an atom is one of the values of the matrix
+    under a valuation of letters, and no term is interpreted.
+
+    Raises:
+        NotImplementedError: naming ``caller`` and the atom.
+    """
+    for formula in formulas:
+        reject_equality_in(
+            formula, caller, "the many-valued semantics",
+            atom_reading="an atom is a letter that a valuation gives one of the truth values, "
+                         "named by the text it prints as",
+            consequence="so 'a = a' would not be valid, and 'a ≠ b' would not entail "
+                        "'¬(a = b)'",
+            instead="Decide identity classically with unicode_logic_kit.api.prove, or name the "
+                    "fact by an ordinary atom of your own.")
 
 
 def _kleene_value(formula: Node, valuation: Dict[str, float],
@@ -346,8 +373,10 @@ def _atom_keys(*formulas: Node, route: str = "manyvalued") -> List[str]:
     The key is the text of each atom with every constant written by its name — these are the
     independent variables enumerated over ``{0.0, 0.5, 1.0}``. A sorted constant, and
     two different atoms that print alike, are refused by name (``route`` names the
-    caller in the message).
+    caller in the message), and so are the atoms that are no letters
+    (:func:`refuse_interpreted_atoms`).
     """
+    refuse_interpreted_atoms(formulas, route)
     return AtomKeys(route, "refuse").letters(formulas)
 
 
@@ -515,8 +544,9 @@ def is_valid(formula: Node, logic: str = "K3",
         domain: constant names for any quantifiers; required if quantified.
 
     Raises:
-        NotImplementedError: a sorted construct, or two different atoms that print alike
-            (see the module docstring).
+        NotImplementedError: a sorted construct, an identity atom or an atom over a
+            cardinality term, or two different atoms that print alike (see the module
+            docstring).
     """
     designated = _designated_set(logic)
     for instance in _parameter_instances([formula], domain):
@@ -574,8 +604,9 @@ def entails(premises: Sequence[Node], conclusion: Node, logic: str = "K3",
         domain: constant names for any quantifiers; required if quantified.
 
     Raises:
-        NotImplementedError: a sorted construct, or two different atoms that print alike
-            (see the module docstring).
+        NotImplementedError: a sorted construct, an identity atom or an atom over a
+            cardinality term, or two different atoms that print alike (see the module
+            docstring).
     """
     designated = _designated_set(logic)
     premises = list(premises)

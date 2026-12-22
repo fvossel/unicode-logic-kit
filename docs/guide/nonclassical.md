@@ -455,7 +455,7 @@ reduce_announcements(mp.parse("[P!]ⒼQ"))
 # unicode_logic_kit.semantics.kripke.satisfies_modal ...
 ```
 
-A **hybrid-logic nominal** under an announcement is refused for the same reason, in the other direction: a nominal names exactly one world, and the announcement might delete that very world — `satisfies_modal` again has no such restriction, since it evaluates the announcement against the model directly rather than rewriting the formula.
+A **hybrid-logic nominal** under an announcement is refused for the same reason, in the other direction: a nominal names exactly one world, and the announcement might delete that very world — `satisfies_modal` again evaluates the announcement against the model directly rather than rewriting the formula. The announced model keeps every nominal whose world survives; a formula that needs a nominal whose world the announcement deleted has no value there, and `satisfies_modal` raises a `ValueError` that says so.
 
 ## Counterfactual conditionals
 

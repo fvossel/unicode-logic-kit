@@ -33,14 +33,14 @@ names ``"K3"`` / ``"LP"`` / ``"FDE"`` to them.
 
 from dataclasses import dataclass
 from itertools import product
-from typing import Callable, Dict, FrozenSet, Hashable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Hashable, List, Optional, Sequence, Tuple, Union
 
 from ..fol.nodes import Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier
 from ..fol._atom_keys import AtomKeys, atom_key, find_own_key
 from ..fol._truth_constants import truth_value as _truth_value
 from . import manyvalued as _manyvalued
 from .manyvalued import (_atom_keys, _instantiate, _ground, _parameter_instances,
-                         _reject_if_unsupported, MAX_MODELS)
+                         _reject_if_unsupported, refuse_interpreted_atoms, MAX_MODELS)
 from .._deadline import time_limited
 
 Value = Hashable
@@ -135,9 +135,32 @@ def _check(v: Value, vset, name: str) -> Value:
     return v
 
 
+def _matrix_of(matrix: Union[TruthMatrix, str]) -> TruthMatrix:
+    """The matrix an argument stands for: a :class:`TruthMatrix`, or a name in :data:`MATRICES`.
+
+    Raises:
+        ValueError: a string that names no built-in matrix.
+        TypeError: anything else.
+    """
+    if isinstance(matrix, TruthMatrix):
+        return matrix
+    if isinstance(matrix, str):
+        if matrix in MATRICES:
+            return MATRICES[matrix]
+        raise ValueError(f"unknown truth matrix {matrix!r}; the built-in ones are "
+                         f"{sorted(MATRICES)}, and any other is given as a TruthMatrix.")
+    raise TypeError(f"a truth matrix is a TruthMatrix or the name of a built-in one "
+                    f"({sorted(MATRICES)}), got {type(matrix).__name__}.")
+
+
 def matrix_value(formula: Node, valuation: Dict[str, Value],
-                 matrix: TruthMatrix, domain: Optional[Sequence[str]] = None) -> Value:
+                 matrix: Union[TruthMatrix, str],
+                 domain: Optional[Sequence[str]] = None) -> Value:
     """Evaluate ``formula`` to a matrix value under ``valuation``.
+
+    ``matrix`` is a :class:`TruthMatrix`, or the name of a built-in one (a key of
+    :data:`MATRICES`), here and in :func:`matrix_is_valid`, :func:`matrix_is_satisfiable`
+    and :func:`matrix_entails`.
 
     ``valuation`` maps each ground atom's key (the text it prints as, with every constant
     written by its name: ``'P(a)'``; the text of the atom as a formula, ``"P('a')"``, is
@@ -150,8 +173,11 @@ def matrix_value(formula: Node, valuation: Dict[str, Value],
     sorted constant inside an atom and a pair of different atoms that print alike (the
     numeral ``1`` and a constant named ``1``, a free variable ``x`` and a constant
     named ``x``), which one key of the valuation could not tell apart. The atom ``P(x)``
-    of a free variable is one more key of the valuation.
+    of a free variable is one more key of the valuation. An identity atom and an atom over
+    a cardinality term are refused by name: no term is interpreted here.
     """
+    matrix = _matrix_of(matrix)
+    refuse_interpreted_atoms([formula], "matrix_value")
     return _matrix_value(formula, valuation, matrix, domain,
                          AtomKeys("matrix_value", "refuse"))
 
@@ -224,7 +250,7 @@ def _prepare(formulas: Sequence[Node], matrix: TruthMatrix,
 
 
 @time_limited
-def matrix_is_valid(formula: Node, matrix: TruthMatrix,
+def matrix_is_valid(formula: Node, matrix: Union[TruthMatrix, str],
                     domain: Optional[Sequence[str]] = None) -> bool:
     """True iff ``formula`` is designated under *every* assignment over ``matrix``.
 
@@ -234,8 +260,10 @@ def matrix_is_valid(formula: Node, matrix: TruthMatrix,
     parameter: one element of ``domain``, and the formula is valid when it is designated
     under every assignment of the domain's elements to its free variables as well (see
     :mod:`~unicode_logic_kit.semantics.manyvalued`). A sorted constant, and two different
-    atoms that print alike, are refused by name with ``NotImplementedError``.
+    atoms that print alike, are refused by name with ``NotImplementedError``, and so are an
+    identity atom and an atom over a cardinality term.
     """
+    matrix = _matrix_of(matrix)
     for instance in _parameter_instances([formula], domain):
         keys, (grounded,) = _prepare(instance, matrix, domain, "matrix_is_valid")
         if not all(
@@ -248,7 +276,7 @@ def matrix_is_valid(formula: Node, matrix: TruthMatrix,
 
 
 @time_limited
-def matrix_is_satisfiable(formula: Node, matrix: TruthMatrix,
+def matrix_is_satisfiable(formula: Node, matrix: Union[TruthMatrix, str],
                           domain: Optional[Sequence[str]] = None) -> bool:
     """True iff ``formula`` is designated under *some* assignment over ``matrix``.
 
@@ -256,6 +284,7 @@ def matrix_is_satisfiable(formula: Node, matrix: TruthMatrix,
     formula is satisfiable when it is under some assignment of the domain's elements to
     its free variables (see :func:`matrix_is_valid`).
     """
+    matrix = _matrix_of(matrix)
     for instance in _parameter_instances([formula], domain):
         keys, (grounded,) = _prepare(instance, matrix, domain, "matrix_is_satisfiable")
         if any(
@@ -268,7 +297,7 @@ def matrix_is_satisfiable(formula: Node, matrix: TruthMatrix,
 
 
 @time_limited
-def matrix_entails(premises: Sequence[Node], conclusion: Node, matrix: TruthMatrix,
+def matrix_entails(premises: Sequence[Node], conclusion: Node, matrix: Union[TruthMatrix, str],
                    domain: Optional[Sequence[str]] = None) -> bool:
     """True iff every assignment designating all ``premises`` designates ``conclusion``.
 
@@ -278,6 +307,7 @@ def matrix_entails(premises: Sequence[Node], conclusion: Node, matrix: TruthMatr
     the same in the premises and the conclusion, and the conclusion must follow under every
     assignment of the domain's elements to the free variables (see :func:`matrix_is_valid`).
     """
+    matrix = _matrix_of(matrix)
     formulas = list(premises) + [conclusion]
     for instance in _parameter_instances(formulas, domain):
         keys, grounded = _prepare(instance, matrix, domain, "matrix_entails")

@@ -94,12 +94,13 @@ from ..fol.nodes import (
     Constant, Variable, Function, substitute,
 )
 from ..fol._so_nodes import SecondOrderQuantifier
-from ..fol._atom_keys import find_key
-from ..fol._msfl_nodes import key_text, sort_axioms
+from ..fol._atom_keys import AtomKeys
+from ..fol._msfl_nodes import sort_axioms
 from ..fol._free_parameters import parameterize
 from ..fol._numeral_symbols import numerals_as_constants, numeral_name
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import reject_equality_in
+from ._names import EvaluationNames, refuse_alike_individuals
 from .._deadline import time_limited
 
 
@@ -234,12 +235,18 @@ class IntKripkeModel:
     its name, ``P(a)`` for the atom ``P`` of the constant ``a``; the text of the atom as a
     formula, ``P('a')``, is read as the same key, and a table that holds both spellings with
     different sets of worlds is refused). Build directly, or let :func:`int_countermodel`
-    produce one, keyed by the names.
+    produce one, keyed by the names. An individual of ``domains`` is any hashable value and is
+    named in a key by its text (``P(7)`` for the individual ``7``); two individuals of one
+    name (``7`` and ``"7"``) are refused with ``ValueError``.
     """
 
     upset: Dict[int, FrozenSet[int]]
     valuation: Dict[str, FrozenSet[int]]
     domains: Optional[Dict[int, FrozenSet]] = None
+
+    def __post_init__(self) -> None:
+        if self.domains is not None:
+            refuse_alike_individuals(self.domains.values(), "IntKripkeModel")
 
     def forces(self, world: int, formula: Node) -> bool:
         """Return whether ``world`` forces ``formula`` (the intuitionistic clauses).
@@ -248,7 +255,19 @@ class IntKripkeModel:
         be **increasing** along the order): ``w ⊩ ∀x φ`` iff for every later ``w' ≥ w``
         and every ``d ∈ D_{w'}``, ``w' ⊩ φ[x:=d]``; ``w ⊩ ∃x φ`` iff some ``d ∈ D_w``
         has ``w ⊩ φ[x:=d]``.
+
+        Raises:
+            NotImplementedError: an identity atom or an atom over a cardinality term occurs
+                (no term is interpreted), or two different atoms have one key.
+            ValueError: a quantifier in a model without domains, or a node the clauses do not
+                cover.
         """
+        reject_equality_in(formula, "IntKripkeModel.forces", _EQUALITY_ROUTE,
+                           atom_reading=_EQUALITY_ATOM_READING, instead=_EQUALITY_INSTEAD)
+        return self._forces(world, formula, EvaluationNames("IntKripkeModel.forces", formula))
+
+    def _forces(self, world: int, formula: Node, names: EvaluationNames) -> bool:
+        """:meth:`forces` on a formula whose atoms were checked; ``names`` records them."""
         if isinstance(formula, Quantifier):
             if self.domains is None:
                 raise ValueError(
@@ -257,11 +276,13 @@ class IntKripkeModel:
             var = formula.variable
             if formula.type in ("∀", "forall"):
                 return all(
-                    self.forces(w2, substitute(formula.formula, var, Constant(d)))
+                    self._forces(w2, substitute(formula.formula, var, names.term_of(d)),
+                                 names)
                     for w2 in self.upset[world] for d in self.domains[w2])
             if formula.type in ("∃", "exists"):
                 return any(
-                    self.forces(world, substitute(formula.formula, var, Constant(d)))
+                    self._forces(world, substitute(formula.formula, var, names.term_of(d)),
+                                 names)
                     for d in self.domains[world])
             raise ValueError(f"intuitionistic forcing: unknown quantifier {formula.type!r}")
         if isinstance(formula, Atom):
@@ -272,26 +293,28 @@ class IntKripkeModel:
             # as constants (``Constant("a")`` is ``'a'`` in the text of a formula), the
             # valuation of a model is keyed ``P(a)``, and a caller who keyed it by the text of
             # a hand-built atom, ``P('a')``, is read the same.
-            found = find_key(self.valuation, formula)
+            found = names.find(self.valuation, formula)
             return found is not None and world in self.valuation[found]
         if isinstance(formula, And):
-            return self.forces(world, formula.left) and self.forces(world, formula.right)
+            return (self._forces(world, formula.left, names)
+                    and self._forces(world, formula.right, names))
         if isinstance(formula, Or):
-            return self.forces(world, formula.left) or self.forces(world, formula.right)
+            return (self._forces(world, formula.left, names)
+                    or self._forces(world, formula.right, names))
         if isinstance(formula, Implies):
             # w ⊩ A→B  iff  for every w' ≥ w, w' ⊩ A implies w' ⊩ B.
-            return all(self.forces(w2, formula.right)
-                       for w2 in self.upset[world] if self.forces(w2, formula.left))
+            return all(self._forces(w2, formula.right, names)
+                       for w2 in self.upset[world] if self._forces(w2, formula.left, names))
         if isinstance(formula, Not):
             # w ⊩ ¬A  iff  no w' ≥ w forces A.
-            return not any(self.forces(w2, formula.formula) for w2 in self.upset[world])
+            return not any(self._forces(w2, formula.formula, names) for w2 in self.upset[world])
         if isinstance(formula, Iff):
-            return (self.forces(world, Implies(formula.left, formula.right))
-                    and self.forces(world, Implies(formula.right, formula.left)))
+            return (self._forces(world, Implies(formula.left, formula.right), names)
+                    and self._forces(world, Implies(formula.right, formula.left), names))
         if isinstance(formula, Xor):
             # Defined intuitionistically as (A ∨ B) ∧ ¬(A ∧ B).
             a, b = formula.left, formula.right
-            return self.forces(world, And(Or(a, b), Not(And(a, b))))
+            return self._forces(world, And(Or(a, b), Not(And(a, b))), names)
         raise ValueError(f"intuitionistic forcing: unsupported node "
                          f"{type(formula).__name__}")
 
@@ -304,7 +327,6 @@ def _atom_keys(formula: Node) -> List[str]:
     named ``x``) would be one letter and the formula another problem: such a pair is refused
     by name (``NotImplementedError``). ``$true`` / ``$false`` are constants, not letters.
     """
-    from ..fol._atom_keys import AtomKeys
     return AtomKeys("int_countermodel").letters([formula])
 
 
@@ -445,19 +467,26 @@ def _fo_countermodel(formula: Node, max_worlds: int, domain_elements: int,
     for node in formula.walk():
         if isinstance(node, Atom) and _truth_value(node) is None:
             preds[(node.predicate, len(node.args))] = None
+    if max_worlds < 1 or (not consts and domain_elements < 1):
+        raise ValueError(
+            f"intuitionistic: max_worlds={max_worlds} and domain_elements={domain_elements} "
+            f"leave no model to search ({len(consts)} constant(s) in the formula): a model has "
+            "a world, and every world an individual. 'No countermodel' would be said about "
+            "nothing.")
+    names = EvaluationNames("int_countermodel", formula)
     steps = 0
     for n in range(1, max_worlds + 1):
         for upset in _partial_orders(n):
             for domains in _increasing_domains(upset, consts, domain_elements):
                 pool = sorted(set().union(*domains.values()))
-                ground, seen = [], set()
-                for name, ar in preds:
+                ground = []
+                for predicate, ar in preds:
                     for tup in product(pool, repeat=ar):
-                        key = key_text(Atom(name, [Constant(t) for t in tup]))
-                        if key not in seen:
-                            seen.add(key)
-                            allowed = frozenset(w for w in upset if set(tup) <= domains[w])
-                            ground.append((key, _upclosed_subsets(upset, allowed)))
+                        # Two ground atoms with one key are refused, never merged: P over
+                        # ('a', 'a') and P over the one constant 'a, a' are two atoms.
+                        key = names.key(Atom(predicate, tuple(Constant(t) for t in tup)))
+                        allowed = frozenset(w for w in upset if set(tup) <= domains[w])
+                        ground.append((key, _upclosed_subsets(upset, allowed)))
                 keys = [k for k, _ in ground]
                 option_lists = [opts for _, opts in ground]
                 for choice in (product(*option_lists) if ground else [()]):
@@ -466,7 +495,7 @@ def _fo_countermodel(formula: Node, max_worlds: int, domain_elements: int,
                         return None
                     model = IntKripkeModel(upset, dict(zip(keys, choice)), domains)
                     for w in range(n):
-                        if not model.forces(w, formula):
+                        if not model._forces(w, formula, names):
                             return model, w
     return None
 
@@ -514,20 +543,25 @@ def int_countermodel(formula: Node, max_worlds: int = 3,
     Raises:
         NotImplementedError: a free variable is spelled like a constant of the formula
             (the two would be one individual of the model), or a numeral like a
-            constant, or an identity atom occurs.
+            constant, or an identity atom or an atom over a cardinality term occurs, or two
+            different ground atoms of a model would have one key (``P`` over ``'a', 'a'`` and
+            over the one constant ``'a, a'``).
         ValueError: second-order quantifiers or function terms occur, or an atom holds a
-            term that is neither a variable, a constant nor a numeral.
+            term that is neither a variable, a constant nor a numeral; or the bounds leave
+            no first-order model to search (``max_worlds`` below 1, or ``domain_elements``
+            below 1 for a formula without a constant or free variable).
     """
     _reject_equality_everywhere(formula, "int_countermodel")
     formula = _prepare_many_sorted(formula)
     if _is_propositional(formula):
         keys = _atom_keys(formula)
+        names = EvaluationNames("int_countermodel", formula)
         for n in range(1, max_worlds + 1):
             for upset in _partial_orders(n):
                 for valuation in _monotone_valuations(upset, keys):
                     model = IntKripkeModel(upset, valuation)
                     for w in range(n):
-                        if not model.forces(w, formula):
+                        if not model._forces(w, formula, names):
                             return model, w
         return None
     formula = _read_first_order_terms(formula)
