@@ -141,10 +141,14 @@ class Comprehension:
     @staticmethod
     def from_dict(d: dict) -> "Comprehension":
         """Deserialise a Comprehension produced by :meth:`to_dict`."""
-        return Comprehension(
-            tuple(Node.from_dict(p) for p in d["params"]),
-            Node.from_dict(d["body"]),
-        )
+        params = []
+        for p in d["params"]:
+            param = Node.from_dict(p)
+            if not isinstance(param, Variable):
+                raise ValueError(
+                    f"a comprehension abstracts over variables, not over a {type(param).__name__}")
+            params.append(param)
+        return Comprehension(tuple(params), Node.from_dict(d["body"]))
 
 
 @dataclass(frozen=True)
@@ -261,13 +265,13 @@ def axiom(conclusion: Sequent) -> Derivation:
 # ---------------------------------------------------------------------------
 
 def _formula_key(formula: Node) -> Node:
-    """What two formulas share iff they differ only in the names of bound variables.
+    """What two formulas share iff they differ only in the names of what they bind.
 
     Every comparison of a rule goes through this key: the instance ``A[x:=t]`` a rule asks
     for is defined up to such a renaming, and the name the checker's own substitution
     mints for a binder that would capture ``t`` is no part of the rule.
     """
-    return _alpha_form(_canonical_pred_binders(formula))
+    return _alpha_form(formula)
 
 
 def _ms(formulas: Tuple[Node, ...]) -> Counter:
@@ -294,12 +298,9 @@ def _candidates(formulas: Tuple[Node, ...], pred: Callable[[Node], bool]):
     the others; multiplicity respected). Distinct positions holding equal formulas
     each yield once, which is harmless — the caller accepts on the first match.
     """
-    seen_positions = set()
     for i, f in enumerate(formulas):
-        if i in seen_positions or not pred(f):
-            continue
-        rest = formulas[:i] + formulas[i + 1:]
-        yield f, rest
+        if pred(f):
+            yield f, formulas[:i] + formulas[i + 1:]
 
 
 # ---------------------------------------------------------------------------
@@ -705,26 +706,6 @@ def _all_pred_names(node: Node) -> set:
     return names
 
 
-def _canonical_pred_binders(node: Node) -> Node:
-    """``node`` with its ∀²/∃² binders renamed to ``X_0``, ``X_1``, … in the order they occur.
-
-    The names avoid every free predicate name of ``node``, so two formulas get the same
-    result iff they differ only in the names of their bound predicate variables.
-    """
-    if not any(isinstance(n, SecondOrderQuantifier) for n in node.walk()):
-        return node
-    taken = _free_pred_vars(node)
-
-    def rewrite(n: Node) -> Node:
-        if isinstance(n, SecondOrderQuantifier):
-            fresh = _fresh_pred_name("X", taken)
-            taken.add(fresh)
-            return SecondOrderQuantifier(n.type, fresh, n.arity,
-                                         rewrite(_rename_pred(n.formula, n.predicate, fresh)))
-        return n.map_children(rewrite)
-
-    return rewrite(node)
-
 
 def _fresh_pred_name(base: str, avoid: set) -> str:
     """Return the first ``base_N`` (N = 0, 1, …) not in ``avoid``.
@@ -768,7 +749,8 @@ def _rename_pred(node: Node, x_name: str, y_name: str) -> Node:
     if _pred_name_at(node) == x_name:
         if isinstance(node, PredicateTerm):
             return PredicateTerm(y_name)
-        node = Atom(y_name, node.args)      # the arguments may hold x_name as well
+        if isinstance(node, Atom):
+            node = Atom(y_name, node.args)      # the arguments may hold x_name as well
     return node.map_children(lambda c: _rename_pred(c, x_name, y_name))
 
 

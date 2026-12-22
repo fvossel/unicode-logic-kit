@@ -37,8 +37,7 @@ from unicode_logic_kit.fol.nodes import (
     SortedQuantifier, Variable, beta_reduce, free_variables, substitute,
 )
 
-# The two implementations of first-order substitution of a variable: the generic one the
-# tableau checker and the beta-reducer call, and the one the proof searches call.
+# The substitution of the kit and the name the proof searches and checkers call it by.
 SUBSTITUTIONS = [pytest.param(substitute, id="generic"), pytest.param(_subst_var, id="search")]
 
 x, x0, x1, x2, y = (Variable(n) for n in ("x", "x0", "x1", "x2", "y"))
@@ -486,8 +485,8 @@ def test_the_free_variable_lemma_holds_on_many_more_formulas():
 
 def test_the_generic_substitution_and_the_searchs_give_the_same_formula():
     # A checker that recomputes an instance with ``substitute`` compares it with the one a proof
-    # search recorded with ``_subst_var``, formula for formula: the two must not only be
-    # alpha-equivalent, they must spell the renamed binders alike.
+    # search recorded with ``_subst_var``: were the two ever different functions again, they would
+    # not only have to be alpha-equivalent, they would have to spell the renamed binders alike.
     rng = random.Random(3)
     for _ in range(3000):
         phi = _random_formula(rng, rng.choice((2, 3, 4)))

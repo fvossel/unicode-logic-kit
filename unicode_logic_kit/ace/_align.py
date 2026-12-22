@@ -56,8 +56,8 @@ def conjoin(formulas: List[Node]) -> Node:
 
 def align_ape_tptp_formula(formula: Node) -> Node:
     """Rewrite the parsed APE-TPTP formula of a whole text into the mapping vocabulary."""
-    symbols = {_symbol_of_atom(n) for n in formula.walk() if isinstance(n, Atom)}
-    return _align(formula, _predicate_names(symbols - {None}))
+    symbols = (_symbol_of_atom(n) for n in formula.walk() if isinstance(n, Atom))
+    return _align(formula, _predicate_names({s for s in symbols if s is not None}))
 
 
 def _align(node: Node, names: Dict[_Symbol, str]) -> Node:

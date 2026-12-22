@@ -159,7 +159,7 @@ def _saturate(derivs: Dict[Node, Deriv], terms: List[Node]) -> None:
                 if f.left in derivs and f.right not in derivs:
                     derivs[f.right] = ("rule", "→E", f.right, [derivs[f], derivs[f.left]], ())
                     changed = True
-            elif _q_kind(f) == "∀":
+            elif isinstance(f, Quantifier) and _q_kind(f) == "∀":
                 for t in pool:
                     inst = _subst_var(f.formula, f.variable, t)
                     if inst not in derivs:
@@ -236,7 +236,7 @@ def _search(derivs: Dict[Node, Deriv], goal: Node, depth: int,
 
     # ∃-elimination over an available existential (fresh eigenvariable).
     for f in list(derivs):
-        if _q_kind(f) == "∃":
+        if isinstance(f, Quantifier) and _q_kind(f) == "∃":
             e = ctx.fresh_var()
             phi_e = _subst_var(f.formula, f.variable, e)
             body = _search(_extend(derivs, phi_e), goal, depth - 1, ctx, terms + [e])
@@ -301,7 +301,7 @@ def _try_intro(derivs: Dict[Node, Deriv], goal: Node, depth: int,
             return ("rule", "∨I", goal, [d], ())
         return None
 
-    if _q_kind(goal) == "∀":
+    if isinstance(goal, Quantifier) and _q_kind(goal) == "∀":
         e = ctx.fresh_var()
         phi_e = _subst_var(goal.formula, goal.variable, e)
         body = _search(derivs, phi_e, depth - 1, ctx, terms + [e])
@@ -309,7 +309,7 @@ def _try_intro(derivs: Dict[Node, Deriv], goal: Node, depth: int,
             return ("allI", goal.variable, goal.formula, e, body)
         return None
 
-    if _q_kind(goal) == "∃":
+    if isinstance(goal, Quantifier) and _q_kind(goal) == "∃":
         for t in terms:
             witness = _subst_var(goal.formula, goal.variable, t)
             d = _search(derivs, witness, depth - 1, ctx, terms)
@@ -446,7 +446,7 @@ class _Systematic:
             there, uses1 = self._boxed(self.goal(facts | {a}, todo + (a,), b, gammas, terms), a)
             back, uses2 = self._boxed(self.goal(facts | {b}, todo + (b,), a, gammas, terms), b)
             return ("iffI", a, b, there, back), uses1 | uses2
-        if _q_kind(goal) == "∀":
+        if isinstance(goal, Quantifier) and _q_kind(goal) == "∀":
             e = self.ctx.fresh_var()
             body, uses = self.goal(facts, todo, _subst_var(goal.formula, goal.variable, e),
                                    gammas, terms + (e,))
@@ -493,7 +493,7 @@ class _Systematic:
                 if f.formula in facts:
                     return self._step("⊥I", FALSUM, self._cite(f.formula), self._cite(f))
                 if is_true_constant(f.formula):
-                    truth = ("rule", "⊤I", f.formula, [], ()), frozenset()
+                    truth: _Part = ("rule", "⊤I", f.formula, [], ()), frozenset()
                     return self._step("⊥I", FALSUM, truth, self._cite(f))
 
         todo = tuple(f for f in todo if not self._is_spent(f, facts))
@@ -538,6 +538,8 @@ class _Systematic:
                              (b, self._step("↔E", b, cited, self._cite(a))))
             one, other = (a, b) if a in facts else (b, a)
             return go_on((other, self._step("↔E", other, cited, self._cite(one))))
+        if not isinstance(f, Quantifier):
+            raise _NoProof(refuted=False)    # no rule takes it apart, and it is no literal either
         # ∃x A
         e = self.ctx.fresh_var()
         phi_e = _subst_var(f.formula, f.variable, e)
@@ -558,10 +560,12 @@ class _Systematic:
     @staticmethod
     def _matrix(f: Node):
         """``(variable, body, negated)`` of a fact that says something of every element."""
-        if _q_kind(f) == "∀":
+        if isinstance(f, Quantifier) and _q_kind(f) == "∀":
             return f.variable, f.formula, False
-        if isinstance(f, Not) and _q_kind(f.formula) == "∃":
-            return f.formula.variable, f.formula.formula, True
+        if isinstance(f, Not):
+            denied = f.formula
+            if isinstance(denied, Quantifier) and _q_kind(denied) == "∃":
+                return denied.variable, denied.formula, True
         return None
 
     @staticmethod
@@ -593,7 +597,7 @@ class _Systematic:
         """⊥ from new instances of the universal facts, or :class:`_NoProof`."""
         everything = set(terms).union(*(closed_terms(f) for f in facts))
         pool = _in_order(everything)[:self.MAX_TERMS]
-        derived = []
+        derived: List[Tuple[Node, _Part]] = []
         for f in gammas:
             variable, body, negated = self._matrix(f)
             for t in pool:
@@ -615,10 +619,10 @@ class _Systematic:
             raise _NoProof(refuted=len(everything) <= self.MAX_TERMS)
         if self.rounds <= 0:
             raise _NoProof(refuted=False)
-        new = tuple(g for g, _ in derived)
+        instances = tuple(g for g, _ in derived)
         self.rounds -= 1
         try:
-            part = self.falsum(facts | set(new), new, gammas, terms)
+            part = self.falsum(facts | set(instances), instances, gammas, terms)
         finally:
             self.rounds += 1
         for g, how in reversed(derived):
@@ -748,7 +752,8 @@ def _emit_box(asm: "_Asm", assumption: Optional[Node], flag_var: Optional[Variab
     """Emit a subproof box and append it to ``asm.out``; return its (start, end) span."""
     child = _Asm(asm.counter, dict(asm.available))
     head_num = child.fresh()
-    if assumption is None and flag_var is not None:
+    if assumption is None:
+        assert flag_var is not None
         head = flag(head_num, flag_var)            # ∀I: pure eigenvariable box
     else:
         head = assume(head_num, assumption)         # →I/¬I/RAA/∨E/↔I (and ∃E, with a flag)

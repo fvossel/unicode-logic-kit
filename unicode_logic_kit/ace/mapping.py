@@ -246,7 +246,7 @@ _Symbol = Tuple[str, str, str]
 
 #: APE's functors that carry a word, with the part of speech, the numbers of arguments the
 #: corpus has, and the position of the degree.
-_WORD_CONDITIONS = {
+_WORD_CONDITIONS: Dict[str, Tuple[str, Tuple[int, ...], Optional[int]]] = {
     "relation": ("relation", (3,), None),
     "object": ("noun", (6,), None),
     "predicate": ("verb", (3, 4, 5), None),
@@ -273,8 +273,10 @@ def _is_coordination(cond: AceAtom) -> bool:
 
 def _symbol_of(cond: AceAtom) -> Optional[_Symbol]:
     """The predicate symbol ``cond`` applies, or None if it applies none (or is unknown)."""
-    part, arities, degree_at = _WORD_CONDITIONS.get(cond.functor, (None, (), None))
-    if len(cond.args) not in arities or _is_coordination(cond):
+    if cond.functor not in _WORD_CONDITIONS or _is_coordination(cond):
+        return None
+    part, arities, degree_at = _WORD_CONDITIONS[cond.functor]
+    if len(cond.args) not in arities:
         return None
     word = cond.args[1]
     degree = "pos" if degree_at is None else cond.args[degree_at]
@@ -383,25 +385,26 @@ class _Renamer:
         key = term.render()
         if key in self.constants:
             return self.constants[key]
-        is_number = isinstance(term, (AceInt, AceReal))
-        if is_number:
+        number: Optional[Union[int, float]] = None
+        if isinstance(term, AceNamed):
+            base = _named_constant(term.name)
+        elif isinstance(term, AceString):
+            base = _string_constant(term.value)
+        else:
+            number = term.value
             for name, value in self.numbers.items():
-                if value == term.value:         # int(2) and real(2.0)
+                if value == number:             # int(2) and real(2.0)
                     self.constants[key] = name
                     return name
-            base = _number_constant(term.value)
-        elif isinstance(term, AceNamed):
-            base = _named_constant(term.name)
-        else:
-            base = _string_constant(term.value)
+            base = _number_constant(number)
         candidate, n = base, 1
         while candidate in self.constants.values():
             n += 1
             candidate = f"{base}{n}" if not base.startswith("c_") \
                 else f"{base}x{n}"
         self.constants[key] = candidate
-        if is_number:
-            self.numbers[candidate] = term.value
+        if number is not None:
+            self.numbers[candidate] = number
         return candidate
 
 
@@ -442,18 +445,80 @@ class _Unsupported:
     milestone: str = ""
 
 
-#: ("pred", name, args) | ("eq", left, right) | ("none",) | … | _Unsupported.
-#: The tuple forms carry STRINGS (kit referent/constant names) so both consumers —
-#: drt conditions here, fol atoms in .translate — build their own nodes.
-#: ("none",) is an indefinite pronoun: its referent is declared, nothing is said of it.
-_Mapped = Union[Tuple[str, str, Tuple[str, ...]], Tuple[str, str, str],
-                Tuple[str], _Unsupported]
+# What an atomic condition says. The shapes carry STRINGS (kit referent, constant and predicate
+# names), so both consumers — drt conditions here, fol atoms in .translate — build their own nodes.
+
+@dataclass(frozen=True)
+class _Nothing:
+    """An indefinite pronoun: its referent is declared, nothing is said of it."""
 
 
-def _object_refusal(cond: AceAtom) -> Optional[_Unsupported]:
-    """Why the ``object/6`` condition cannot be carried, or None. Shared with the list
+@dataclass(frozen=True)
+class _Applied:
+    """``predicate(args)``."""
+
+    predicate: str
+    args: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Equal:
+    """``left = right``."""
+
+    left: str
+    right: str
+
+
+@dataclass(frozen=True)
+class _Size:
+    """``|group| op number``, ``op`` spelled as the kit's ``Card`` spells it."""
+
+    group: str
+    op: str
+    number: int
+
+
+@dataclass(frozen=True)
+class _CountedNoun:
+    """``size``, and ``predicate`` is true of every member of the group."""
+
+    size: _Size
+    predicate: str
+
+
+@dataclass(frozen=True)
+class _Member:
+    """``member`` is a part of ``group``."""
+
+    member: str
+    group: str
+
+
+_Mapped = Union[_Nothing, _Applied, _Equal, _Size, _CountedNoun, _Member, _Unsupported]
+
+
+@dataclass(frozen=True)
+class _Object:
+    """The arguments of an ``object/6`` condition the kit can carry."""
+
+    referent: AceVar
+    noun: str
+    cls: AceTerm
+    op: AceTerm
+    count: AceTerm
+
+    @property
+    def size(self) -> Optional[Tuple[str, int]]:
+        """The kit's operator and the number it compares with, or None where APE gives none."""
+        if isinstance(self.op, str) and self.op in _ACE_OPS and isinstance(self.count, int):
+            return _ACE_OPS[self.op], self.count
+        return None
+
+
+def _read_object(cond: AceAtom) -> Union[_Object, _Unsupported]:
+    """The ``object/6`` condition, or why it cannot be carried. Shared with the list
     condition of the formula route, so a unit is refused wherever it stands."""
-    ref, noun, _cls, unit, op, count = cond.args
+    ref, noun, cls, unit, op, count = cond.args
     if not isinstance(ref, AceVar) or not isinstance(noun, str):
         return _Unsupported("an object condition with a non-atomic noun")
     if unit != "na":
@@ -463,7 +528,7 @@ def _object_refusal(cond: AceAtom) -> Optional[_Unsupported]:
             "the kit holds an amount")
     if op == "less" and count == 0:
         return _Unsupported("fewer than 0 of anything, which is false by spelling")
-    return None
+    return _Object(ref, noun, cls, op, count)
 
 
 def _unit_text(unit) -> str:
@@ -496,44 +561,45 @@ def _map_atom(cond: AceAtom, renamer: _Renamer,
     symbol = _symbol_of(cond)
 
     if f == "object" and len(args) == 6:
-        refusal = _object_refusal(cond)
-        if refusal is not None:
-            return refusal
-        ref, noun, cls, _na, op, count = args
-        single = (op == "eq" and count == 1) or (cls in ("mass", "dom") and op == "na")
-        if noun in _INDEFINITE_PRONOUNS and single:
-            return ("none",)
+        obj = _read_object(cond)
+        if isinstance(obj, _Unsupported):
+            return obj
+        single = ((obj.op == "eq" and obj.count == 1)
+                  or (obj.cls in ("mass", "dom") and obj.op == "na"))
+        if obj.noun in _INDEFINITE_PRONOUNS and single:
+            return _Nothing()
         if single and symbol is not None:
-            return ("pred", renamer.predicates[symbol], (renamer.referent(ref),))
-        if op not in _ACE_OPS or not isinstance(count, int):
+            return _Applied(renamer.predicates[symbol], (renamer.referent(obj.referent),))
+        if obj.size is None:
             return _Unsupported(
                 f"a cardinality operator outside the measured corpus "
-                f"({op!r} {count!r})")
+                f"({obj.op!r} {obj.count!r})")
         if symbol is None and not _is_coordination(cond):
-            return _Unsupported(f"a counted {noun!r}: an indefinite pronoun has no members")
+            return _Unsupported(f"a counted {obj.noun!r}: an indefinite pronoun has no members")
+        size = _Size(renamer.referent(obj.referent), *obj.size)
         if symbol is None:
             # A coordination group ("John and Mary"): its members arrive as
             # has_part conditions; the object contributes ONLY |g| op n.
-            return ("card", renamer.referent(ref), _ACE_OPS[op], count)
+            return size
         # A counted plural ("at least 3 men"): |g| op n, every member a noun.
         # ACE reads the unmarked plural COLLECTIVELY, so the group referent
         # stays and the verb keeps applying to it — the box mapper expands
         # this into Card plus a membership duplex.
-        return ("group_noun", renamer.referent(ref), renamer.predicates[symbol],
-                _ACE_OPS[op], count)
+        return _CountedNoun(size, renamer.predicates[symbol])
 
     if f == "predicate" and len(args) in (3, 4, 5):
         event, verb = args[0], args[1]
-        if not isinstance(event, AceVar) or not isinstance(verb, str):
+        if not isinstance(event, AceVar) or symbol is None:
             return _Unsupported("a predicate condition with a non-atomic verb")
         if verb == "be" and len(args) == 4:
             if event.name in be_event_dropped:
                 left = _term_name(args[2], renamer)
+                if isinstance(left, _Unsupported):
+                    return left
                 right = _term_name(args[3], renamer)
-                for side in (left, right):
-                    if isinstance(side, _Unsupported):
-                        return side
-                return ("eq", left, right)
+                if isinstance(right, _Unsupported):
+                    return right
+                return _Equal(left, right)
             # The be-event is itself talked about (modified) — keep it.
             # Not measured in the corpus; the guard exists so that if APE
             # ever produces it, the modifier keeps its subject instead of
@@ -544,12 +610,11 @@ def _map_atom(cond: AceAtom, renamer: _Renamer,
             if isinstance(name, _Unsupported):
                 return name
             participants.append(name)
-        return ("pred", renamer.predicates[symbol], tuple(participants))
+        return _Applied(renamer.predicates[symbol], tuple(participants))
 
     if f == "property" and len(args) in (3, 4):
-        ref, adjective, degree = args[0], args[1], args[2]
-        if (not isinstance(ref, AceVar) or not isinstance(adjective, str)
-                or not isinstance(degree, str)):
+        ref = args[0]
+        if not isinstance(ref, AceVar) or symbol is None:
             return _Unsupported("a property condition outside the measured shapes")
         names: List[str] = [renamer.referent(ref)]
         for extra in args[3:]:
@@ -557,31 +622,31 @@ def _map_atom(cond: AceAtom, renamer: _Renamer,
             if isinstance(name, _Unsupported):
                 return name
             names.append(name)
-        return ("pred", renamer.predicates[symbol], tuple(names))
+        return _Applied(renamer.predicates[symbol], tuple(names))
 
-    if f == "relation" and len(args) == 3 and args[1] == "of":
+    if f == "relation" and args[1:2] == ("of",) and symbol is not None:
         left = _term_name(args[0], renamer)
+        if isinstance(left, _Unsupported):
+            return left
         right = _term_name(args[2], renamer)
-        for side in (left, right):
-            if isinstance(side, _Unsupported):
-                return side
-        return ("pred", renamer.predicates[symbol], (left, right))
+        if isinstance(right, _Unsupported):
+            return right
+        return _Applied(renamer.predicates[symbol], (left, right))
 
     if f == "modifier_adv" and len(args) == 3:
-        event, adverb, degree = args
-        if (not isinstance(event, AceVar) or not isinstance(adverb, str)
-                or not isinstance(degree, str)):
+        event = args[0]
+        if not isinstance(event, AceVar) or symbol is None:
             return _Unsupported("a modifier_adv outside the measured shapes")
-        return ("pred", renamer.predicates[symbol], (renamer.referent(event),))
+        return _Applied(renamer.predicates[symbol], (renamer.referent(event),))
 
     if f == "modifier_pp" and len(args) == 3:
-        event, preposition, obj = args
-        if not isinstance(event, AceVar) or not isinstance(preposition, str):
+        event = args[0]
+        if not isinstance(event, AceVar) or symbol is None:
             return _Unsupported("a modifier_pp outside the measured shapes")
-        name = _term_name(obj, renamer)
+        name = _term_name(args[2], renamer)
         if isinstance(name, _Unsupported):
             return name
-        return ("pred", renamer.predicates[symbol], (renamer.referent(event), name))
+        return _Applied(renamer.predicates[symbol], (renamer.referent(event), name))
 
     if f == "has_part" and len(args) == 2:
         # APE argument order is (group, member); the kit condition reads
@@ -592,7 +657,7 @@ def _map_atom(cond: AceAtom, renamer: _Renamer,
         member_name = _term_name(member, renamer)
         if isinstance(member_name, _Unsupported):
             return member_name
-        return ("part", member_name, renamer.referent(group))
+        return _Member(member_name, renamer.referent(group))
     if f == "query":
         return _Unsupported(
             "an interrogative marker: a question is not an assertion — "
@@ -712,31 +777,30 @@ class _BoxMapper:
             self.map_box(sub)
         return []
 
-    def _kit_conditions(self, result) -> List[Condition]:
+    def _kit_conditions(self, result: _Mapped) -> List[Condition]:
         """One mapped atom shape -> its kit condition(s). The plural object
         is the one shape that expands to TWO: ``Card`` plus the membership
         duplex distributing the noun over the parts (the group itself stays
         a term for the verb -- ACE reads the unmarked plural collectively)."""
         from ..drt.nodes import Card, Part
 
-        kind = result[0]
-        if kind == "none":
+        if isinstance(result, _Nothing):
             return []
-        if kind == "eq":
-            return [Eq(result[1], result[2])]
-        if kind == "pred":
-            return [Pred(result[1], result[2])]
-        if kind == "card":
-            return [Card(result[1], result[2], result[3])]
-        if kind == "part":
-            return [Part(result[1], result[2])]
-        if kind == "group_noun":
-            _, group, noun, op, count = result
+        if isinstance(result, _Equal):
+            return [Eq(result.left, result.right)]
+        if isinstance(result, _Applied):
+            return [Pred(result.predicate, result.args)]
+        if isinstance(result, _Size):
+            return [Card(result.group, result.op, result.number)]
+        if isinstance(result, _Member):
+            return [Part(result.member, result.group)]
+        if isinstance(result, _CountedNoun):
+            group = result.size.group
             member = self.renamer.fresh("x")
             membership = Impl(DRS((member,), (Part(member, group),)),
-                              DRS((), (Pred(noun, (member,)),)))
-            return [Card(group, op, count), membership]
-        raise AssertionError(f"unknown mapped shape {kind!r}")
+                              DRS((), (Pred(result.predicate, (member,)),)))
+            return [*self._kit_conditions(result.size), membership]
+        raise AssertionError(f"unknown mapped shape {result!r}")
 
 
 def _complex_refusal(cond: AceCondition) -> Tuple[str, str]:
@@ -812,7 +876,7 @@ def ace_to_drs(text: str, *, ulex: Optional[str] = None, guess: bool = False,
             + (f" (repair hint: {first.repair!r})" if first.repair else ""),
             result.error_messages)
     mapping = map_ace_drs(parse_ape_drs(result.drs))
-    if not mapping.complete:
+    if mapping.drs is None:
         problems = "; ".join(
             f"{r.condition}: {r.reason}"
             + (f" [{r.milestone}]" if r.milestone else "")

@@ -104,8 +104,8 @@ FAMILIES = [
            _sorted_inner, True),
 ]
 
-# The two implementations of first-order substitution: the core one (_msfl_nodes._subst,
-# behind ``substitute``) and the Fitch checker's own copy (atp.fitch._subst_var).
+# The core substitution (``substitute``) and the name the proof searches and checkers call it by
+# (atp.fitch._subst_var).
 SUBSTITUTIONS = [pytest.param(substitute, id="core"), pytest.param(_subst_var, id="fitch")]
 
 

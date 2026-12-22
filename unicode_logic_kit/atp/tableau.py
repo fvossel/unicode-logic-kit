@@ -50,7 +50,7 @@ Public API: :func:`tableau_closed`, :func:`is_valid_tableau`, :func:`prove_table
 
 import time
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple, TypeGuard
 
 from ..fol._atom_keys import AtomKeys
 from ..fol._identifiers import symbol_names
@@ -74,7 +74,7 @@ def _neg(f: Node) -> Node:
 _OTHER_SPELLING = {"=": "≠", "≠": "="}
 
 
-def _is_identity(atom: Node) -> bool:
+def _is_identity(atom: Node) -> TypeGuard[Atom]:
     """True iff ``atom`` is ``s = t`` or ``s ≠ t``."""
     return isinstance(atom, Atom) and atom.predicate in _OTHER_SPELLING and len(atom.args) == 2
 
@@ -273,10 +273,8 @@ def _rule(f: Node):
         # The distinct-witnesses expansion is plain FOL, which this tableau's
         # quantifier rules handle — the same lowering to_z3/to_prover9 use.
         return ("alpha", [f._expand()])
-    if _q_kind(f) == "∃":
-        return ("delta", f.variable, f.formula, False)
-    if _q_kind(f) == "∀":
-        return ("gamma", f.variable, f.formula, False)
+    if isinstance(f, Quantifier) and _q_kind(f) is not None:
+        return ("delta" if _q_kind(f) == "∃" else "gamma", f.variable, f.formula, False)
     if isinstance(f, Not):
         g = f.formula
         if isinstance(g, Not):
@@ -295,10 +293,8 @@ def _rule(f: Node):
             return ("beta", [[g.left, g.right], [Not(g.left), Not(g.right)]])
         if isinstance(g, Count):
             return ("alpha", [Not(g._expand())])
-        if _q_kind(g) == "∀":
-            return ("delta", g.variable, g.formula, True)
-        if _q_kind(g) == "∃":
-            return ("gamma", g.variable, g.formula, True)
+        if isinstance(g, Quantifier) and _q_kind(g) is not None:
+            return ("delta" if _q_kind(g) == "∀" else "gamma", g.variable, g.formula, True)
     if isinstance(f, (Cardinality,)) or (
             isinstance(f, Not) and isinstance(f.formula, Cardinality)):
         raise NotImplementedError(
@@ -435,9 +431,13 @@ def _is_model(lits: frozenset, has_gammas: bool, pool: Tuple[Node, ...]) -> bool
         terms |= closed_terms(lit)
     if has_gammas and not terms <= set(pool):
         return False
-    signed = [(lit.formula, False) if isinstance(lit, Not) else (lit, True) for lit in lits]
-    signed = [(Atom("=", a.args), not positive) if _is_identity(a) and a.predicate == "≠"
-              else (a, positive) for a, positive in signed]
+    signed: List[Tuple[Atom, bool]] = []
+    for lit in lits:
+        a, positive = (lit.formula, False) if isinstance(lit, Not) else (lit, True)
+        assert isinstance(a, Atom)          # _is_literal lets nothing else onto a branch
+        if _is_identity(a) and a.predicate == "≠":
+            a, positive = Atom("=", a.args), not positive
+        signed.append((a, positive))
     find = _congruence_closure(
         terms, [a.args for a, positive in signed if positive and _is_identity(a)])
 

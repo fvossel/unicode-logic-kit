@@ -55,7 +55,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 from ..fol._fol_nodes import _numeral_from_text
 from .runner import AceError
@@ -225,8 +225,8 @@ class AceTermApp:
         return f"{_atom_text(self.functor)}({','.join(_render(a) for a in self.args)})"
 
 
-#: A term: a referent, a bare atom (str), or one of the wrapped values.
-AceTerm = Union[AceVar, str, int, AceNamed, AceInt, AceReal, AceString,
+#: A term: a referent, a bare atom (str) or number, or one of the wrapped values.
+AceTerm = Union[AceVar, str, int, float, AceNamed, AceInt, AceReal, AceString,
                 AceExpr, AceTermApp]
 
 
@@ -428,6 +428,7 @@ def variables_of(part) -> set:
     """The names of the APE variables anywhere in a term, a condition or a box."""
     if isinstance(part, AceVar):
         return {part.name}
+    parts: Tuple[Any, ...]
     if isinstance(part, AceDrs):
         parts = part.referents + part.conditions
     elif isinstance(part, AceExpr):
@@ -490,17 +491,17 @@ _LARGEST_EXPONENT = 400
 
 
 def _tokenize(text: str) -> List[Tuple[str, str, int]]:
-    tokens = []
+    tokens: List[Tuple[str, str, int]] = []
     pos = 0
     while pos < len(text):
         match = _TOKEN.match(text, pos)
         # `\w` also holds for ² and the like, which start no word (and are no digits)
-        if match is None or (match.lastgroup == "word"
-                             and not (text[pos].isalpha() or text[pos] == "_")):
+        kind = match.lastgroup if match is not None else None
+        if match is None or kind is None or (
+                kind == "word" and not (text[pos].isalpha() or text[pos] == "_")):
             raise AceDrsUnreadError(
                 f"DRS reader: unexpected character {text[pos]!r} at offset "
                 f"{pos} in {text[max(0, pos - 30):pos + 30]!r}")
-        kind = match.lastgroup
         if kind == "word":
             kind = "atom" if _is_atom_word(match.group()) else "var"
         if kind != "ws":
