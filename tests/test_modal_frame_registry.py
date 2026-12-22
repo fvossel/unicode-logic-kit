@@ -103,6 +103,23 @@ def test_the_geach_coordinates_reproduce_the_named_axiom(condition):
     assert not _disagreements(condition, geach_axiom(spec.geach), ("P",))
 
 
+@pytest.mark.parametrize("name", ["K", "N"])
+def test_a_schema_listed_without_a_condition_holds_on_every_frame(name):
+    """Every schema of MODAL_AXIOMS that no condition corresponds to is a theorem of K, so it
+    is valid on every frame."""
+    axiom = modal_axiom(name)
+    atoms = sorted({atom.predicate for atom in axiom.atoms()})
+    assert all(_valid_on(axiom, edges, n, atoms) for n in (1, 2) for edges in _frames(n))
+
+
+def test_not_box_falsum_needs_a_successor_everywhere():
+    """¬□(P ∧ ¬P) is ◇⊤: □ of anything holds at a world without a successor, so the schema
+    fails there and holds everywhere else. It is D without a letter, no theorem of K."""
+    assert not _disagreements("serial", modal_axiom("P"), ("P",))
+    assert _valid_on(modal_axiom("P"), frozenset({(0, 0)}), 1, ("P",))
+    assert not _valid_on(modal_axiom("P"), frozenset(), 1, ("P",))
+
+
 def test_the_correspondence_check_can_still_see_a_difference():
     """Non-vacuity: the same machinery must REJECT a wrong pairing, or every
     green above means nothing. Transitivity is not what T corresponds to."""
