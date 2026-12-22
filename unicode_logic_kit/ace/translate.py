@@ -75,8 +75,8 @@ from .drs_reader import (
     AceVar, hoist_shared_referents, parse_ape_drs, variables_of,
 )
 from .mapping import (
-    AceUnsupportedError, ConditionReport, _ACE_OPS, _map_atom, _object_refusal,
-    _Renamer, _shell_render, _symbol_of, _Unsupported,
+    AceUnsupportedError, ConditionReport, _ACE_OPS, _Applied, _Equal, _map_atom, _Member,
+    _Nothing, _read_object, _Renamer, _shell_render, _Size, _symbol_of, _Unsupported,
 )
 from .runner import AceParseError, run_ape
 
@@ -134,36 +134,33 @@ class _Translator:
         if isinstance(mapped, _Unsupported):
             raise _Stop(cond.render(), mapped.reason, mapped.milestone,
                         cond.sentence, cond.token)
-        kind = mapped[0]
-        if kind == "none":
+        if isinstance(mapped, _Nothing):
             return TRUE
-        if kind == "eq":
-            return Atom("=", (self.term(mapped[1]), self.term(mapped[2])))
-        if kind == "pred":
-            return Atom(mapped[1], tuple(self.term(a) for a in mapped[2]))
-        if kind == "card":
-            return self.card(mapped[1], mapped[2], mapped[3])
-        if kind == "part":
-            return Atom("Part_of", (self.term(mapped[1]),
-                                    self.term(mapped[2])))
-        # group_noun: |g| op n, every part a noun; the group referent stays
+        if isinstance(mapped, _Equal):
+            return Atom("=", (self.term(mapped.left), self.term(mapped.right)))
+        if isinstance(mapped, _Applied):
+            return Atom(mapped.predicate, tuple(self.term(a) for a in mapped.args))
+        if isinstance(mapped, _Size):
+            return self.card(mapped)
+        if isinstance(mapped, _Member):
+            return Atom("Part_of", (self.term(mapped.member), self.term(mapped.group)))
+        # A counted noun: |g| op n, every part a noun; the group referent stays
         # a term for the verb (ACE's collective reading), mirroring the
         # mapping route's Card + membership-duplex expansion.
-        _, group, noun, op, count = mapped
         member = self.renamer.fresh("x")
         membership = Quantifier(
             "∀", Variable(member),
-            Implies(Atom("Part_of", (Variable(member), self.term(group))),
-                    Atom(noun, (Variable(member),))))
-        return And(self.card(group, op, count), membership)
+            Implies(Atom("Part_of", (Variable(member), self.term(mapped.size.group))),
+                    Atom(mapped.predicate, (Variable(member),))))
+        return And(self.card(mapped.size), membership)
 
-    def card(self, group: str, op: str, n: int) -> Node:
+    def card(self, size: _Size) -> Node:
         """``|group| op n`` as the kit's counting quantifier over parts —
         the same lowering drt.export gives the Card condition."""
-        count_op, shift = _CARD_TO_COUNT[op]
+        count_op, shift = _CARD_TO_COUNT[size.op]
         counter = self.renamer.fresh("p")
-        return Count(count_op, Number(n + shift), Variable(counter),
-                     Atom("Part_of", (Variable(counter), self.term(group))))
+        return Count(count_op, Number(size.number + shift), Variable(counter),
+                     Atom("Part_of", (Variable(counter), self.term(size.group))))
 
     def arithmetic(self, cond: AceAtom) -> Node:
         """``formula(expr, op, expr)`` → a native kit comparison atom over
@@ -271,15 +268,15 @@ class _Translator:
                             "list condition — the measured corpus has "
                             "exactly one", "")
             obj = counted[0]
-            refusal = _object_refusal(obj)
-            if refusal is not None:
-                raise _Stop(obj.render(), refusal.reason, refusal.milestone,
+            read = _read_object(obj)
+            if isinstance(read, _Unsupported):
+                raise _Stop(obj.render(), read.reason, read.milestone,
                             obj.sentence, obj.token)
             symbol = _symbol_of(obj)
-            if symbol is None:
-                raise _Stop(obj.render(), "a counted object without a noun is "
+            if symbol is None or read.size is None:
+                raise _Stop(obj.render(), "a counted object without a noun or a number is "
                             "not in the measured corpus", "")
-            ref, _noun, _cls, _unit, op, count = obj.args
+            ref, (op, number) = read.referent, read.size
             if ref.name in outside_vars or ref.name not in declared_here:
                 raise _Stop(obj.render(),
                             "the counted referent is shared with conditions "
@@ -298,16 +295,14 @@ class _Translator:
                             "AND outside the list condition — not in the "
                             "measured corpus", "")
             count_var = self.renamer.referent(ref)
-            matrix_parts = [Atom(self.renamer.predicates[symbol], (Variable(count_var),))]
-            matrix_parts += [self.condition(c) for c in rest]
-            matrix: Node = matrix_parts[0]
-            for part in matrix_parts[1:]:
-                matrix = And(matrix, part)
+            matrix: Node = Atom(self.renamer.predicates[symbol], (Variable(count_var),))
+            for c in rest:
+                matrix = And(matrix, self.condition(c))
             for inner in sorted(inner_vars):
                 matrix = Quantifier(
                     "∃", Variable(self.renamer.referent(AceVar(inner))), matrix)
-            count_op, shift = _CARD_TO_COUNT[_ACE_OPS[op]]
-            pieces.append(Count(count_op, Number(count + shift),
+            count_op, shift = _CARD_TO_COUNT[op]
+            pieces.append(Count(count_op, Number(number + shift),
                                 Variable(count_var), matrix))
             list_only |= inner_vars | {ref.name}
         other = [self.condition(c) for c in box.conditions
@@ -329,7 +324,7 @@ class _Translator:
             # The duplex rule (donkey sentences): the antecedent's referents
             # go universal over the whole conditional — same construction as
             # drt.export.drs_to_fol.
-            result = Implies(
+            result: Node = Implies(
                 self.conjoin([self.condition(c)
                               for c in cond.antecedent.conditions],
                              cond.antecedent),
