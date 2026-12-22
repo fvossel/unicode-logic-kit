@@ -19,10 +19,8 @@ each test's docstring or an inline comment:
   paren-led name outright, so ``'(2S)Flavan4One'`` /
   ``'1,2-diacyl-sn-glycero-3-phosphocholine'`` (single-quoted, name
   untouched) is the only legal rendering — and since both example names'
-  first character is not a letter, ``tptp_input``'s predicate-capitalising
-  ``_cap()`` is a no-op on them, so the repair's own recovery of the exact
-  original text (via its ``known_names`` mechanism — see the module
-  docstring) is uncomplicated by that convention.
+  first character is not a letter, ``tptp_input``'s capitalising of a
+  predicate's first letter leaves them alone.
 * **Case 3** (unbound variable): ``free_variables`` (already tested
   elsewhere) finds ``X`` unbound in the worked example below; the two
   ``close_free_variables=True`` outcomes (argument-drop vs. universal
@@ -39,7 +37,7 @@ from unicode_logic_kit.fol.tptp_input import parse_tptp_formula, parse_tptp
 from unicode_logic_kit.fol.tptp_repair import (
     Issue, RepairResult, repair_tptp_formula,
     ProblemRepairEntry, ProblemRepairResult, repair_tptp_problem,
-    TptpRepairError, _tptp_quote, _find_prequoted_names,
+    TptpRepairError, _tptp_quote,
 )
 
 
@@ -178,7 +176,7 @@ def test_case2_escaping_of_embedded_quote_and_backslash():
 
     A literal, un-escaped ``'`` inside an otherwise-unquoted name cannot be
     auto-detected by this module's raw-text heuristic (an apostrophe is
-    TPTP's own quote delimiter, so :data:`_CANDIDATE_RE` deliberately never
+    TPTP's own quote delimiter, so the scan deliberately never
     matches across one — see the module docstring); the realistic way such a
     name reaches this module is ALREADY quoted by its producer, e.g. gavel's
     own TPTP writer. So this test builds that pre-quoted input directly with
@@ -190,7 +188,7 @@ def test_case2_escaping_of_embedded_quote_and_backslash():
     non-backslash, or a backslash followed by exactly one (any) character.
     ``_tptp_quote`` escapes only ``\\`` (first) and ``'`` (second), which is
     exactly the minimal encoding satisfying that token; the name starts with
-    a digit, so ``_cap()``/``_uncap()`` never touch it and the round trip
+    a digit, so no capitalising ever touches it and the round trip
     through the AST is exact (not merely a re-use of the input text).
     """
     original_name = "5'a\\b-nucleotidase"
@@ -212,29 +210,11 @@ def test_case2_escaping_of_embedded_quote_and_backslash():
 
 
 def test_case2_colliding_capitalisation_refuses_rather_than_merging():
-    """Regression for a real bug in the ``known_names`` dict this module
-    builds while quoting its OWN case-2 candidates (``_cap(name) ->
-    name``): two DISTINCT raw-text candidates that differ only in the case
-    of their first letter — ``"N-acetyl-x"`` and ``"n-acetyl-x"``, both
-    invalid unquoted (the internal hyphen fails ``lower_word``) — get
-    quoted independently by ``_apply_name_quoting`` (each keeps its own
-    exact spelling as a separate substring in ``retried_text``, so the
-    quoted TEXT still distinguishes them) but ``tptp_input``'s
-    Atom-predicate ``_cap()`` capitalises the first character of EVERY
-    parsed predicate name unconditionally: ``_cap("N-acetyl-x") ==
-    _cap("n-acetyl-x") == "N-acetyl-x"``. Both quoted atoms therefore
-    reparse to the IDENTICAL ``Atom`` predicate name.
-
-    Hand-derivation of the pre-fix bug: the old code did a plain
-    ``known_names[_cap(name)] = name`` in a loop over both candidates in
-    discovery order — first ``known_names["N-acetyl-x"] = "N-acetyl-x"``,
-    then OVERWRITTEN by ``known_names["N-acetyl-x"] = "n-acetyl-x"`` — so
-    BOTH occurrences in the rendered output would have silently come back
-    as ``'n-acetyl-x'``, quietly losing the fact that the input named two
-    separate predicates. The fix detects the collision while building
-    ``known_names`` (``_cap(name)`` already present with a DIFFERENT
-    stored value) and refuses outright.
-    """
+    """``"N-acetyl-x"`` and ``"n-acetyl-x"`` are two names, both invalid unquoted (the
+    internal hyphen fails ``lower_word``), that differ only in the case of their first
+    letter. Quoted, they are two TPTP words, and the reader capitalises the first letter of
+    a predicate, so the AST would have one: the pair is refused, naming both, and the text
+    is left as it was."""
     text = "N-acetyl-x(a) & n-acetyl-x(b)"
     with pytest.raises(Exception):
         parse_tptp_formula(text)  # hyphen is not legal in an unquoted LOWER token
@@ -252,29 +232,8 @@ def test_case2_colliding_capitalisation_refuses_rather_than_merging():
 
 
 def test_case2_prequoted_uppercase_name_direct_parse_keeps_quoting():
-    """Regression for the ``_uncap`` fallback silently DROPPING quoting
-    entirely (not merely mis-casing it) for a name that was ALREADY quoted
-    in the input and needs no case-2 retry at all (``'Foo'(a)`` lexes and
-    parses fine directly via the grammar's ``SQ`` token).
-
-    Hand-derivation of the pre-fix bug: ``'Foo'(a) => bar(a)`` parses
-    directly (no ``ParsingError``), so the old code's ``known_names`` stayed
-    ``{}`` for the whole call — the case-2 retry branch that populates it
-    never runs. At render time ``_render_predicate_name("Foo", {})`` missed
-    in the (empty) dict and fell back to ``_uncap("Foo") == "foo"``. Since
-    ``"foo"`` happens to satisfy ``lower_word`` (no hyphen or other special
-    character forces continued quoting), ``_needs_quote("foo")`` was
-    ``False`` — so the old renderer emitted the BARE, unquoted, WRONGLY
-    lower-cased ``foo(a)``, discarding the caller's original quoting
-    entirely rather than merely getting its case wrong. This module's own
-    docstring only ever documented the narrower "wrong case, but still
-    quoted" failure mode (e.g. an internal hyphen forcing continued
-    quoting); dropping the quotes altogether is a strictly worse, previously
-    UNDOCUMENTED failure. The fix (``_find_prequoted_names``) scans the raw
-    text for every already-quoted literal independently of ``known_names``
-    and feeds the recovered exact spelling into ``_render``, so the
-    original quoting (and case) survives even on this direct-parse path.
-    """
+    """``'Foo'(a)`` parses as it stands. ``Foo`` starts with an upper-case letter, so TPTP
+    reads it unquoted as a variable: the name keeps its case AND its quotes."""
     text = "'Foo'(a) => bar(a)"
     directly_parsed = parse_tptp_formula(text)  # confirms no repair is needed to parse
     assert directly_parsed.left.predicate == "Foo"  # _cap() is a no-op — already capital
@@ -291,27 +250,8 @@ def test_case2_prequoted_uppercase_name_direct_parse_keeps_quoting():
     assert reparsed.left.predicate == "Foo"
 
 
-def test_find_prequoted_names_drops_genuinely_ambiguous_collisions():
-    """Direct unit test of :func:`_find_prequoted_names`'s documented
-    ambiguity handling: when two DIFFERENT quoted originals literally
-    present in the text share one ``_cap()`` image (``'Foo'`` and ``'foo'``
-    both occur), that shared image cannot be resolved from raw text alone
-    (there is no way to know which spelling belongs to which occurrence in
-    the eventual AST) — the function must drop that key entirely rather
-    than guessing, while an UNAMBIGUOUS quoted name elsewhere in the same
-    text must still be recovered normally.
-    """
-    text = "'Foo'(a) => 'foo'(a) & 'bar-baz'(a)"
-    found = _find_prequoted_names(text)
-
-    # "Foo"/"foo" collide on the _cap() image "Foo" -> dropped entirely.
-    assert "Foo" not in found
-    # "bar-baz" is unambiguous (no colliding sibling) -> recovered exactly.
-    assert found["Bar-baz"] == "bar-baz"
-
-
 def test_case2_camelcase_and_uppercase_locant_names_round_trip_exactly():
-    """Regression guard for the ``_cap()``/``_uncap`` interaction this module
+    """Regression guard for the reader's capitalising, which this module
     has to get right (see the module docstring): a mixed-case unquoted name
     (``threeOxoSteroid``, legal per TPTP's ``lower_word`` — mixed case is
     allowed after the first, lower-case, character) must NOT be flattened by
