@@ -987,10 +987,6 @@ def _binder_avoid(name: str, scope: Node, target: Node, replacement: Node,
       does not have);
     * the old name itself, and the slash names of a slashed existential, which refer to
       enclosing variables.
-
-    The one place this set is built, so the generic substitution and the proof searches'
-    substitution (:func:`unicode_logic_kit.atp.fitch._subst_var`) mint the same name: a checker
-    that recomputes an instance compares it with the searched one structurally.
     """
     names = set(symbol_names(scope, replacement))
     names.update(slashed)
