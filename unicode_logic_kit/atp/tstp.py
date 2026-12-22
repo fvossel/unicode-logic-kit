@@ -65,8 +65,8 @@ from dataclasses import dataclass
 from typing import Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 from ..fol._fol_nodes import constant_name_to_ascii, tptp_fold_first_letter
-from ..fol._numeral_symbols import numeral_name, numerals_as_constants
-from ..fol._tptp_symbols import is_tptp_boolean_atom
+from ..fol._numeral_symbols import numeral_name, numeral_value, numerals_as_constants
+from ..fol._tptp_symbols import check_symbols, is_tptp_boolean_atom
 from ..fol.nodes import Atom, Constant, Function, Node, Number, Or
 from ..fol.naming import ParsingError
 from ..fol.tptp_input import parse_tptp_formula
@@ -252,8 +252,8 @@ class TstpStep:
         ``"negated_conjecture"``, ``"lemma"``, …), not validated against a
         fixed vocabulary.
     ``formula_text``
-        the formula's TSTP source text, verbatim, always present regardless
-        of whether it parsed.
+        the formula's TSTP source text, verbatim but for a comment inside it
+        (which is a space here), always present regardless of whether it parsed.
     ``formula``
         ``formula_text`` parsed into a toolkit :class:`Node` via
         :func:`fol.tptp_input.parse_tptp_formula`, or ``None`` if that parse
@@ -267,10 +267,11 @@ class TstpStep:
         interpret, e.g. ``introduced(…)``).
     ``parents``
         names of the statements this one was derived from, read from an
-        ``inference(…)`` source's parent list; empty for a leaf statement or
-        when every parent-list entry is itself a compound term (e.g.
+        ``inference(…)`` source's parent list: every entry that is a name or a
+        number, quoted or not, without the details an entry may carry
+        (``f1:[bind(…)]``). An entry that is itself a compound term (e.g.
         ``theory(equality)``, or a prover's inline-nested ``inference(…)``
-        parent) rather than a bare name/number.
+        parent) names no statement and is left out; empty for a leaf statement.
     """
 
     name: str
@@ -308,12 +309,12 @@ class TstpDerivation:
 # A "fof(" / "cnf(" statement start: the keyword must not be preceded by an
 # identifier character (so it never fires inside a longer name), matched
 # case-sensitively since TPTP keywords are lowercase by the standard.
-_STMT_START_RE = re.compile(r"(?<![A-Za-z0-9_])(fof|cnf)\(")
+_STMT_START_RE = re.compile(r"(?<![A-Za-z0-9_])(fof|cnf)\s*\(")
 
 # The same, for the readers of a proof's axiom leaves, which must also see the typed
 # statements (``tff`` / ``tcf``) a prover prints for a TF0 or TFA problem. The
 # derivation reader keeps to ``fof`` / ``cnf``.
-_TYPED_STMT_START_RE = re.compile(r"(?<![A-Za-z0-9_])(fof|cnf|tff|tcf)\(")
+_TYPED_STMT_START_RE = re.compile(r"(?<![A-Za-z0-9_])(fof|cnf|tff|tcf)\s*\(")
 
 _OPEN = "(["
 _CLOSE = ")]"
@@ -349,13 +350,15 @@ def _skip_quoted(text: str, i: int, n: int) -> int:
     return min(j + 1, n)
 
 
-def _iter_tstp_statements(text: str, *, typed: bool = False):
-    """Yield ``(language, statement_text)`` for every top-level ``fof(...)./
+def _iter_tstp_statements(text: str, *, typed: bool = False) -> Iterator[Tuple[str, str]]:
+    """Yield ``(language, inner_text)`` for every top-level ``fof(...)./
     cnf(...).`` statement in ``text``, comments and quoted tokens skipped (with
     ``typed=True`` also the ``tff`` and ``tcf`` ones).
 
-    ``statement_text`` is the exact source span from the ``fof``/``cnf``
-    keyword through the terminating ``.`` inclusive. Bracket depth is
+    ``inner_text`` is what stands between the statement's outer parentheses, with
+    every comment replaced by a space: what the scanner passes over as layout (a
+    comment, white space in front of the closing ``.``) is gone before the fields
+    are read, so both read one text. Bracket depth is
     tracked over BOTH ``()`` and ``[]`` (TPTP variable/argument lists use
     ``[]``, and a naive parens-only count would mis-split on the commas
     inside one) so nested source/inference records are captured whole. A
@@ -378,14 +381,15 @@ def _iter_tstp_statements(text: str, *, typed: bool = False):
         if not match:
             i += 1
             continue
-        language = match.group(1)
-        start = i
         k = match.end()          # just past the opening '('
+        kept: List[str] = []     # the text up to ``since``, without its comments
+        since = k
         depth = 1
         while k < n and depth > 0:
             c = text[k]
             if c == "%" or text.startswith("/*", k):
-                k = _skip_comment(text, k, n)
+                kept += [text[since:k], " "]
+                since = k = _skip_comment(text, k, n)
                 continue
             if c in ("'", '"'):
                 k = _skip_quoted(text, k, n)
@@ -396,10 +400,10 @@ def _iter_tstp_statements(text: str, *, typed: bool = False):
                 depth -= 1
             k += 1
         p = k
-        while p < n and text[p] in " \t":
-            p += 1
-        if p < n and text[p] == ".":
-            yield language, text[start:p + 1]
+        while p < n and (text[p].isspace() or _skip_comment(text, p, n) > p):
+            p = p + 1 if text[p].isspace() else _skip_comment(text, p, n)
+        if depth == 0 and p < n and text[p] == ".":
+            yield match.group(1), "".join(kept) + text[since:k - 1]
             i = p + 1
         else:
             i = match.end()       # malformed: resume scanning past the keyword
@@ -440,30 +444,87 @@ def _split_top_level(s: str) -> List[str]:
     return [p.strip() for p in parts]
 
 
+#: A word of a source record that is not quoted: a name, a number or a functor.
+_SOURCE_WORD_RE = re.compile(r"[^\s()\[\],:'\"]+")
+
+
+def _read_general_term(text: str) -> Optional[Tuple[str, Optional[str]]]:
+    """Read ``word``, ``word(arguments)`` and either of them followed by ``:details`` (a
+    ``<general_term>`` of TSTP, as sources and parent entries are written) into ``(word,
+    arguments)``: ``arguments`` is the text between the parentheses, ``None`` without any. The
+    details (``f1:[bind(X,$fot(a))]``: how the parent was used) are dropped. ``None`` when
+    ``text`` has another shape.
+
+    The word may be quoted, and only what stands outside the quotes is read as syntax:
+    ``'rule (modus ponens)'`` is a name.
+    """
+    text = text.strip()
+    n = len(text)
+    word = _SOURCE_WORD_RE.match(text)
+    end = _skip_quoted(text, 0, n) if text[:1] == "'" else 0 if word is None else word.end()
+    if end == 0:
+        return None
+    k = end
+    while k < n and text[k].isspace():
+        k += 1
+    arguments = None
+    if k < n and text[k] == "(":
+        start = k + 1
+        depth = 0
+        while k < n:
+            if text[k] in ("'", '"'):
+                k = _skip_quoted(text, k, n)
+                continue
+            depth += (text[k] in _OPEN) - (text[k] in _CLOSE)
+            k += 1
+            if depth == 0:
+                break
+        if depth != 0:
+            return None
+        arguments = text[start:k - 1]
+        while k < n and text[k].isspace():
+            k += 1
+    if k < n and text[k] != ":":
+        return None
+    return text[:end], arguments
+
+
+def _list_entries(text: str) -> Optional[List[str]]:
+    """The entries of ``[...]``, or ``None`` when ``text`` is no list."""
+    text = text.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        return None
+    return [entry for entry in _split_top_level(text[1:-1]) if entry]
+
+
+def _inference_record(source_text: Optional[str]) -> Optional[Tuple[Optional[str], Optional[List[str]]]]:
+    """``(rule, parent entries)`` of an ``inference(rule, useful_info, parents)`` source, or
+    ``None`` for any other source. The rule is the 1st field and the parents are the LAST one,
+    in every arity TSTP writers use (2-field ``inference(rule, parents)`` too); the entries are
+    ``None`` when that field is no list."""
+    term = _read_general_term(source_text) if source_text else None
+    if term is None or term[0] != "inference" or term[1] is None:
+        return None
+    fields = _split_top_level(term[1])
+    return fields[0] or None, _list_entries(fields[-1])
+
+
 def _parse_source(source_text: Optional[str]) -> Tuple[Optional[str], Tuple[str, ...]]:
     """Read a statement's 4th field into ``(rule, parents)``.
 
     Only the ``inference(rule, useful_info, parents)`` source form is
-    interpreted (rule = its 1st field, parents = the bare-name entries of
-    its LAST field, which is the parent list in every arity TSTP writers
-    use — 2-field ``inference(rule, parents)`` and 3-field
-    ``inference(rule, info, parents)`` alike). Any other source
+    interpreted (:func:`_inference_record`); the parents are the entries of its
+    parent list that name a statement: a name or a number, quoted or not, with
+    or without details. Any other source
     (``file(...)``, ``introduced(...)``, absent) yields ``(None, ())`` — this
     module does not guess a rule name for forms it was not asked to parse.
     """
-    if not source_text or not source_text.startswith("inference("):
+    record = _inference_record(source_text)
+    if record is None:
         return None, ()
-    inner = source_text[len("inference("):-1]
-    fields = _split_top_level(inner)
-    if not fields:
-        return None, ()
-    rule = fields[0].strip() or None
-    parents_field = fields[-1].strip()
-    if not (parents_field.startswith("[") and parents_field.endswith("]")):
-        return rule, ()
-    items = _split_top_level(parents_field[1:-1])
-    parents = tuple(it for it in (item.strip() for item in items) if it and "(" not in it)
-    return rule, parents
+    rule, entries = record
+    terms = [_read_general_term(entry) for entry in entries or ()]
+    return rule, tuple(term[0] for term in terms if term is not None and term[1] is None)
 
 
 def parse_tstp_derivation(output: str) -> TstpDerivation:
@@ -483,13 +544,7 @@ def parse_tstp_derivation(output: str) -> TstpDerivation:
         ``SZS status Theorem`` line with proof output not requested.
     """
     steps = []
-    for language, stmt_text in _iter_tstp_statements(output):
-        inner = stmt_text[stmt_text.index("(") + 1:-2]   # strip 'LANG(' and ').'
-        fields = _split_top_level(inner)
-        if len(fields) < 3:
-            continue                                      # malformed statement
-        name, role, formula_text = fields[0], fields[1], fields[2]
-        source_text = fields[3] if len(fields) > 3 else None
+    for language, name, role, formula_text, source_text in _iter_statement_fields(output):
         try:
             formula: Optional[Node] = parse_tptp_formula(formula_text)
         except ParsingError:
@@ -549,74 +604,81 @@ def reverse_map_derivation(derivation: TstpDerivation, mapping: TptpNameMap) -> 
 # UNDER-count a derivation's real axiom leaves for a relevance query: E's own
 # output nests almost every real inference this way (administrative steps
 # like fof_nnf/variable_rename that never get their own c_0_N name — see
-# tests/fixtures/eprover_3_5_1_theorem.txt). So the functions below re-scan
-# the raw statement text directly (via _iter_tstp_statements/_split_top_level,
-# the same low-level splitters parse_tstp_derivation itself uses) rather than
-# going through TstpStep at all, and recurse into nested inference(...) parent
-# entries instead of dropping them. TstpStep.parents/_parse_source are left
-# completely untouched by this section.
+# tests/fixtures/eprover_3_5_1_theorem.txt). So the functions below read the
+# raw statement fields (_iter_statement_fields, which parse_tstp_derivation
+# itself uses) rather than going through TstpStep, and recurse into nested
+# inference(...) parent entries instead of dropping them.
 # ---------------------------------------------------------------------------
 
-def _iter_statement_fields(output: str) -> Iterator[Tuple[str, str, str, Optional[str]]]:
-    """Yield ``(name, role, formula_text, source_text)`` for every top-level
-    ``fof``/``cnf`` statement in ``output`` — the same fields
-    :func:`parse_tstp_derivation` extracts per :class:`TstpStep`, except
-    ``source_text`` is kept RAW (the unparsed 4th field, or ``None``)
-    instead of being reduced to ``(rule, parents)`` — :func:`_deep_ancestor_names`
-    below needs the raw text to recurse into nested ``inference(...)`` terms. The
-    statements of a typed problem's proof (``tff`` / ``tcf``) are read too: the
-    leaves of a TF0 or TFA proof are axioms like any other.
+def _iter_statement_fields(output: str, *, typed: bool = False
+                           ) -> Iterator[Tuple[str, str, str, str, Optional[str]]]:
+    """Yield ``(language, name, role, formula_text, source_text)`` for every top-level
+    ``fof``/``cnf`` statement in ``output``; ``source_text`` is the unparsed 4th
+    field, or ``None``. A statement with fewer than three fields is malformed and skipped.
+    With ``typed=True`` the statements of a typed problem's proof (``tff`` / ``tcf``) are read
+    too: the leaves of a TF0 or TFA proof are axioms like any other.
     """
-    for _language, stmt_text in _iter_tstp_statements(output, typed=True):
-        inner = stmt_text[stmt_text.index("(") + 1:-2]   # strip 'LANG(' and ').'
+    for language, inner in _iter_tstp_statements(output, typed=typed):
         fields = _split_top_level(inner)
-        if len(fields) < 3:
-            continue                                      # malformed statement
-        name, role, formula_text = fields[0], fields[1], fields[2]
-        source_text = fields[3] if len(fields) > 3 else None
-        yield name, role, formula_text, source_text
+        if len(fields) >= 3:
+            yield language, fields[0], fields[1], fields[2], fields[3] if len(fields) > 3 else None
 
 
-def _deep_ancestor_names(source_text: Optional[str]) -> FrozenSet[str]:
-    """Recursively collect every bare leaf name reachable from ``source_text``
-    (one statement's raw 4th field), descending into nested ``inference(...)``
-    parent-list entries instead of dropping them the way :func:`_parse_source`
-    does (see this section's module comment).
+def _deep_ancestor_names(source_text: Optional[str]) -> Optional[FrozenSet[str]]:
+    """Every statement name reachable from ``source_text`` (one statement's raw 4th field),
+    descending into nested ``inference(...)`` parent-list entries instead of leaving them out
+    the way :func:`_parse_source` does (see this section's module comment).
 
-    A bare name/number parent-list entry is a leaf name; an
-    ``inference(rule, info, parents)`` entry is descended into (its own LAST
-    field is ITS parents list, read the same way — arity-agnostic, exactly
-    like :func:`_parse_source`); any other compound entry (``theory(equality)``,
-    ...) contributes no name of its own but does not stop the REST of the
-    list from being read — the difference from :func:`_parse_source`, which
-    drops the whole list once any entry is compound.
+    An entry of a parent list is read by its grammar: a name or a number (with or without
+    details) is a leaf name; an ``inference(rule, info, parents)`` entry and a list are
+    descended into; a ``file(path, name)`` entry is an axiom of the problem cited without a
+    statement of its own and is returned as that text (:func:`_walk_axiom_leaves` takes it as
+    a leaf); ``theory(...)`` and ``introduced(...)`` are the prover's own and name no premise.
+    ``None`` when an entry, or the parent list, is anything else: what it stands for is not
+    known, and leaving it out would report too few premises.
 
     Returns an empty set for a non-``inference`` source (``file(...)``, no
     source field at all, ``introduced(...)``, ...) — that statement is a
     leaf itself, with no ancestors to report.
     """
-    if not source_text or not source_text.startswith("inference("):
-        return frozenset()
-    inner = source_text[len("inference("):-1]
-    fields = _split_top_level(inner)
-    if not fields:
-        return frozenset()
-    parents_field = fields[-1].strip()
-    if not (parents_field.startswith("[") and parents_field.endswith("]")):
-        return frozenset()
+    record = _inference_record(source_text)
+    return frozenset() if record is None else _names_of_entries(record[1])
+
+
+def _names_of_entries(entries: Optional[List[str]]) -> Optional[FrozenSet[str]]:
+    """The names :func:`_deep_ancestor_names` reads from the entries of one parent list."""
+    if entries is None:
+        return None
     names: set = set()
-    for item in _split_top_level(parents_field[1:-1]):
-        item = item.strip()
-        if not item:
-            continue
-        if item.startswith("inference("):
-            names |= _deep_ancestor_names(item)
-        elif "(" not in item:
-            names.add(item)
-        # else: an uninterpreted compound term (theory(equality), a source
-        # form this module was not asked to descend into, ...) -- no name
-        # to report, matching _parse_source's treatment of the same shape.
+    for entry in entries:
+        found: Optional[FrozenSet[str]]
+        term = _read_general_term(entry)
+        if term is None:                            # a nested list, or a shape this does not read
+            found = _names_of_entries(_list_entries(entry))
+        elif term[1] is None:
+            found = frozenset({term[0]})
+        elif term[0] == "inference":
+            found = _deep_ancestor_names(entry)
+        elif term[0] == "file":
+            found = frozenset({f"file({term[1]})"})
+        elif _is_prover_made(term):
+            found = frozenset()
+        else:
+            found = None
+        if found is None:
+            return None
+        names |= found
     return frozenset(names)
+
+
+def _is_prover_made(term: Tuple[str, Optional[str]]) -> bool:
+    """Whether a source says the formula is the prover's own (a theory axiom, a definition, a
+    tautology), so that it is no premise. An ``introduced(assumption, ...)`` is not: a proof
+    that rests on an assumption rests on more than its premises."""
+    word, arguments = term
+    if word == "theory":
+        return True
+    return word == "introduced" and _split_top_level(arguments or "")[0] != "assumption"
 
 
 def _is_false_formula(formula_text: str) -> bool:
@@ -636,15 +698,22 @@ def _is_false_formula(formula_text: str) -> bool:
     return t == "$false"
 
 
+#: The roles of the goal's own statements: a leaf in one of them is no premise.
+_GOAL_ROLES = frozenset({"conjecture", "negated_conjecture", "question"})
+
+
 def _walk_axiom_leaves(start_names: List[str],
                        statements: Dict[str, Tuple[str, str, Optional[str]]]
                        ) -> Optional[FrozenSet[str]]:
     """Walk backward from every name in ``start_names`` through
     ``statements``'s (possibly nested) ``inference(...)`` ancestor chains
-    down to every reachable ``axiom``-role leaf's NAME.
+    down to the NAME of every reachable leaf that is not the goal's
+    (:data:`_GOAL_ROLES`) and not the prover's own (:func:`_is_prover_made`). An axiom cited
+    in place by its ``file(path, name)`` is a leaf under that text.
 
     Returns ``None`` when the walk reaches a cited name that ``statements``
-    does not itself define (an incomplete derivation excerpt) — refuse
+    does not itself define (an incomplete derivation excerpt), or a parent list that is not
+    understood (:func:`_deep_ancestor_names`) — refuse
     rather than guess, same contract as the caller.
     """
     axioms: set = set()
@@ -657,13 +726,19 @@ def _walk_axiom_leaves(start_names: List[str],
         visited.add(name)
         entry = statements.get(name)
         if entry is None:
+            if name.startswith("file("):
+                axioms.add(name)
+                continue
             return None          # a cited name this module cannot resolve
         role, _formula_text, source_text = entry
-        ancestors = _deep_ancestor_names(source_text)
-        if not ancestors:
-            if role == "axiom":
+        if _inference_record(source_text) is None:
+            source = _read_general_term(source_text) if source_text else None
+            if role not in _GOAL_ROLES and not (source is not None and _is_prover_made(source)):
                 axioms.add(name)
             continue
+        ancestors = _deep_ancestor_names(source_text)
+        if ancestors is None:
+            return None
         stack.extend(a for a in ancestors if a not in visited)
     return frozenset(axioms)
 
@@ -693,8 +768,10 @@ def _relevant_axiom_names(output: str) -> Optional[FrozenSet[str]]:
 
     Returns ``None`` — refuse rather than guess, see this section's module
     comment — when: there is no ``fof``/``cnf`` statement in ``output`` at
-    all; no step is ``$false``; or the walk reaches a cited name that is not
-    itself defined anywhere in ``output`` (an incomplete derivation excerpt).
+    all; no step is ``$false``; two different statements have one name, so that a
+    citation of it does not say which it means; or the walk reaches a cited name that is not
+    itself defined anywhere in ``output`` (an incomplete derivation excerpt) or a
+    parent entry it cannot interpret.
     A non-``None`` result is a genuine axiom-name set, even if empty (the
     negated conjecture alone was contradictory).
     """
@@ -708,8 +785,10 @@ def _refutation_leaves(output: str
     statements)`` where ``statements`` maps a statement's name to its ``(role,
     formula text, raw source)``, or ``None`` for the cases that function refuses."""
     statements: Dict[str, Tuple[str, str, Optional[str]]] = {}
-    for name, role, formula_text, source_text in _iter_statement_fields(output):
-        statements[name] = (role, formula_text, source_text)
+    for _language, name, role, formula_text, source_text in _iter_statement_fields(output, typed=True):
+        statement = (role, formula_text, source_text)
+        if statements.setdefault(name, statement) != statement:
+            return None          # which of the two a citation means is not known
     if not statements:
         return None
 
@@ -764,7 +843,8 @@ def _premise_use_from_tstp(output: str, n_premises: int, name_map: Optional[Tptp
     indices: set = set()
     used_background: Dict[str, str] = {}
     for leaf in sorted(leaf_names):
-        label = axiom_leaf_label(leaf, statements[leaf][2])
+        # An axiom cited in place has no statement: its own text is the source.
+        label = axiom_leaf_label(leaf, statements[leaf][2] if leaf in statements else leaf)
         index = match_premise_label(label, names, eprover=eprover)
         if index is not None:
             indices.add(index)
@@ -1032,62 +1112,34 @@ def _extend_name_map_for_derivation(
     for literal in literals:
         _collect_names_for_derivation(literal, predicates, terms)
     # A numeral is a constant of its own (see :mod:`atp._tptp_problem`): it is collected under
-    # the name of its value, like the problem writers do, and recorded as a numeral.
-    _, numerals = numerals_as_constants(literals, where="to_tstp")
+    # the name of its value, like the problem writers do, and recorded as a numeral. The map's own
+    # terms are read along, so that a numeral of the one and a constant of the same spelling
+    # of the other are refused like two of one text.
+    committed: List[Node] = [] if name_map is None else [
+        Atom("P", (Number(numeral_value(name)) if name in name_map.numerals else Constant(name),))
+        for name in name_map.term]
+    _, numerals = numerals_as_constants(literals + committed, where="to_tstp")
     for name in sorted(numerals):
         _collect_name_case_safe(terms, name)
     predicates.finalize()
     terms.finalize()
-    return TptpNameMap(predicate=predicates.mapping, term=terms.mapping,
-                       numerals=numerals | (name_map.numerals if name_map is not None
-                                            else frozenset()))
+    return TptpNameMap(predicate=predicates.mapping, term=terms.mapping, numerals=numerals)
 
 
-def _name_map_sentinel_nodes(name_map: TptpNameMap) -> List[Node]:
-    """One bare, zero-arity sentinel node per token ``name_map`` assigns —
-    an ``Atom`` for each ``predicate`` value, a ``Constant`` for each
-    ``term`` value — so :func:`atp._tptp_problem._check_no_symbol_collisions`
-    can see every symbol a (possibly caller-supplied) ``name_map`` already
-    commits to, not just the ones ``derivation`` happens to repeat.
+def _check_map_is_injective(name_map: TptpNameMap) -> None:
+    """Refuse a map in which two symbols are written as one word.
 
-    Why this is needed (a second reviewer-found gap, distinct from the
-    identity/case one above): the collision guard only ever walks actual AST
-    nodes, so a token ``name_map`` records for a name that is NOT used
-    anywhere in ``derivation`` — the writer's own advertised primary use
-    case, reusing a mapping built from an unrelated problem — is otherwise
-    invisible to it, even though it still ends up in the rendered text's
-    namespace. :func:`_extend_name_map_for_derivation` does correctly seed
-    ``used`` from every token a caller-supplied ``name_map`` already
-    reserves, so a genuinely NEW symbol ``derivation`` introduces always
-    gets de-collided against it via :meth:`~atp._tptp_problem._Renamer
-    .finalize`'s ``reserve_rendered`` call — but an already-legal,
-    already-correctly-cased identity (the fast path both
-    :meth:`atp._tptp_problem._Renamer.collect` and
-    :func:`_collect_name_case_safe` above take) is reserved unconditionally,
-    without first checking ``used`` — by design (R1 in
-    :class:`atp._tptp_problem._Renamer`'s own docstring: "an already-legal
-    name is never renamed", so it must never be skipped just because it
-    might collide). If ``name_map`` ITSELF already carries a case-UNSAFE
-    identity entry for one name (which can legitimately happen today, since
-    :mod:`atp._tptp_problem`'s own ``_Renamer.collect`` still has the exact
-    ``_is_tptp_safe``-only gap :func:`_collect_name_case_safe` closes for
-    THIS module — e.g. ``generate_tptp_problem_with_mapping`` on a
-    ``Constant("Foo")`` returns ``mapping.term == {"Foo": "Foo"}``, and
-    fixing that is outside this item's file ownership), a derivation that
-    separately introduces that entry's correctly-cased counterpart (e.g.
-    ``"foo"``) takes the fast identity path on ITS OWN side too — both are
-    "already legal, never renamed" in isolation, so neither is ever compared
-    to the other unless something also walks ``name_map``'s own tokens.
-    This is that something: it is passed to :func:`atp._tptp_problem
-    ._check_no_symbol_collisions` alongside the derivation's own sanitised
-    literals, so the two are checked together, not merged silently.
+    The map covers every symbol of the text, and with a reused ``name_map`` also symbols the text
+    does not contain, whose words it commits to all the same: a derivation about ``foo`` next to a
+    map that writes ``Foo`` as ``foo`` would otherwise come back as a derivation about ``Foo``. So
+    the check runs over the map, by original names, after every step that writes to it.
     """
-    nodes: List[Node] = []
-    for token in name_map.predicate.values():
-        nodes.append(Atom(token, ()))
-    for token in name_map.term.values():
-        nodes.append(Constant(token))
-    return nodes
+    symbols = [("predicate", tptp_fold_first_letter(token), name, "predicate")
+               for name, token in name_map.predicate.items()]
+    symbols += [("term", tptp_fold_first_letter(constant_name_to_ascii(token)), name,
+                 "numeral" if name in name_map.numerals else "constant/function")
+                for name, token in name_map.term.items()]
+    check_symbols(symbols, where="to_tstp", subject="derivation")
 
 
 def _apply_forward_tptp(node: Node, mapping: TptpNameMap) -> Node:
@@ -1112,16 +1164,11 @@ def _apply_forward_tptp(node: Node, mapping: TptpNameMap) -> Node:
     by :func:`_collect_name_case_safe`), never by a name genuinely missing
     from ``mapping`` or one whose case would not survive the reader's own
     first-letter fold/cap — do not call this directly with a hand-built or
-    otherwise unextended ``mapping``. :func:`to_tstp` also runs
-    :func:`atp._tptp_problem._check_no_symbol_collisions` over every
-    sanitised literal AND, via :func:`_name_map_sentinel_nodes`, over every
-    token the (possibly caller-supplied) ``mapping`` itself already commits
-    to — so two distinct symbols that happen to render to the same token are
-    still caught, not silently merged, even when one of the two lives only
-    in a reused ``name_map`` and never appears in ``derivation`` itself
-    (mirroring :func:`atp._tptp_problem.generate_tptp_problem_with_mapping`'s
-    own sanitise-then-check-collisions layering, widened to cover a reused
-    mapping's own entries too).
+    otherwise unextended ``mapping``. :func:`to_tstp` also checks the whole
+    ``mapping`` (:func:`_check_map_is_injective`), so two distinct symbols
+    that render to the same token are caught, not silently merged, even when
+    one of the two lives only in a reused ``name_map`` and never appears in
+    ``derivation`` itself.
     """
     if isinstance(node, Atom):
         if _is_fixed_atom(node, True):
@@ -1259,16 +1306,13 @@ def to_tstp(derivation: ResolutionDerivation, *, name_map: Optional[TptpNameMap]
             must be checked FIRST, exactly as any other consumer of
             :mod:`atp.resolution_check` is required to.
         NotImplementedError: two distinct kit-level symbol names would
-            render as the same TPTP identifier (:func:`atp._tptp_problem
-            ._check_no_symbol_collisions`, run over ``derivation``'s own
-            sanitised literals AND, via :func:`_name_map_sentinel_nodes`,
-            every token ``name_map`` itself already commits to — so a
+            render as the same TPTP identifier, naming both: decided over the
+            final map (:func:`_check_map_is_injective`), so a
             collision between a symbol reused from ``name_map`` and one
             ``derivation`` introduces is caught too, not only a collision
-            entirely within ``derivation``), naming both — the same guard
-            :func:`atp._tptp_problem.generate_tptp_problem_with_mapping`
-            raises for a TPTP problem file, reused here verbatim rather than
-            silently merging two distinct symbols into one.
+            entirely within ``derivation``. A numeral of the one and a constant
+            spelled like it in the other (``1`` and ``'1'``) are two symbols and
+            are refused like the problem writers refuse them.
     """
     return _to_tstp_with_mapping(derivation, name_map)[0]
 
@@ -1300,8 +1344,8 @@ def _to_tstp_with_mapping(derivation: ResolutionDerivation,
     # One node per CLAUSE, so that the variables of a clause are one scope: the
     # writers check variables per formula (``x`` and ``X`` are one TPTP variable),
     # and the literals of a clause are one formula, not several.
+    _check_map_is_injective(name_map)
     _check_no_symbol_collisions(
-        _name_map_sentinel_nodes(name_map) +
         [functools.reduce(Or, literals) for literals in sanitised_by_index.values() if literals],
         where="to_tstp", subject="derivation",
     )
@@ -1311,6 +1355,7 @@ def _to_tstp_with_mapping(derivation: ResolutionDerivation,
     # own pass), then the literals are handed back to their clauses in order.
     flat = [lit for step in derivation.steps for lit in sanitised_by_index[step.index]]
     flat, name_map = _separate_term_names(flat, name_map)
+    _check_map_is_injective(name_map)
     position = 0
     for step in derivation.steps:
         count = len(sanitised_by_index[step.index])

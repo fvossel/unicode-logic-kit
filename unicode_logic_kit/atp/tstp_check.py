@@ -351,17 +351,18 @@ def _formula_alpha_equal(a: Node, b: Node,
                          fwd: Optional[Dict[str, str]] = None,
                          bwd: Optional[Dict[str, str]] = None) -> bool:
     """True iff ``a`` and ``b`` are the same formula up to a consistent
-    renaming of bound variables (Quantifier-scope aware)."""
-    if fwd is None:
-        fwd, bwd = {}, {}
+    renaming of bound variables (Quantifier-scope aware).
+
+    ``fwd`` maps each variable of ``a`` to the one its innermost binder is paired with in
+    ``b``, and ``bwd`` the other way round. Two occurrences correspond iff BOTH maps lead
+    from one to the other: with ``fwd`` alone, ``∀X ∃Y p(X)`` would pass for ``∀Z ∃Z p(Z)``,
+    whose ``Z`` is the inner one."""
+    fwd, bwd = fwd or {}, bwd or {}
     if type(a) is not type(b):
         return False
     if isinstance(a, Variable):
-        mapped = fwd.get(a.name)
-        if mapped is not None:
-            return mapped == b.name
-        if b.name in bwd:
-            return False
+        if a.name in fwd or b.name in bwd:
+            return fwd.get(a.name) == b.name and bwd.get(b.name) == a.name
         return a.name == b.name
     if isinstance(a, Constant):
         return a.name == b.name
@@ -938,7 +939,7 @@ class TstpCheckResult:
     """The outcome of checking a whole :class:`~atp.tstp.TstpDerivation`.
 
     ``verified`` is True iff EVERY step — leaf, entailed, and checked alike —
-    came back ``ok``; this is deliberately all-or-nothing (see the module
+    came back ``ok`` (a second statement of one name never does); this is deliberately all-or-nothing (see the module
     docstring's tier 3: one unchecked/unrecognised/failing rule anywhere
     makes the whole thing unverified), but ``steps`` carries the full
     per-step tiered breakdown so a caller can see exactly how far
@@ -1007,7 +1008,11 @@ def check_tstp_derivation(derivation: TstpDerivation, premises: Sequence[Node],
         raise ValueError(
             f"check_tstp_derivation: query must be 'conjecture' or 'refutation', got {query!r}")
 
-    by_name: Dict[str, TstpStep] = {step.name: step for step in derivation.steps}
+    # A citation means the statement of that name that was checked before. A second
+    # statement of a name is refused below, so the first one is the one it can mean.
+    by_name: Dict[str, TstpStep] = {}
+    for step in derivation.steps:
+        by_name.setdefault(step.name, step)
     results: Dict[str, TstpStepResult] = {}
     clause_by_name: Dict[str, FrozenSet[Node]] = {}
     clause_with_constants_by_name: Dict[str, FrozenSet[Node]] = {}
@@ -1016,10 +1021,19 @@ def check_tstp_derivation(derivation: TstpDerivation, premises: Sequence[Node],
     first_error: Optional[str] = None
     # Leaves standing for the caller's conclusion: usable only negated.
     conjecture_names: FrozenSet[str] = frozenset(
-        step.name for step in derivation.steps
+        step.name for step in by_name.values()
         if query == "conjecture" and step.rule is None and step.role == "conjecture")
 
     for step in derivation.steps:
+        if step.name in results:
+            repeated = TstpStepResult(
+                name=step.name, tier=results[step.name].tier, ok=False,
+                detail=f"the name {step.name!r} is stated more than once, so a citation of it "
+                       "does not say which statement it means")
+            step_results.append(repeated)
+            if first_error is None:
+                first_error = f"step {step.name!r} ({repeated.tier}): {repeated.detail}"
+            continue
         clause = _node_to_clause(step.formula) if step.formula is not None else None
         if clause is not None:
             clause_by_name[step.name] = clause
