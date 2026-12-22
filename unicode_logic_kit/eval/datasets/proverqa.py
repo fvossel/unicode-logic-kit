@@ -84,8 +84,8 @@ FOL uses lower-case ``snake_case`` predicate identifiers with underscores
 (e.g. ``has_experienced_heartbreak``) and Capitalized proper-noun constants
 (e.g. ``Brecken``) — the OPPOSITE convention from this kit's own grammar
 (``unicode_logic_kit/fol/grammars/terminals.lark``: ``PREDICATE`` must start
-uppercase with no underscore, e.g. ``Cat``; the constant/function ``NAME``
-terminal must start lowercase with no underscore, e.g. ``tom`` — the
+uppercase, e.g. ``Cat``; the constant/function ``NAME`` terminal must start
+lowercase, e.g. ``tom``, and both may hold underscores — the
 convention FOLIO's and MALLS's gold data already happen to follow, which is
 WHY those two adapters' fixtures mostly parse and this one's does not).
 ProverQA's own README states its FOL was "validated through automated

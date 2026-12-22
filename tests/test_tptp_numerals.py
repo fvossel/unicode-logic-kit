@@ -105,10 +105,17 @@ def lines(text):
 
 @pytest.mark.parametrize("value, name", [
     (1, "1"), (1.0, "1"), (2, "2"), (2.5, "2.5"), (-1, "-1"), (-1.0, "-1"), (0, "0"), (-0.0, "0"),
-    (100.0, "100"), (0.25, "0.25"), (True, "1"),
+    (100.0, "100"), (0.25, "0.25"),
 ])
 def test_numeral_name_is_the_text_of_the_value_with_an_integral_float_spelled_as_the_integer(value, name):
     assert numeral_name(value) == name
+
+
+def test_a_bool_has_no_numeral_name():
+    # Number(True) is no number, so its value has no name either.
+    for value in (True, False):
+        with pytest.raises(NotImplementedError, match="bool"):
+            numeral_name(value)
 
 
 def test_equal_numerals_have_one_name_and_different_values_two():
