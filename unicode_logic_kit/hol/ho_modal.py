@@ -1014,8 +1014,8 @@ def _signature_lines(apart: Sequence[Node], signatures, symbols: IsabelleNames) 
     # but a free variable is a parameter and a constant a particular element: two symbols.
     individuals = individual_symbols(apart)
     functions = function_symbols(apart)
-    symbols.claim([("predicate", pred) for pred in predicates]
-                  + [(function_kind(arity), name) for name, arity in functions] + individuals)
+    symbols.claim([*(("predicate", pred) for pred in predicates),
+                   *((function_kind(arity), name) for name, arity in functions), *individuals])
 
     lines: List[str] = []
     for pred in predicates:

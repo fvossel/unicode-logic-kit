@@ -67,7 +67,7 @@ already-found — and checker-validated — derivation object directly).
 """
 
 from collections import Counter
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..fol.nodes import (
     Node, Atom, Tensor, With, OPlus, LinearImplies, OfCourse, One,
@@ -172,7 +172,7 @@ def _remove_one(lst: List[Node], value: Node) -> List[Node]:
 #: The left rules of ILL: the class of the principal formula, and what each premise has in its
 #: place (the formulas next to the rest of the context). ``⊸L`` splits the context between its two
 #: premises, so its entry says what the two have together.
-_ILL_LEFT_RULES: Dict[str, Tuple[type, Callable[[Node], List[List[Node]]]]] = {
+_ILL_LEFT_RULES: Dict[str, Tuple[type, Callable[[Any], List[List[Node]]]]] = {
     "1L": (One, lambda f: [[]]),
     "⊗L": (Tensor, lambda f: [[f.left, f.right]]),
     "&L1": (With, lambda f: [[f.left]]),
@@ -184,7 +184,7 @@ _ILL_LEFT_RULES: Dict[str, Tuple[type, Callable[[Node], List[List[Node]]]]] = {
 }
 
 
-def _principal(d: ILLDerivation) -> Node:
+def _principal(d: ILLDerivation) -> Any:
     """The formula in the antecedent that the left rule of ``d`` acts on.
 
     Read off the rule: it is the formula of the conclusion that, replaced by its parts, gives the

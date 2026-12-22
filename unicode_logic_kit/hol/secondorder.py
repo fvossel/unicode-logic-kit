@@ -79,7 +79,7 @@ Public API: :func:`to_thf_so`, :func:`to_isabelle_so`.
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Dict, FrozenSet, List, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Set, Tuple, Union
 
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function,
@@ -579,7 +579,7 @@ def _isa_term(node: Node, bvars: FrozenSet[str], free: "_FreeNames") -> str:
         f"to_isabelle_so: unsupported term {type(node).__name__}.")
 
 
-def _isa_set(node: Node, bpreds: FrozenSet[str], bvars: FrozenSet[str],
+def _isa_set(node: Any, bpreds: FrozenSet[str], bvars: FrozenSet[str],
              free: "_FreeNames") -> str:
     """The set ``{v::i. φ}`` that the cardinality term ``node`` counts.
 

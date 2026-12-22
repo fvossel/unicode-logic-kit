@@ -10,7 +10,7 @@ peeling λ-binders off a property argument — so it lives here rather than twic
 """
 
 import re
-from typing import Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..fol.nodes import (
     Node, Atom, Quantifier, SecondOrderQuantifier, PredicateTerm,
@@ -573,7 +573,7 @@ def name_copied_operands(formula: Node, copied: Callable[[Node], Sequence[str]]
     return rewritten, [(name, subformula) for subformula, name in letters.items()]
 
 
-def bound_token(name: str, suffix: str, scope: Mapping[Hashable, str]) -> str:
+def bound_token(name: str, suffix: str, scope: Mapping[Any, str]) -> str:
     """An upper-case THF variable token for a binder of ``name``.
 
     ``scope`` maps each binder further out (:data:`BOUND_INDIVIDUAL` or :data:`BOUND_PREDICATE`,

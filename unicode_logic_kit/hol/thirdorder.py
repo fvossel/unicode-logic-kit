@@ -255,8 +255,8 @@ def to_isabelle_to(formula: Node, name: str = "TO_Goal",
     # declared under the name of a free variable, a predicate or a function, nor of an alias
     # of the embedding, and a name that is no Isabelle identifier gets one.
     symbols = IsabelleNames(ISABELLE_BUILT_IN | set(aliases))
-    symbols.claim([("predicate", pred) for pred in predicates]
-                  + [(function_kind(k), symbol) for symbol, k in functions] + individuals)
+    symbols.claim([*(("predicate", pred) for pred in predicates),
+                   *((function_kind(k), symbol) for symbol, k in functions), *individuals])
     for pred in predicates:
         arrow = "".join(f"{_isa_slot_type(k)} {_FUN} " for k in signatures.slots[pred])
         lines.append(f'consts {symbols.symbol("predicate", pred)} :: "{arrow}bool"')
