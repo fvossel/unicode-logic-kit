@@ -28,6 +28,8 @@ Three renderers are provided, mirroring the toolkit's existing ``to_unicode_str`
 ``CCGDerivation`` chain, so a lambda reduction can be drawn with the same renderers.
 """
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -222,9 +224,56 @@ _LATEX_ESC = {
 }
 
 
+# What a character is in math mode when it has no glyph of its own in the text fonts of a
+# plain pdflatex run: the comparison signs (the old text encoding prints other characters for
+# them) and the symbols that occur in rule names. The Greek letters, subscripts and
+# superscripts follow from their Unicode names: see _math_command.
+_MATH_GLYPHS = {
+    "<": "<", ">": ">", "|": "|", "≤": "\\leq", "≥": "\\geq", "≠": "\\neq", "×": "\\times",
+    "·": "\\cdot", "∘": "\\circ", "→": "\\rightarrow", "←": "\\leftarrow",
+    "↔": "\\leftrightarrow", "⇒": "\\Rightarrow", "⇐": "\\Leftarrow",
+    "⇔": "\\Leftrightarrow", "∀": "\\forall", "∃": "\\exists", "¬": "\\neg", "∧": "\\land",
+    "∨": "\\lor", "⊗": "\\otimes", "⊕": "\\oplus", "⊤": "\\top", "⊥": "\\bot", "⊢": "\\vdash",
+    "∈": "\\in", "′": "'", "ς": "\\varsigma", "ϕ": "\\phi", "ϑ": "\\vartheta",
+    "ϵ": "\\epsilon",
+}
+
+# The Greek capitals that LaTeX has a command for; the others look like a Latin letter.
+_GREEK_CAPITALS = frozenset({
+    "GAMMA", "DELTA", "THETA", "LAMDA", "XI", "PI", "SIGMA", "UPSILON", "PHI", "PSI", "OMEGA"})
+_LATIN_SHAPE = {"ALPHA": "A", "BETA": "B", "EPSILON": "E", "ZETA": "Z", "ETA": "H",
+                "IOTA": "I", "KAPPA": "K", "MU": "M", "NU": "N", "OMICRON": "O", "RHO": "P",
+                "TAU": "T", "CHI": "X"}
+_GREEK_NAME = re.compile(r"GREEK (SMALL|CAPITAL) LETTER ([A-Z]+)")
+
+
+def _math_command(c: str) -> Optional[str]:
+    """The math-mode LaTeX of ``c``, or ``None`` for a character the text fonts have."""
+    if c.isascii() or c in _MATH_GLYPHS:
+        return _MATH_GLYPHS.get(c)
+    greek = _GREEK_NAME.fullmatch(unicodedata.name(c, ""))
+    if greek is not None:
+        case, letter = greek.groups()
+        command = "\\" + letter.lower().replace("lamda", "lambda")
+        if case == "SMALL":
+            return "o" if letter == "OMICRON" else command
+        if letter in _GREEK_CAPITALS:
+            return "\\" + command[1:].capitalize()
+        return "\\mathrm{%s}" % _LATIN_SHAPE[letter] if letter in _LATIN_SHAPE else None
+    kind, _, base = unicodedata.decomposition(c).partition("> ")
+    if kind in ("<sub", "<super") and " " not in base:
+        return "%s{%s}" % ("_" if kind == "<sub" else "^", chr(int(base, 16)))
+    return None
+
+
 def _latex_text(s: str) -> str:
-    """Escape every LaTeX special in a free-text token (a surface word)."""
-    return "".join(_LATEX_ESC.get(c, c) for c in s)
+    """Escape free text (a surface word, a rule label) for LaTeX's text mode: every special
+    character, and a character that only math mode has as its command (``β`` is ``$\\beta$``)."""
+    out = []
+    for c in s:
+        command = _math_command(c)
+        out.append("$%s$" % command if command is not None else _LATEX_ESC.get(c, c))
+    return "".join(out)
 
 
 def _cat_latex(category: Optional[str]) -> str:
@@ -244,7 +293,8 @@ def _cat_latex(category: Optional[str]) -> str:
         elif c == "^":
             out.append("\\textasciicircum{}")
         else:                                   # keep letters, digits, / [ ] = _ { }
-            out.append(c)
+            command = None if c.isascii() else _math_command(c)
+            out.append(c if command is None else command + " ")
     return "".join(out)
 
 
@@ -281,7 +331,7 @@ def _latex_lines(d: "CCGDerivation") -> List[str]:
             "to_latex: bussproofs supports 1-5 premises per step, got %d "
             "(rule %r); split the step or use to_text/to_html." % (n, d.rule))
     if d.rule:
-        lines.append("  \\RightLabel{\\scriptsize %s}" % d.rule)
+        lines.append("  \\RightLabel{\\scriptsize %s}" % _latex_text(d.rule))
     lines.append("  \\%s{%s}" % (_INF[n], _content_latex(d)))
     return lines
 
@@ -297,7 +347,6 @@ def _esc_html(s: str) -> str:
 def _cat_html(category: Optional[str]) -> str:
     if not category:
         return ""
-    import re
     return re.sub(r"_\{([^}]*)\}", r"<sub>\1</sub>", _esc_html(category))
 
 
