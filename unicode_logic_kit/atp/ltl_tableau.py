@@ -378,8 +378,8 @@ def _dval(vals: Dict[Node, bool], node: Node) -> bool:
 
 def _all_atoms(cl: FrozenSet[Node], max_atoms: int, deadline: Optional[float] = None):
     """Enumerate every locally consistent atom over ``cl``, or ``None`` if the
-    free-element count would make ``2 ** k`` exceed ``max_atoms`` or the
-    ``time.perf_counter()`` ``deadline`` passes first."""
+    free-element count would make ``2 ** k`` exceed ``max_atoms``. Reads the clock at
+    every atom (:func:`_check`)."""
     # `$true` / `$false` are constants: they are never free (not varied), and every
     # atom gives them their one value.
     constants: Dict[Node, bool] = {}
@@ -394,8 +394,7 @@ def _all_atoms(cl: FrozenSet[Node], max_atoms: int, deadline: Optional[float] = 
         return None
     atoms = []
     for bits in _bit_combinations(len(free)):
-        if deadline is not None and time.perf_counter() > deadline:
-            return None
+        _check(deadline)
         vals: Dict[Node, bool] = dict(zip(free, bits))
         vals.update(constants)
         for c in cl:
@@ -426,8 +425,7 @@ def _build_graph(atoms: List[FrozenSet[Node]],
     for every ``Previous(g)``: ``Previous(g) in B <=> g holds in A``. Bucketed
     by B's "as-a-next-target" signature so this is faster than the naive
     O(atoms^2 * |terms|) in the common case of few distinct signatures.
-    Returns ``None`` instead if the ``time.perf_counter()`` instant ``deadline``
-    passes while the edges are built.
+    Reads the clock at every atom (:func:`_check`).
     """
     n = len(atoms)
 
@@ -454,8 +452,7 @@ def _build_graph(atoms: List[FrozenSet[Node]],
 
     edges: List[set] = [set() for _ in range(n)]
     for i, A in enumerate(atoms):
-        if deadline is not None and time.perf_counter() > deadline:
-            return None
+        _check(deadline)
         for j in buckets.get(next_own_sig(A), ()):
             if prev_own[j] == prev_body[i]:
                 edges[i].add(j)
@@ -696,15 +693,23 @@ def _run(seeds: Sequence[Node], mode: str, max_atoms: int, timeout: Optional[int
     connected components, the fairness test and the witness walk), so the call as a
     whole ends at its deadline.
     """
+    _check_seeds(seeds, mode)
+    try:
+        return _decide(seeds, mode, max_atoms, _deadline_of(timeout))
+    except DeadlineReached:
+        return "unknown", None
+
+
+def _check_seeds(seeds: Sequence[Node], mode: str) -> None:
+    """Refuse an unknown ``mode`` and, by name, every atom this module cannot interpret."""
     if mode not in ("initial", "floating"):
         raise ValueError(f"ltl_tableau: unknown mode {mode!r} (use 'initial' or 'floating')")
     _reject_equality(seeds, "ltl_tableau")
 
-    deadline = None if timeout is None else time.perf_counter() + timeout / 1000.0
-    try:
-        return _decide(seeds, mode, max_atoms, deadline)
-    except DeadlineReached:
-        return "unknown", None
+
+def _deadline_of(timeout: Optional[int]) -> Optional[float]:
+    """The instant ``timeout`` milliseconds from now, or None without a limit."""
+    return None if timeout is None else time.perf_counter() + timeout / 1000.0
 
 
 def _decide(seeds: Sequence[Node], mode: str, max_atoms: int, deadline: Optional[float]):
@@ -717,8 +722,6 @@ def _decide(seeds: Sequence[Node], mode: str, max_atoms: int, deadline: Optional
     next_terms = [c for c in cl if isinstance(c, Next)]
     prev_terms = [c for c in cl if isinstance(c, Previous)]
     edges = _build_graph(atoms, next_terms, prev_terms, deadline)
-    if edges is None:
-        return "unknown", None
 
     init = set()
     seeded = set()
@@ -808,22 +811,20 @@ def _decide(seeds: Sequence[Node], mode: str, max_atoms: int, deadline: Optional
 # --------------------------------------------------------------------------- #
 
 def ltl_trace_satisfies(formula: Node, trace: LTLTrace,
-                        position: Optional[int] = None, horizon: int = 200) -> bool:
+                        position: Optional[int] = None, horizon: Optional[int] = None) -> bool:
     """Evaluate ``formula`` at ``position`` (default ``trace.witness_position``)
     of ``trace``, directly from the linear-time satisfaction equations — no
     connection to the closure/atom/graph machinery in this module, so it is a
     genuine independent check on any witness this module produces.
 
-    ``horizon`` bounds how far the FUTURE (G/F/U) search looks ahead; it is
-    always sound to stop early because the trace is eventually periodic (an
-    exhaustive check across one full extra period after the point it last
-    changed value is conclusive forever after). Past operators (H/O/Y/S)
-    recurse strictly backward to position 0, always exactly (never
-    approximated) and always terminating, since every position has only
-    finitely many predecessors. ``horizon`` defaults generously (the tests
-    here use prefixes/cycles of at most a handful of positions), so 200 is
-    already far more than any nesting of temporal operators this module's own
-    tests exercise could need to stabilise a forward search across.
+    The value is exact for a lasso of any length. The truth values of a formula along a
+    lasso are eventually periodic themselves, with the period of the cycle: a formula
+    without past operators repeats from the start of the cycle on, and each past operator
+    around another one delays that by at most one turn of the cycle (what it still knows
+    of the time before the cycle is settled after one turn). So a formula with past
+    operators nested ``d`` deep is evaluated on the prefix and ``d + 1`` turns, and its
+    value anywhere later is the value at the same place of the last turn. ``horizon`` is
+    accepted and has no effect: nothing is cut off, so there is no look-ahead to bound.
 
     An equality or disequality atom is refused by name (``NotImplementedError``), as
     in every entry point of this module: a trace is a valuation of rendered atom keys,
@@ -839,73 +840,111 @@ def ltl_trace_satisfies(formula: Node, trace: LTLTrace,
     """
     _reject_equality([formula], "ltl_trace_satisfies")
     AtomKeys("ltl_trace_satisfies").letters([formula])
-    return _trace_satisfies(formula, trace, position, horizon)
+    return _trace_satisfies(formula, trace, position)
 
 
-def _trace_satisfies(formula: Node, trace: LTLTrace,
-                     position: Optional[int] = None, horizon: int = 200) -> bool:
+def _past_depth(node: Node) -> int:
+    """How many past operators of ``node`` stand inside one another at most."""
+    below = max((_past_depth(child) for child in node._child_nodes()), default=0)
+    return below + isinstance(node, _TEMPORAL_PAST + (Previous,))
+
+
+def _trace_satisfies(formula: Node, trace: LTLTrace, position: Optional[int] = None,
+                     deadline: Optional[float] = None) -> bool:
     """The evaluation of :func:`ltl_trace_satisfies`, for a formula already known to hold no
     equality atom and no two atoms of one key (the decision functions verify the witness of
     a search that kept its atoms as nodes, and read a pair of clashing atoms as ``unknown``
-    rather than refuse)."""
+    rather than refuse). Raises :class:`~unicode_logic_kit._deadline.DeadlineReached` once
+    ``deadline`` has passed."""
     if position is None:
         position = trace.witness_position
-    memo: Dict[Tuple[Node, int], bool] = {}
+    period = len(trace.cycle)
+    # The positions 0 .. size - 1 are the prefix and one turn of the cycle per nested past
+    # operator and one more; the last turn, from `loop` on, repeats for ever.
+    loop = len(trace.prefix) + _past_depth(formula) * period
+    size = loop + period
+    if position < 0 or (not period and position >= size):
+        trace.at(position)                     # raises: there is no such position
+    memo: Dict[Node, List[bool]] = {}
 
-    def ev(node: Node, i: int) -> bool:
-        key = (node, i)
-        if key in memo:
-            return memo[key]
-        if isinstance(node, Not):
-            v = not ev(node.formula, i)
-        elif isinstance(node, Atom):
+    def word_goes_on() -> None:
+        """Raise ValueError for a trace without a cycle: what comes after it is not given."""
+        if not period:
+            trace.at(size)
+
+    def looking_ahead(step, start: bool) -> List[bool]:
+        """The values ``v[i] = step(i, v[i + 1])`` with the successor of the last position at
+        ``loop``. ``start`` is the value to assume there first: False for a least fixpoint, True
+        for a greatest one. One turn settles the value at ``loop``, the second uses it."""
+        word_goes_on()
+        row = [start] * size
+        after = start
+        for _turn in range(2):
+            for i in range(size - 1, loop - 1, -1):
+                after = row[i] = step(i, after)
+        for i in range(loop - 1, -1, -1):
+            after = row[i] = step(i, after)
+        return row
+
+    def looking_back(step, start: bool) -> List[bool]:
+        """The values ``v[i] = step(i, v[i - 1])``, with ``start`` before position 0."""
+        row, before = [], start
+        for i in range(size):
+            before = step(i, before)
+            row.append(before)
+        return row
+
+    def values(node: Node) -> List[bool]:
+        """The truth values of ``node`` at the positions 0 .. size - 1."""
+        if node in memo:
+            return memo[node]
+        _check(deadline)
+        if isinstance(node, Atom):
             constant = truth_value(node)
-            v = constant if constant is not None else find_key(trace.at(i), node) is not None
-        elif isinstance(node, And):
-            v = ev(node.left, i) and ev(node.right, i)
-        elif isinstance(node, Or):
-            v = ev(node.left, i) or ev(node.right, i)
-        elif isinstance(node, Implies):
-            v = (not ev(node.left, i)) or ev(node.right, i)
-        elif isinstance(node, Iff):
-            v = ev(node.left, i) == ev(node.right, i)
-        elif isinstance(node, Xor):
-            v = ev(node.left, i) != ev(node.right, i)
-        elif isinstance(node, Next):
-            v = ev(node.formula, i + 1)
-        elif isinstance(node, Previous):
-            v = True if i == 0 else ev(node.formula, i - 1)
-        elif isinstance(node, Always):
-            v = all(ev(node.formula, m) for m in range(i, i + horizon))
-        elif isinstance(node, Eventually):
-            v = any(ev(node.formula, m) for m in range(i, i + horizon))
-        elif isinstance(node, Until):
-            v = False
-            for m in range(i, i + horizon):
-                if ev(node.right, m):
-                    v = True
-                    break
-                if not ev(node.left, m):
-                    break
-        elif isinstance(node, Historically):
-            v = all(ev(node.formula, m) for m in range(0, i + 1))
-        elif isinstance(node, Once):
-            v = any(ev(node.formula, m) for m in range(0, i + 1))
-        elif isinstance(node, Since):
-            v = False
-            for m in range(i, -1, -1):
-                if ev(node.right, m):
-                    v = True
-                    break
-                if not ev(node.left, m):
-                    break
+            row = ([constant] * size if constant is not None
+                   else [find_key(trace.at(i), node) is not None for i in range(size)])
+        elif isinstance(node, Not):
+            row = [not v for v in values(node.formula)]
+        elif isinstance(node, (And, Or, Implies, Iff, Xor)):
+            pairs = zip(values(node.left), values(node.right))
+            if isinstance(node, And):
+                row = [a and b for a, b in pairs]
+            elif isinstance(node, Or):
+                row = [a or b for a, b in pairs]
+            elif isinstance(node, Implies):
+                row = [not a or b for a, b in pairs]
+            elif isinstance(node, Iff):
+                row = [a == b for a, b in pairs]
+            else:
+                row = [a != b for a, b in pairs]
+        elif isinstance(node, (Until, Since)):
+            left, right = values(node.left), values(node.right)
+            fold = looking_ahead if isinstance(node, Until) else looking_back
+            row = fold(lambda i, v: right[i] or (left[i] and v), False)
+        elif isinstance(node, (Next, Previous, Always, Eventually, Historically, Once)):
+            body = values(node.formula)
+            if isinstance(node, Next):
+                word_goes_on()
+                row = body[1:] + [body[loop]]
+            elif isinstance(node, Previous):
+                row = [True] + body[:-1]
+            elif isinstance(node, Always):
+                row = looking_ahead(lambda i, v: body[i] and v, True)
+            elif isinstance(node, Eventually):
+                row = looking_ahead(lambda i, v: body[i] or v, False)
+            elif isinstance(node, Historically):
+                row = looking_back(lambda i, v: body[i] and v, True)
+            else:
+                row = looking_back(lambda i, v: body[i] or v, False)
         else:
             raise NotImplementedError(
                 f"ltl_trace_satisfies: no rule for {type(node).__name__}")
-        memo[key] = v
-        return v
+        memo[node] = row
+        return row
 
-    return ev(formula, position)
+    if position >= size:
+        position = loop + (position - loop) % period
+    return values(formula)[position]
 
 
 # --------------------------------------------------------------------------- #
@@ -946,6 +985,32 @@ def _lift_sorted_constants(formulas: Sequence[Node], mode: str):
         if mode == "floating":
             seeds.append(Historically(atom))
     return plain, seeds
+
+
+def _search(formula: Node, premises: Sequence[Node], mode: str, max_atoms: int,
+            timeout: Optional[int]) -> Tuple[str, Optional[LTLTrace], str]:
+    """Search for a trace that refutes ``premises ⊨ formula``: ``(answer, trace, cause)``.
+
+    ``answer`` is that of :func:`ltl_decide`. ``trace`` is the verified countermodel of an
+    ``"invalid"``, else None. ``cause`` says what an ``"unknown"`` comes from and is empty
+    otherwise: ``"atoms"`` (the closure has more than ``max_atoms`` atoms), ``"timeout"``, or
+    ``"witness"`` (a trace was found and is no countermodel, an error of this module).
+    """
+    (goal,), seeds = _lift_sorted_constants([_fold_goal(formula, premises)], mode)
+    _check_seeds([goal] + seeds, mode)
+    deadline = _deadline_of(timeout)
+    try:
+        status, trace = _decide([Not(goal)] + seeds, mode, max_atoms, deadline)
+        if status == "unsat":
+            return "valid", None, ""
+        if trace is None:
+            return "unknown", None, "atoms"
+        if (not _trace_satisfies(goal, trace, deadline=deadline)
+                and all(_trace_satisfies(seed, trace, deadline=deadline) for seed in seeds)):
+            return "invalid", trace, ""
+        return "unknown", None, "witness"
+    except DeadlineReached:
+        return "unknown", None, "timeout"
 
 
 def ltl_tableau_closed(formulas: Sequence[Node], mode: str = "initial",
@@ -991,15 +1056,7 @@ def ltl_decide(formula: Node, premises: Sequence[Node] = (), mode: str = "initia
     A sorted constant ``c:S`` lies in ``S`` at every position (see
     :func:`_lift_sorted_constants`), and a witness is verified to be such a model.
     """
-    (goal,), seeds = _lift_sorted_constants([_fold_goal(formula, premises)], mode)
-    status, trace = _run([Not(goal)] + seeds, mode, max_atoms, timeout)
-    if status == "unsat":
-        return "valid"
-    if status == "sat" and trace is not None:
-        if (not _trace_satisfies(goal, trace)
-                and all(_trace_satisfies(seed, trace) for seed in seeds)):
-            return "invalid"
-    return "unknown"
+    return _search(formula, premises, mode, max_atoms, timeout)[0]
 
 
 def ltl_countermodel(formula: Node, premises: Sequence[Node] = (), mode: str = "initial",
@@ -1013,14 +1070,7 @@ def ltl_countermodel(formula: Node, premises: Sequence[Node] = (), mode: str = "
     is false at ``witness_position``, so a countermodel is never spurious. ``timeout``
     is as for :func:`ltl_tableau_closed`.
     """
-    (goal,), seeds = _lift_sorted_constants([_fold_goal(formula, premises)], mode)
-    status, trace = _run([Not(goal)] + seeds, mode, max_atoms, timeout)
-    if status != "sat" or trace is None:
-        return None
-    if (not _trace_satisfies(goal, trace)
-            and all(_trace_satisfies(seed, trace) for seed in seeds)):
-        return trace
-    return None
+    return _search(formula, premises, mode, max_atoms, timeout)[1]
 
 
 # --------------------------------------------------------------------------- #
@@ -1060,25 +1110,22 @@ class LtlTableauBackend(ProverBackend):
         max_atoms = options.pop("max_atoms", _DEFAULT_MAX_ATOMS)
         start = time.perf_counter()
         try:
-            status = ltl_decide(formula, premises, mode=mode, max_atoms=max_atoms,
-                                timeout=timeout)
+            status, trace, cause = _search(formula, premises, mode, max_atoms, timeout)
         except NotImplementedError as exc:
             return Verdict(UNKNOWN, self.name, logic="modal",
                            reason="unsupported", detail=str(exc))
         elapsed = time.perf_counter() - start
         if status == "valid":
             return Verdict(PROVED, self.name, logic="modal", wall_time=elapsed)
-        if status == "invalid":
-            # the witness is a second search; it gets what is left of the limit
-            trace = ltl_countermodel(formula, premises, mode=mode, max_atoms=max_atoms,
-                                     timeout=max(1, int(timeout - elapsed * 1000)))
-            witness = trace.to_dict() if trace is not None else None
+        if trace is not None:
             return Verdict(REFUTED, self.name, logic="modal", wall_time=elapsed,
-                           countermodel=witness)
-        if elapsed * 1000 >= timeout:
-            return Verdict(UNKNOWN, self.name, logic="modal", reason="timeout",
-                           wall_time=elapsed,
-                           detail=f"no verdict within the {timeout} ms limit")
-        return Verdict(UNKNOWN, self.name, logic="modal", reason="bound_hit",
-                       wall_time=elapsed,
-                       detail=f"closure exceeded max_atoms={max_atoms}")
+                           countermodel=trace.to_dict())
+        reason, detail = {
+            "timeout": ("timeout", f"no verdict within the {timeout} ms limit"),
+            "atoms": ("bound_hit", f"closure exceeded max_atoms={max_atoms}"),
+            "witness": ("incomplete", "the search found a trace that does not falsify the "
+                                      "formula when it is evaluated: an error of this tableau, "
+                                      "and no verdict"),
+        }[cause]
+        return Verdict(UNKNOWN, self.name, logic="modal", reason=reason,
+                       wall_time=elapsed, detail=detail)
