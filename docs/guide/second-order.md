@@ -143,7 +143,7 @@ restored.arity                           # → 1
 
 ## Finite-model evaluation: `satisfies_so` / `holds`
 
-`satisfies_so(formula, structure, assignment={}, pred_binding={})` extends classical Tarskian satisfaction with `∀P` / `∃P`: a second-order quantifier ranges over **every** relation of its arity on the structure's finite domain. `holds(formula, structure)` is the convenience wrapper for a closed sentence (empty assignment and empty predicate binding).
+`satisfies_so(formula, structure, assignment={}, pred_binding={})` extends classical Tarskian satisfaction with `∀P` / `∃P`: a second-order quantifier ranges over **every** relation of its arity on the structure's finite domain. `holds(formula, structure)` is the convenience wrapper for a closed sentence (empty assignment and empty predicate binding). A predicate bound outside a counting quantifier or a cardinality term is bound inside it: `∃P (|{x : P(x)}| ≥ 1)` is true on every domain. The formulas that would be read as another one, whatever the structure, are refused by name up front, by these evaluators as by the searches: a numeral next to a constant of its spelling, a cardinality that stands for an individual, and a second-order quantifier over the name of a sort of the formula.
 
 ### Basic evaluation: closed formulas
 

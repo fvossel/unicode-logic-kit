@@ -12,7 +12,7 @@ import pytest
 
 from unicode_logic_kit.fol.nodes import Atom, Constant, Not, PredicateTerm, Quantifier, Variable
 from unicode_logic_kit.semantics.tarski import IllegalStructureError, Structure, satisfies
-from unicode_logic_kit.semantics.thirdorder import _extension_in, holds_to, satisfies_to
+from unicode_logic_kit.semantics.thirdorder import holds_to, satisfies_to
 
 HUMAN = frozenset({(0,)})                  # the property "is a Human" when Human = {0}
 POSITIVE_HUMAN = Atom("Positive", [PredicateTerm("Human")])
@@ -73,12 +73,12 @@ def test_an_atom_over_the_sort_name_and_the_property_argument_agree():
 ])
 def test_the_extension_of_a_unary_name(sorts, table, expected):
     predicates = {} if table is None else {("Human", 1): table}
-    assert set(_extension_in(Structure([0, 1], sorts=sorts, predicates=predicates), "Human", 1)) == expected
+    assert set(Structure([0, 1], sorts=sorts, predicates=predicates).extension("Human", 1)) == expected
 
 
 def test_a_name_of_another_arity_is_never_read_as_the_sort():
     s = structure()
-    assert set(_extension_in(s, "Human", 2)) == set()
+    assert set(s.extension("Human", 2)) == set()
 
 
 def test_a_sort_that_breaks_the_definition_is_a_loud_error_here_as_it_is_at_first_order():

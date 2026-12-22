@@ -696,7 +696,9 @@ would(CF, 0, Quantifier("∀", Variable("x"), A), B)   # raises TypeError: must 
 
 Classical entailment is monotonic: adding premises never retracts a conclusion. Circumscription (McCarthy) captures defeasible reasoning by believing only what holds in the minimal models of a theory — those making the circumscribed predicates as small as possible. `minimal_entails(premises, conclusion, circumscribed=…)` is `True` iff the conclusion holds in every ≤-minimal model. With `circumscribed=None` *all* predicates are minimised, giving closed-world-style semantics.
 
-The search reuses the finite model finder, so it is **bounded** (domains up to `max_size`): `True` means minimal-model entailment over models within the bound, not a proof over all models.
+The search reuses the finite model finder, so it is **bounded** (domains up to `max_size`): `True` means minimal-model entailment over models within the bound, not a proof over all models. Every size `1 .. max_size` is searched, or the call raises: a size with more than `max_candidates` interpretations (default 2 ** 20) is not skipped but ends in `CandidateBoundExceeded`, with the attributes `size`, `candidates` and `max_candidates` and the two ways out in the message. `minimal_entails` still returns `False` when a smaller size refutes the entailment.
+
+Many-sorted premises are read as everywhere in the kit: a sort is a non-empty subset of the domain and the same symbol as the unary predicate of its name. A sort is therefore minimised like any predicate, among its non-empty extensions, by `minimal_entails` and by `circumscription_formula` alike. A predicate is its name together with its arity: a bare name in `circumscribed` stands for every arity it is used at (and is refused as ambiguous by `circumscription_formula`), a pair such as `("P", 1)` for that one predicate.
 
 ```python
 from unicode_logic_kit.fol.nodes import Atom, Not, Implies, Constant

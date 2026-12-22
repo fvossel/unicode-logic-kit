@@ -81,6 +81,7 @@ from ..fol._free_parameters import parameterize
 from .modelfinder import _lnh_choices
 from .tarski import _refuse_numeral_constant_pair
 from .._deadline import time_limited
+from ._sizes import Count as _Size, power, times
 
 # Sentinel returned by term evaluation when a term has no referent.
 NONDENOTING = object()
@@ -481,7 +482,7 @@ def _signature(node: Node) -> Tuple[set, set, set]:
 
 
 def _candidate_count(n_constants: int, functions: set, predicates: set,
-                     k: int, domain_split: str) -> int:
+                     k: int, domain_split: str) -> _Size:
     """The number of distinct FreeModel candidates of outer-domain size ``k``.
 
     Existing/outer splits (``2**k`` under ``"any"`` — every subset, INCLUDING the
@@ -492,15 +493,15 @@ def _candidate_count(n_constants: int, functions: set, predicates: set,
     non-denoting) times, per function of arity a, ``(k+1)**(k**a)`` partial tables,
     times, per predicate of arity a, ``2**(k**a)`` extensional choices over the
     OUTER domain (predicates apply to outer elements whether or not they exist —
-    see ``_atom``).
+    see ``_atom``). A count too large to build is ``math.inf`` (see :mod:`._sizes`).
     """
     splits = (1 << k) if domain_split == "any" else 1
-    total = splits * ((k + 1) ** n_constants)
-    for _, arity in functions:
-        total *= (k + 1) ** (k ** arity)
-    for _, arity in predicates:
-        total *= 1 << (k ** arity)
-    return total
+    return times([
+        splits,
+        power(k + 1, n_constants),
+        *(power(k + 1, k ** arity) for _, arity in functions),
+        *(power(2, k ** arity) for _, arity in predicates),
+    ])
 
 
 def _canonical_constant_count(n_slots: int, k: int) -> int:
@@ -535,7 +536,7 @@ def _canonical_constant_count(n_slots: int, k: int) -> int:
 
 
 def _canonical_candidate_count(n_constants: int, functions: set, predicates: set,
-                               k: int, domain_split: str) -> int:
+                               k: int, domain_split: str) -> _Size:
     """The EXACT number of FreeModel candidates :func:`_canonical_candidate_models`
     yields for this signature over an outer domain of size ``k`` — the analytic
     pre-flight count backing :func:`_search`'s "skip this size" check when
@@ -553,12 +554,12 @@ def _canonical_candidate_count(n_constants: int, functions: set, predicates: set
     that out.
     """
     splits = (1 << k) if domain_split == "any" else 1
-    total = splits * _canonical_constant_count(n_constants, k)
-    for _, arity in functions:
-        total *= (k + 1) ** (k ** arity)
-    for _, arity in predicates:
-        total *= 1 << (k ** arity)
-    return total
+    return times([
+        splits,
+        _canonical_constant_count(n_constants, k),
+        *(power(k + 1, k ** arity) for _, arity in functions),
+        *(power(2, k ** arity) for _, arity in predicates),
+    ])
 
 
 def _existing_subsets(domain: Tuple[Any, ...], domain_split: str):

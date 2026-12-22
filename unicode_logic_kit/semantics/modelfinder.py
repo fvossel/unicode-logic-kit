@@ -136,7 +136,7 @@ Public API: :func:`find_model`, :func:`find_countermodel`, :func:`search_model`,
 
 from dataclasses import dataclass
 from itertools import product
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
 from .._deadline import instant as _instant, passed as _passed
 from ..fol._free_parameters import parameterize
@@ -151,6 +151,7 @@ from ..fol._fol_nodes import numeral_key
 from ..fol._numeral_symbols import _is_counting_comparison
 from ..fol._tptp_symbols import is_tptp_boolean_atom as _is_tptp_boolean_atom
 from .._deadline import time_limited
+from ._sizes import Count as _Size, power, times
 
 
 #: Node types that bind a logical variable over a ``formula`` scope — the quantifiers,
@@ -210,11 +211,13 @@ class _Signature:
         # numeral read as an individual (the key of its VALUE): a name in both would be one entry of
         # a structure for two symbols, which is refused (see :meth:`_constant` / :meth:`_numeral`).
         self._plain_constants: set = set()
-        self._numeral_keys: set = set()
+        # The key of every such numeral -> the number itself: whether a name of ``constants`` is a
+        # numeral, and which one, is said by the node it came from and never by how it is spelled.
+        self.numerals: Dict[str, Any] = {}
 
     def _constant(self, name: str) -> None:
         """Register the constant ``name``; refuse it when a numeral has that name."""
-        if name in self._numeral_keys:
+        if name in self.numerals:
             raise _numeral_constant_clash(name, "semantics.modelfinder")
         self._plain_constants.add(name)
         self.constants.add(name)
@@ -226,7 +229,7 @@ class _Signature:
         key = numeral_key(value)
         if key in self._plain_constants:
             raise _numeral_constant_clash(key, "semantics.modelfinder")
-        self._numeral_keys.add(key)
+        self.numerals[key] = value
         self.constants.add(key)
 
     def sort_predicates(self) -> set:
@@ -288,7 +291,7 @@ class _Signature:
 # Enumeration of finite interpretations
 # ---------------------------------------------------------------------------
 
-def _candidate_count(sig: "_Signature", k: int) -> int:
+def _candidate_count(sig: "_Signature", k: int) -> _Size:
     """The number of distinct interpretations of ``sig`` over a ``k``-element domain.
 
     For a many-sorted signature this is an upper bound on what
@@ -296,18 +299,18 @@ def _candidate_count(sig: "_Signature", k: int) -> int:
     constants' restriction to their sorts, nor the subsort filter), and exact in
     the factors it does count: a unary predicate that is also a sort is NOT a
     factor of its own, because its extension is the sort's universe.
+
+    A count too large to build is ``math.inf`` (see :mod:`._sizes`), which every bound is
+    below.
     """
-    total = k ** len(sig.constants)
-    for _, arity in sig.functions:
-        total *= k ** (k ** arity)
     merged = sig.sort_predicates() if sig.sorts else ()
-    for predicate in sig.predicates:
-        if predicate not in merged:
-            total *= 1 << (k ** predicate[1])
-    # Each sort ranges over the non-empty subsets of the domain (its universe).
-    for _ in sig.sorts:
-        total *= (1 << k) - 1
-    return total
+    return times([
+        power(k, len(sig.constants)),
+        *(power(k, k ** arity) for _, arity in sig.functions),
+        *(power(2, k ** predicate[1]) for predicate in sig.predicates if predicate not in merged),
+        # Each sort ranges over the non-empty subsets of the domain (its universe).
+        *((1 << k) - 1 for _ in sig.sorts),
+    ])
 
 
 def _lnh_constant_count(n_slots: int, k: int) -> int:
@@ -342,7 +345,7 @@ def _lnh_constant_count(n_slots: int, k: int) -> int:
     return dp[0]
 
 
-def _canonical_candidate_count(sig: "_Signature", k: int) -> int:
+def _canonical_candidate_count(sig: "_Signature", k: int) -> _Size:
     """The EXACT number of interpretations :func:`_canonical_interpretations` yields
     for ``sig`` over a ``k``-element domain — the analytic pre-flight count backing
     ``find_model``'s "skip this size" check when ``symmetry_breaking=True``, playing
@@ -357,18 +360,17 @@ def _canonical_candidate_count(sig: "_Signature", k: int) -> int:
     inside the search itself, which is what makes the check safe to run
     unconditionally: a signature with few or no constants (where LNH gives little
     or no reduction) is skipped exactly as cheaply, and exactly as correctly, as it
-    was under :func:`_candidate_count` before symmetry breaking existed.
+    was under :func:`_candidate_count` before symmetry breaking existed. As there, a count
+    too large to build is ``math.inf``.
     """
-    total = _lnh_constant_count(len(sig.constants), k)
-    for _, arity in sig.functions:
-        total *= k ** (k ** arity)
-    for _, arity in sig.predicates:
-        total *= 1 << (k ** arity)
-    # sig.sorts is always empty here (_canonical_interpretations raises otherwise),
-    # kept parallel to _candidate_count's shape for clarity and future-proofing.
-    for _ in sig.sorts:
-        total *= (1 << k) - 1
-    return total
+    return times([
+        _lnh_constant_count(len(sig.constants), k),
+        *(power(k, k ** arity) for _, arity in sig.functions),
+        *(power(2, k ** arity) for _, arity in sig.predicates),
+        # sig.sorts is always empty here (_canonical_interpretations raises otherwise),
+        # kept parallel to _candidate_count's shape for clarity and future-proofing.
+        *((1 << k) - 1 for _ in sig.sorts),
+    ])
 
 
 def _nonempty_subsets(domain: tuple):

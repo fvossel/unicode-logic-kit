@@ -65,7 +65,7 @@ p("Meta(Pos) ∧ Pos(G)")
 # predicates of properties (fourth order or higher). …
 ```
 
-The analysis reads names globally, so a name bound by two quantifiers has to be typed alike in both: `(∀Z Z(G)) ∧ (∃Z Z(a))` is refused like the mixed slot above, and `(∀P P(a)) ∧ (∃P P(a, b))` like two arities, which `second_order=True` accepts.
+The analysis reads names globally, so a name bound by two quantifiers has to be typed alike in both: `(∀Z Z(G)) ∧ (∃Z Z(a))` is refused like the mixed slot above, and `(∀P P(a)) ∧ (∃P P(a, b))` like two arities, which `second_order=True` accepts. That is a check of the parser. The evaluator `holds_to` and the exporters type a bound name by its quantifier, so they read such a formula when it is built from nodes.
 
 One thing *is* defaulted, and reported: a property slot no evidence reaches gets arity 1, because argument position is what makes it a property slot at all and arity 0 would silently retype it as a predicate over propositions. Which slots were guessed is in `Signatures.defaulted`, and the Isabelle exporters print them as a comment in the emitted theory.
 
@@ -231,7 +231,7 @@ Where the cost sits is worth knowing, because it is not where the syntax suggest
 | 4 | 16 | 65 536 |
 | 5 | 32 | ≈ 4.3 · 10⁹ |
 
-`interpretation_count(signature, n)` gives that number without enumerating anything, and `MAX_INTERPRETATIONS` refuses an enumeration past ~10⁶ with a clear error rather than hanging. Beyond those sizes, Nitpick through `check_theory` is what finds finite models at this order — it is what the Gödel consistency check uses.
+`interpretation_count(signature, n)` gives that number without enumerating anything (as `math.inf` once it has more than 16384 binary digits), and `MAX_INTERPRETATIONS` refuses an enumeration past ~10⁶ with a clear error rather than hanging. Beyond those sizes, Nitpick through `check_theory` is what finds finite models at this order — it is what the Gödel consistency check uses.
 
 The evaluator is a **conservative extension**: on a second-order formula it and `satisfies_so` return the same verdict in every structure, which the test suite checks exhaustively over two-element domains rather than on samples.
 
