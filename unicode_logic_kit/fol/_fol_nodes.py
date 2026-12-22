@@ -31,11 +31,9 @@ def numeral_key(value) -> str:
     ``'1e-07'``). Two numerals have the same key exactly when they are equal.
 
     A :class:`Number` already stores an integral float as the integer it equals, so the key of
-    a node's value is ``str`` of it; the function takes any value, a raw ``1.0`` too.
+    a node's value is ``str`` of it; the function takes any numeric value, a raw ``1.0`` too.
     """
-    if isinstance(value, bool):
-        value = int(value)
-    elif isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and value.is_integer():
         value = int(value)
     return str(value)
 
@@ -367,7 +365,10 @@ class Node:
         Prover9 would read as a variable (a name that begins with an upper-case
         letter or an underscore) is written in double quotes, which Prover9 never
         reads as a variable (see :meth:`Constant.to_prover9`); the writer renames
-        such a symbol instead and records the rename. For the same reason it cannot
+        such a symbol instead and records the rename. Two constants of the node that would be
+        written as one word (``θ`` and ``theta``) are refused by name, as :meth:`to_tptp` refuses
+        them, and so is a constant or a proposition of digits only (``1``), which the tools
+        read as a number. For the same reason it cannot
         see that one name is used for two symbols: a predicate of two arities, or one
         word as a predicate and as a constant, is ONE symbol to Prover9, which
         refuses the file, and the writer gives the later symbol a name of its own.
@@ -999,7 +1000,7 @@ class Variable(Node):
 # strings). The *text*-based first-order back-ends (Prover9 / TPTP) accept only
 # ASCII identifiers, so on export each Greek letter (except the reserved operator
 # glyphs λ / μ) maps to its conventional ASCII name and any other non-ASCII
-# character uses a reversible ``uXXXX`` codepoint escape — a name is never emitted
+# character uses a reversible codepoint escape of a fixed width — a name is never emitted
 # raw. Deterministic; invertible via :func:`constant_name_from_ascii` (exactly for a
 # single-symbol constant, the realistic case).
 # --------------------------------------------------------------------------- #
@@ -1012,15 +1013,18 @@ _GREEK_CONST_TO_ASCII = {
     "ψ": "psi", "ω": "omega",
 }
 _ASCII_TO_GREEK_CONST = {v: k for k, v in _GREEK_CONST_TO_ASCII.items()}
-_UESC_RE = re.compile(r"u([0-9a-f]{4})")
+_UESC_RE = re.compile(r"u([0-9a-f]{4}|[0-9a-f]{8})")
 
 
 def constant_name_to_ascii(name: str) -> str:
     """Transliterate a (possibly non-ASCII) constant name to a valid ASCII identifier.
 
     ASCII characters pass through; a Greek letter maps to its conventional name
-    (``θ`` → ``theta``); any other non-ASCII character becomes a reversible ``uXXXX``
-    codepoint escape. Deterministic; inverse is :func:`constant_name_from_ascii`.
+    (``θ`` → ``theta``); any other non-ASCII character becomes a reversible
+    codepoint escape: ``u`` and four hexadecimal digits, or eight for a character above
+    U+FFFF (``𠀀`` → ``u00020000``). Eight digits begin with ``0001``, ``0002`` or ``0010``, so
+    they are never the four digits of another character: those are control characters, which
+    no constant that has a text holds. Deterministic; inverse is :func:`constant_name_from_ascii`.
     """
     out = []
     for ch in name:
@@ -1029,7 +1033,7 @@ def constant_name_to_ascii(name: str) -> str:
         elif ch in _GREEK_CONST_TO_ASCII:
             out.append(_GREEK_CONST_TO_ASCII[ch])
         else:
-            out.append("u%04x" % ord(ch))
+            out.append(("u%04x" if ord(ch) <= 0xFFFF else "u%08x") % ord(ch))
     return "".join(out)
 
 
@@ -1037,14 +1041,14 @@ def constant_name_from_ascii(s: str) -> str:
     """Inverse of :func:`constant_name_to_ascii` for a single transliterated symbol.
 
     Recovers the original character when ``s`` is exactly one Greek name (``theta`` →
-    ``θ``) or a ``uXXXX`` escape; otherwise returns ``s`` unchanged. Multi-symbol
+    ``θ``) or one codepoint escape; otherwise returns ``s`` unchanged. Multi-symbol
     concatenations are deterministic forward but not uniquely decodable, so only
     single-symbol constants (the realistic case) are guaranteed to round-trip.
     """
     if s in _ASCII_TO_GREEK_CONST:
         return _ASCII_TO_GREEK_CONST[s]
     m = _UESC_RE.fullmatch(s)
-    if m:
+    if m and int(m.group(1), 16) <= 0x10FFFF:
         return chr(int(m.group(1), 16))
     return s
 
@@ -1078,6 +1082,11 @@ _PROVER9_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: digits and underscores (a digit-leading word is one symbol too: ``2nd(X)`` is
 #: read, measured on Prover9 2026-8A).
 _PROVER9_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+
+#: A word of digits is a number to the tools and no symbol: Mace4 reads a bare integer as a domain
+#: element of its own, all of them pairwise distinct, and a numeral of the kit is the quoted ``"1"``
+#: (see :meth:`Number.to_prover9`).
+_PROVER9_DIGITS_RE = re.compile(r"[0-9]+")
 
 #: The two words LADR reads as quantifiers. As a predicate or a function applied to a
 #: variable at the start of an operand, ``exists(X) & ...`` is read as ``exists X``
@@ -1120,11 +1129,12 @@ def _prover9_arity_zero_symbol(token: str) -> Optional[str]:
     reserved at no argument (:data:`_PROVER9_RESERVED_SYMBOLS`). LADR has no escape
     inside quotes, so a name can be quoted only when it is a plain word (ASCII
     letters, digits and underscore, which excludes the quote itself). ``None`` says
-    the name is no such word (it holds a space, a punctuation mark, a non-ASCII
-    letter, or nothing at all): it can be written neither bare nor quoted, and the
-    caller refuses it by name (:func:`_prover9_name_refusal`).
+    the name can be written neither bare nor quoted, and the caller refuses it by name
+    (:func:`_prover9_name_refusal`): it is no such word (it holds a space, a punctuation
+    mark, a non-ASCII letter, or nothing at all), or it is all digits, where the bare word is
+    a number to the tools and the quoted one is the kit's numeral of that value.
     """
-    if _PROVER9_WORD_RE.fullmatch(token) is None:
+    if _PROVER9_WORD_RE.fullmatch(token) is None or _PROVER9_DIGITS_RE.fullmatch(token):
         return None
     if (token in _PROVER9_QUANTIFIERS or (token, 0) in _PROVER9_RESERVED_SYMBOLS
             or _prover9_reads_as_variable(token)):
@@ -1148,6 +1158,14 @@ def _prover9_name_refusal(what: str, name: str, written: Optional[str] = None
             f"like that is not a name of the user's, and the text would say something else; "
             f"the kit writes only the nullary atoms $true and $false, as $T and $F. Rename "
             f"the symbol before exporting it.")
+    if _PROVER9_DIGITS_RE.fullmatch(name):
+        return NotImplementedError(
+            f"to_prover9: {what} {name!r} is a word of digits. Written bare it is a number "
+            f"(Mace4 reads each integer as a domain element of its own, so two such constants "
+            f"could never denote one thing), and written in double quotes it is the numeral "
+            f"Number({int(name)}). Build the problem with "
+            f"unicode_logic_kit.atp.prover9_entailment.generate_prover9_input_with_mapping, which "
+            f"writes such a name under a replacement and returns the map, or rename it.")
     shown = f" (written {written!r})" if written is not None and written != name else ""
     return NotImplementedError(
         f"to_prover9: {what} {name!r}{shown} cannot be written for Prover9. Prover9 reads a "
@@ -1245,6 +1263,31 @@ def _prover9_refuse_merged_variables(node: "Node") -> None:
                               where="Node.to_prover9", subject="formula", dialect="prover9")
 
 
+def _prover9_refuse_merged_constants(node: "Node") -> None:
+    """Refuse ``node`` by name when two of its constants would be written as one word.
+
+    A constant is written by its ASCII transliteration (:func:`constant_name_to_ascii`), which is not
+    injective: ``θ`` and a constant named ``theta`` are both ``theta``. ``P(θ) → P(theta)`` would be
+    written as a tautology. A function of no arguments is the constant of its name. The TPTP renderer
+    makes the same refusal (:mod:`unicode_logic_kit.fol._tptp_symbols`); the Prover9 problem writer
+    renames one of the two.
+    """
+    written: Dict[str, str] = {}
+    for inner in node.walk():
+        if inner._NAMES is None or inner._NAMES[0] not in ("constant", "function") or getattr(inner, "args", ()):
+            continue
+        name = inner.name
+        word = constant_name_to_ascii(name)
+        first = written.setdefault(word, name)
+        if first != name:
+            raise NotImplementedError(
+                f"Node.to_prover9: distinct constants {first!r} and {name!r} would both render as the "
+                f"Prover9 symbol {word!r} (a non-ASCII letter is transliterated, and the result is a "
+                f"name of its own) — refusing to silently merge two distinct symbols into one; rename "
+                f"one of them, or build the problem with unicode_logic_kit.atp.prover9_entailment"
+                f".generate_prover9_input_with_mapping, which writes them apart and returns the map.")
+
+
 def _prover9_prepared(node: "Node") -> "Node":
     """The tree whose text means what ``node`` means: ``node`` with its binders made safe for Prover9.
 
@@ -1303,7 +1346,9 @@ def _prover9_prepared(node: "Node") -> "Node":
 
 
 def _prover9_write_outermost(node: "Node") -> str:
-    """Write the text of ``node`` from the tree :func:`_prover9_prepared` makes of it."""
+    """Write the text of ``node`` from the tree :func:`_prover9_prepared` makes of it, once no two of
+    its constants are one word."""
+    _prover9_refuse_merged_constants(node)
     prepared = _prover9_prepared(node)
     token = _PROVER9_PREPARED.set(True)
     try:
@@ -1342,9 +1387,9 @@ _F = TypeVar("_F", bound=Callable[..., str])
 
 
 def _prover9_outermost(function: _F) -> _F:
-    """Mark the ``to_prover9`` of a node class whose text can hold a binder, or stand around one:
-    the outermost call prepares the whole node once (:func:`_prover9_prepared`), the calls nested in
-    it write their nodes as they are."""
+    """Mark the ``to_prover9`` of a node class whose text can hold a binder, stand around one, or hold
+    two constants: the outermost call checks and prepares the whole node once
+    (:func:`_prover9_write_outermost`), the calls nested in it write their nodes as they are."""
     return cast(_F, _Prover9Entry(function))
 
 
@@ -1414,6 +1459,38 @@ def _prover9_outermost(function: _F) -> _F:
 # it refuses it by name (an illegal word is not a rendering).
 # --------------------------------------------------------------------------- #
 
+#: The defined words of TPTP for the comparison and arithmetic symbols of the kit, by symbol AND
+#: number of arguments: a word of TPTP has one arity (``-`` is ``$uminus`` at one argument and
+#: ``$difference`` at two, and there is no ``$sum`` of three). Every writer and reader of such a
+#: word takes it from here, and a symbol at another number of arguments has none.
+TPTP_FUNCTION_WORDS: Dict[Tuple[str, int], str] = {
+    ("+", 2): "$sum", ("-", 2): "$difference", ("-", 1): "$uminus",
+    ("*", 2): "$product", ("/", 2): "$quotient",
+}
+TPTP_PREDICATE_WORDS: Dict[Tuple[str, int], str] = {
+    ("=", 2): "=", ("≠", 2): "!=",
+    ("<", 2): "$less", (">", 2): "$greater", ("≤", 2): "$lesseq", ("≥", 2): "$greatereq",
+}
+
+
+def _tptp_word(words: Dict[Tuple[str, int], str], symbol: str, arity: int) -> Optional[str]:
+    """TPTP's own word for ``symbol`` at ``arity`` arguments, or ``None`` for a name of the user's.
+
+    Raises:
+        NotImplementedError: ``symbol`` is a comparison or arithmetic symbol and TPTP has no word
+            for it at this number of arguments.
+    """
+    word = words.get((symbol, arity))
+    if word is None and any(known == symbol for known, _ in words):
+        arities = sorted(n for known, n in words if known == symbol)
+        raise NotImplementedError(
+            f"to_tptp: the symbol {symbol!r} is applied to {arity} argument(s), and TPTP's word for "
+            f"it ({', '.join(words[symbol, n] for n in arities)}) takes "
+            f"{' or '.join(map(str, arities))}. Text with another number of arguments is no TPTP, "
+            f"so it is refused; nest the applications, or use a name of your own for the symbol.")
+    return word
+
+
 def tptp_fold_first_letter(name: str) -> str:
     """Fold ``name``'s first character to lower-case for TPTP export; leave the rest untouched.
 
@@ -1443,9 +1520,17 @@ def _predicate_symbol(name: str):
 
 
 def _function_symbol(name: str):
-    if name in Function.TPTP_ARITH_OPS:
-        return ("term", Function.TPTP_ARITH_OPS[name], "reserved function")
     return ("term", tptp_fold_first_letter(name), "function")
+
+
+def _operator_symbol(operator: Tuple[str, int]):
+    # An arithmetic operator at its number of arguments: ``-`` is ``$uminus`` at one and
+    # ``$difference`` at two. Where TPTP has no word (``to_tptp`` refuses the node), the
+    # word of the binary operator stands for it, so that a check over the names of a
+    # problem that never writes the word can still be made.
+    name, _ = operator
+    return ("term", TPTP_FUNCTION_WORDS.get(operator, Function.TPTP_ARITH_OPS[name]),
+            "reserved function", name)
 
 
 def _constant_symbol(name: str):
@@ -1532,7 +1617,9 @@ class Constant(Node):
                 refusal points at the problem writer, which does. A name that is
                 no word at all (a space, a dot, a ``$``-word, empty) is refused the
                 same way, whatever its first letter: written bare it would be read
-                as several symbols or as one of Prover9's own.
+                as several symbols or as one of Prover9's own. So is a name of digits
+                only (``1``): bare it is a number, and in quotes it is the
+                numeral :class:`Number` writes.
         """
         text = constant_name_to_ascii(self.name)
         quoted = _prover9_arity_zero_symbol(text)
@@ -1724,9 +1811,9 @@ class Number(Node):
     a numeral is identified by its value.
 
     Numerals of equal value are equal nodes and print alike, so a route that keys an atom by its
-    printed text reads ``P(1)`` and ``P(1.0)`` as the one atom they are. A ``bool`` is no number:
-    it is kept as it is, not read as ``1`` or ``0``, and the routes that need an integer refuse
-    it by name.
+    printed text reads ``P(1)`` and ``P(1.0)`` as the one atom they are. A ``bool`` is no number,
+    although Python counts it as an ``int``: ``Number(True)`` is refused, so no route has to say
+    whether it means ``1``.
 
     Fields:
 
@@ -1739,8 +1826,16 @@ class Number(Node):
     value: Union[int, float]
 
     def __post_init__(self):
-        """Store a float with a whole value as the ``int`` it equals: one numeral, one spelling."""
+        """Store a float with a whole value as the ``int`` it equals: one numeral, one spelling.
+
+        Raises:
+            ValueError: the value is a ``bool``.
+        """
         value = self.value
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Number: {value!r} is a bool and no number; write Number({int(value)}) for the "
+                f"numeral {int(value)}, or the truth constant ⊤ / ⊥ for the formula.")
         if isinstance(value, float) and value.is_integer():
             object.__setattr__(self, "value", int(value))
 
@@ -1845,6 +1940,7 @@ class Function(Node):
         func = env.get_func(self.name, len(self.args))
         return func(*z3_args)
 
+    @_prover9_outermost
     def to_prover9(self) -> str:
         """Render in Prover9 syntax, using infix notation for ``+``, ``*`` and ``/``.
 
@@ -1876,20 +1972,19 @@ class Function(Node):
         args_str = ", ".join(a.to_prover9() for a in self.args)
         return f"{name}({args_str})"
 
-    TPTP_ARITH_OPS = {
-        "+": "$sum",
-        "-": "$difference",
-        "*": "$product",
-        "/": "$quotient",
-    }
+    #: The binary arithmetic operators and their TPTP words (:data:`TPTP_FUNCTION_WORDS` has every
+    #: number of arguments).
+    TPTP_ARITH_OPS = {symbol: word for (symbol, arity), word in TPTP_FUNCTION_WORDS.items()
+                      if arity == 2}
 
     def to_tptp(self) -> str:
         """Render function application in TPTP syntax.
 
         Arithmetic operators (``+``, ``-``, ``*``, ``/``) are mapped to their
         TPTP dollar-word equivalents (``$sum``, ``$difference``, ``$product``,
-        ``$quotient``) and emitted in
-        prefix notation. All other functions are emitted as identifiers with
+        ``$quotient``, and ``$uminus`` for the ``-`` of one argument) and emitted in
+        prefix notation; at a number of arguments TPTP has no word for they are refused by
+        name (:data:`TPTP_FUNCTION_WORDS`). All other functions are emitted as identifiers with
         a parenthesised argument list, with only the first character folded
         to lower-case (see :func:`tptp_fold_first_letter`) — a mixed-case
         function name is otherwise preserved verbatim.
@@ -1914,14 +2009,16 @@ class Function(Node):
         """
         if not self.args:
             return Constant(self.name).to_tptp()
+        word = _tptp_word(TPTP_FUNCTION_WORDS, self.name, len(self.args))
         args_str = ",".join(a.to_tptp() for a in self.args)
-        tptp_name = self.TPTP_ARITH_OPS.get(self.name, tptp_fold_first_letter(self.name))
-        return f"{tptp_name}({args_str})"
+        return f"{word or tptp_fold_first_letter(self.name)}({args_str})"
 
     def _tptp_symbol(self):
         """The word :meth:`to_tptp` writes: the function word, or for a function with no arguments the word of the constant of its name (an arithmetic operator is a fixed ``$``-word)."""
         if not self.args:
             return (_constant_symbol, self.name)
+        if self.name in self.TPTP_ARITH_OPS:
+            return (_operator_symbol, (self.name, len(self.args)))
         return (_function_symbol, self.name)
 
 
@@ -1984,6 +2081,7 @@ class Atom(Node):
         pred = env.get_pred(self.predicate, len(self.args))
         return pred(*z3_args)
 
+    @_prover9_outermost
     def to_prover9(self) -> str:
         """Render in Prover9 syntax, using infix notation for comparison predicates.
 
@@ -2037,19 +2135,13 @@ class Atom(Node):
         return f"{name}({args_str})"
 
     # The only genuine infix predicates in TPTP are equality and disequality.
-    INFIX_PREDS_TPTP = {
-        "=": "=",
-        "≠": "!=",
-    }
+    INFIX_PREDS_TPTP = {symbol: word for (symbol, _), word in TPTP_PREDICATE_WORDS.items()
+                        if not word.startswith("$")}
 
     # Arithmetic comparisons are TPTP dollar-word predicates, applied in
     # prefix/functor form ($less(a, b)) — they are NOT infix operators.
-    PREFIX_PREDS_TPTP = {
-        "<": "$less",
-        ">": "$greater",
-        "≤": "$lesseq",
-        "≥": "$greatereq",
-    }
+    PREFIX_PREDS_TPTP = {symbol: word for (symbol, _), word in TPTP_PREDICATE_WORDS.items()
+                         if word.startswith("$")}
 
     def to_tptp(self) -> str:
         """Render an atom in TPTP syntax.
@@ -2057,7 +2149,9 @@ class Atom(Node):
         Equality (=) and disequality (!=) are emitted infix — the only genuine
         infix predicates in TPTP. The arithmetic comparisons (<, >, ≤, ≥) are
         TPTP dollar-word predicates and are emitted in prefix/functor form
-        ($less(a, b), $greater(a, b), $lesseq(a, b), $greatereq(a, b)). All
+        ($less(a, b), $greater(a, b), $lesseq(a, b), $greatereq(a, b)). One of these
+        symbols at another number of arguments than two is refused by name
+        (:data:`TPTP_PREDICATE_WORDS`). All
         other predicates are emitted as identifiers with a parenthesised
         argument list, with only the first character folded to lower-case
         (see :func:`tptp_fold_first_letter`) — the exact mirror of
@@ -2092,17 +2186,10 @@ class Atom(Node):
         if truth_word is not None:
             return truth_word
 
-        if self.predicate in self.INFIX_PREDS_TPTP and len(self.args) == 2:
-            left = self.args[0].to_tptp()
-            right = self.args[1].to_tptp()
-            op = self.INFIX_PREDS_TPTP[self.predicate]
-            return f"({left} {op} {right})"
-
-        if self.predicate in self.PREFIX_PREDS_TPTP and len(self.args) == 2:
-            left = self.args[0].to_tptp()
-            right = self.args[1].to_tptp()
-            op = self.PREFIX_PREDS_TPTP[self.predicate]
-            return f"{op}({left},{right})"
+        word = _tptp_word(TPTP_PREDICATE_WORDS, self.predicate, len(self.args))
+        if word is not None:
+            left, right = (a.to_tptp() for a in self.args)
+            return f"{word}({left},{right})" if word.startswith("$") else f"({left} {word} {right})"
 
         if not self.args:
             return tptp_fold_first_letter(self.predicate)
@@ -2649,6 +2736,7 @@ class Measure(Node):
         env = env or Z3Env()
         return env.get_func("measure", 2)(self.entity.to_z3(env), self.dimension.to_z3(env))
 
+    @_prover9_outermost
     def to_prover9(self) -> str:
         """Render as the Prover9 function ``measure(entity, dimension)``."""
         return f"measure({self.entity.to_prover9()}, {self.dimension.to_prover9()})"
