@@ -1001,18 +1001,6 @@ def _binder_avoid(name: str, scope: Node, target: Node, replacement: Node,
     return frozenset(names)
 
 
-def _fresh_binder_name(binder: Node, body: Node, target: Node, replacement: Node,
-                       fv_repl: set, slashed: Tuple[str, ...] = ()) -> str:
-    """A name for the renamed object variable ``binder`` (see :func:`_binder_avoid`).
-
-    ``fv_repl``, the free variables of ``replacement``, are names the replacement carries and are
-    avoided with them.
-    """
-    return fresh_variable_like(
-        binder.name, _binder_avoid(binder.name, body, target, replacement, slashed)
-        | {v.name for v in fv_repl})
-
-
 def _fresh_bound_name(kind: str, name: str, avoid: frozenset) -> str:
     """A new name for a binder that binds ``name`` as a ``kind``, of the shape its position reads.
 
