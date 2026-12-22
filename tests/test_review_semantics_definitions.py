@@ -209,10 +209,20 @@ def test_a_structure_without_an_individual_is_refused():
                                   "∃≥1 x P(x)", "Q → ∃=2 x P(x)"])
 @pytest.mark.parametrize("ask", [truth_table, is_tautology, is_satisfiable_tt])
 def test_a_formula_that_counts_has_no_truth_table(ask, text):
-    with pytest.raises(ValueError, match="no finite truth table|has no finite"):
+    with pytest.raises(ValueError, match="no finite truth table|cardinality is not interpreted"):
         ask(parse(text))
 
 
-def test_an_identity_is_a_column_of_a_truth_table():
-    # the documented reading: the table shows the propositional abstraction
-    assert truth_table(parse("a = b ∨ P")).atoms == ("a = b", "P")
+@pytest.mark.parametrize("text", [
+    "a = a",                    # true of every individual, and a letter would be false in a row
+    "a = b ∧ a ≠ b",            # false of every two, and two letters would both be true in a row
+    "P → a ≠ b", "¬(P ∧ a = b)"])
+@pytest.mark.parametrize("ask", [truth_table, is_tautology, is_satisfiable_tt])
+def test_an_identity_is_no_letter_of_a_truth_table(ask, text):
+    with pytest.raises(ValueError, match="refused by name"):
+        ask(parse(text))
+
+
+def test_a_quantified_identity_is_refused_as_quantified():
+    with pytest.raises(ValueError, match="no finite truth table"):
+        truth_table(parse("∀x x = x"))

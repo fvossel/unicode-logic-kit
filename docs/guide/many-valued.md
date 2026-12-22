@@ -150,7 +150,7 @@ kleene_value(ms.parse("P(alice:Human)"), {"P(alice)": 1.0})
 
 ## Truth tables: `truth_table`
 
-`truth_table(formula, logic=...)` enumerates every assignment of a quantifier-free formula's atoms; the truth constants `⊤` and `⊥` are no atoms, get no column, and are `1` and `0` in every row. The same strong-Kleene tables back all three logics; they differ only in the value set and the designated set. `classical` (the **default**) uses `{0, 1}` designating `{1}`; `K3` uses `{0, ½, 1}` designating `{1}`; `LP` uses `{0, ½, 1}` designating `{½, 1}`. `.render()` returns a GitHub-flavoured Markdown table (deterministic row order, values descending `1, ½, 0`).
+`truth_table(formula, logic=...)` enumerates every assignment of a quantifier-free formula's atoms; the truth constants `⊤` and `⊥` are no atoms, get no column, and are `1` and `0` in every row. An identity (`a = b`, `a ≠ b`) or a cardinality term is no letter either: its truth is fixed by the individuals it speaks of, so it is refused with a `ValueError` like a quantified formula. The same strong-Kleene tables back all three logics; they differ only in the value set and the designated set. `classical` (the **default**) uses `{0, 1}` designating `{1}`; `K3` uses `{0, ½, 1}` designating `{1}`; `LP` uses `{0, ½, 1}` designating `{½, 1}`. `.render()` returns a GitHub-flavoured Markdown table (deterministic row order, values descending `1, ½, 0`).
 
 ```python
 from unicode_logic_kit import MSFLParser, truth_table
