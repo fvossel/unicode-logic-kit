@@ -16,7 +16,15 @@ structure; everything outside it is refused by name
   strictly more expressive than a ``Card`` condition;
 - function or number terms in argument positions, and free variables
   (caught by ``DRS.validate`` — an undeclared referent is exactly what a
-  free variable becomes).
+  free variable becomes);
+- a constant spelled like a referent (the ``a`` of ``p(a)`` in a TPTP file)
+  and a variable spelled like a constant. A condition holds names, and there
+  the spelling alone says which of the two a name is, so such a term would
+  turn into the other kind, and a constant into whatever variable of its name
+  is bound around it;
+- a counting quantifier whose own variable is the group (``∃≥2 v
+  Part_of(v, v)``): the ``v`` of the group is the counted one, not a referent
+  of a box.
 
 Two deliberate canonicalizations, both semantically invisible:
 ``Part_of(a, b)`` atoms come back as the typed ``Part`` condition (the
@@ -41,7 +49,7 @@ from ..fol.nodes import (
     And, Atom, Constant, Count, Implies, Node, Not, Number, Or as FolOr,
     Quantifier, Variable,
 )
-from .nodes import DRS, Card, Condition, Eq, Impl, Neg, Or, Part, Pred
+from .nodes import DRS, Card, Condition, Eq, Impl, Neg, Or, Part, Pred, is_referent
 
 __all__ = ["fol_to_drs", "FolToDrsError"]
 
@@ -98,7 +106,9 @@ def _condition(formula: Node) -> Condition:
         return Neg(_box(formula.formula))
     if isinstance(formula, FolOr):
         return Or(_box(formula.left), _box(formula.right))
-    if isinstance(formula, Quantifier) and formula.type == "∀":
+    if isinstance(formula, Implies) or (
+            isinstance(formula, Quantifier) and formula.type == "∀"):
+        # a duplex whose antecedent declares no referent exports without a ∀
         return _duplex_condition(formula)
     if isinstance(formula, Quantifier):
         # A ∃ HERE (not in an outer chain) means the input associated its
@@ -137,6 +147,11 @@ def _card_condition(count: Count) -> Condition:
             "fol_to_drs: a counting quantifier whose matrix is not "
             "Part_of(v, g) is the FORMULA-level counting reading — "
             "strictly more expressive than a Card condition, no DRS image")
+    if body.args[1] == count.variable:
+        raise FolToDrsError(
+            f"fol_to_drs: the counted variable {count.variable.name!r} is its own "
+            "group in Part_of — a Card condition counts the parts of a referent of "
+            "a box, so this formula has no DRS image")
     group = _term_name(body.args[1])
     try:
         return Card(group, _COUNT_TO_CARD[count.op], count.n.value)
@@ -164,6 +179,13 @@ def _duplex_condition(formula: Node) -> Condition:
 
 def _term_name(term: Node) -> str:
     if isinstance(term, (Variable, Constant)):
+        if is_referent(term.name) != isinstance(term, Variable):
+            kind, other = (("variable", "constant") if isinstance(term, Variable)
+                           else ("constant", "referent"))
+            raise FolToDrsError(
+                f"fol_to_drs: the {kind} {term.name!r} is spelled like a {other}, and a "
+                "DRS condition tells the two apart by the spelling (one lowercase letter "
+                f"and digits is a referent) — rename the {kind}")
         return term.name
     if isinstance(term, Number):
         raise FolToDrsError(
