@@ -879,6 +879,15 @@ class TableauBackend(ProverBackend):
                        detail="no closed tableau within max_steps/max_terms")
 
 
+def _too_deep(levels: int, whose: str) -> str:
+    """The detail of a verdict on a formula that was not read to its end: a walk over it ran
+    into the interpreter's recursion limit, which is one of the bounds of the search."""
+    import sys
+    return (f"a formula nested {levels} levels deep is deeper than {whose} recursive walks can "
+            f"follow within the interpreter's recursion limit ({sys.getrecursionlimit()}): "
+            "nothing was decided")
+
+
 class ResolutionBackend(ProverBackend):
     """The kit's own resolution prover (given-clause saturation).
 
@@ -899,19 +908,22 @@ class ResolutionBackend(ProverBackend):
 
     def decide(self, formula: Node, premises: Sequence[Node] = (),
                timeout: int = 10000, **options) -> Verdict:
-        from .resolution import prove as resolution_prove
+        from .resolution import _prove_explained
 
         refusal = unread_reason(self.name, [formula, *premises], MODAL)
         if refusal is not None:
             return Verdict(UNKNOWN, self.name, reason="unsupported", detail=refusal)
         try:
-            proved, elapsed = _timed(
-                lambda: resolution_prove(list(premises), formula, timeout=timeout,
+            (proved, nesting), elapsed = _timed(
+                lambda: _prove_explained(list(premises), formula, timeout=timeout,
                                          **options))
         except NotImplementedError as exc:
             return Verdict(UNKNOWN, self.name, reason="unsupported", detail=str(exc))
         if proved:
             return Verdict(PROVED, self.name, wall_time=elapsed)
+        if nesting is not None:
+            return Verdict(UNKNOWN, self.name, reason="bound_hit", wall_time=elapsed,
+                           detail=_too_deep(nesting, "the resolution prover's"))
         if _spent(elapsed, timeout):
             return Verdict(UNKNOWN, self.name, reason="timeout", wall_time=elapsed,
                            detail=f"not refuted within the {timeout} ms limit")
@@ -974,12 +986,12 @@ class ModalTableauBackend(ProverBackend):
 
     def decide(self, formula: Node, premises: Sequence[Node] = (),
                timeout: int = 10000, **options) -> Verdict:
-        from .modal_tableau import _decide_explained, modal_countermodel
+        from .modal_tableau import _decide_with_cause, modal_countermodel
 
         goal = _implication(formula, premises)
         try:
-            (status, too_deep), elapsed = _timed(
-                lambda: _decide_explained(goal, timeout=timeout, **options))
+            (status, cause), elapsed = _timed(
+                lambda: _decide_with_cause(goal, timeout=timeout, **options))
         except NotImplementedError as exc:
             return Verdict(UNKNOWN, self.name, logic="modal",
                            reason="unsupported", detail=str(exc))
@@ -996,7 +1008,8 @@ class ModalTableauBackend(ProverBackend):
                            "data": kripke_model_to_dict(cm)}
             return Verdict(REFUTED, self.name, logic="modal", wall_time=elapsed,
                            countermodel=witness)
-        # modal_decide answers "unknown" both for an exhausted budget and for
+        # modal_decide answers "unknown" for an exhausted budget, for a formula too deep
+        # to walk, for a construct it has no rule for (the cause says which) and for
         # the temporal-closure operators it has no rule for (G/F/U/H/O/P/S,
         # classified "unsupported" internally) — tell them apart here so the
         # reason axis stays honest.
@@ -1012,17 +1025,18 @@ class ModalTableauBackend(ProverBackend):
                                   "definitive route; 'qml' and 'isabelle' decide "
                                   "the general (possibly non-linear) frame "
                                   "instead, soundly but not completely")
-        if too_deep:
-            # One of the tableau's walks over the formula ran into the interpreter's recursion
-            # limit, which is one of its bounds: the formula was not read to its end.
-            import sys
+        if cause == "nesting":
             from .tableau import nesting_depth
             return Verdict(UNKNOWN, self.name, logic="modal", reason="bound_hit",
                            wall_time=elapsed,
-                           detail=f"a formula nested {nesting_depth(goal)} levels deep is deeper "
-                                  "than the tableau's recursive walks can follow within the "
-                                  f"interpreter's recursion limit ({sys.getrecursionlimit()}): "
-                                  "nothing was decided")
+                           detail=_too_deep(nesting_depth(goal), "the tableau's"))
+        if cause == "model":
+            return Verdict(UNKNOWN, self.name, logic="modal", reason="unsupported",
+                           wall_time=elapsed,
+                           detail="the search ended, but the model of its open branch does not "
+                                  "falsify the formula: it holds a construct the tableau has no "
+                                  "rule for (common knowledge, a negated distributed-knowledge "
+                                  "formula, a quantifier), so a larger bound would not help")
         if _spent(elapsed, timeout):
             return Verdict(UNKNOWN, self.name, logic="modal", reason="timeout",
                            wall_time=elapsed,

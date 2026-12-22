@@ -65,11 +65,12 @@ from dataclasses import dataclass
 from typing import Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 from ..fol._fol_nodes import constant_name_to_ascii, tptp_fold_first_letter
+from ..fol._source_symbols import SourceSymbols
 from ..fol._numeral_symbols import numeral_name, numeral_value, numerals_as_constants
 from ..fol._tptp_symbols import check_symbols, is_tptp_boolean_atom
 from ..fol.nodes import Atom, Constant, Function, Node, Number, Or
 from ..fol.naming import ParsingError
-from ..fol.tptp_input import parse_tptp_formula
+from ..fol.tptp_input import TptpParsingError, parse_tptp_formula
 from ._tptp_problem import (
     TptpNameMap, apply_reverse_tptp,
     _check_no_symbol_collisions, _is_fixed_atom, _is_tptp_safe, _separate_term_names,
@@ -258,7 +259,9 @@ class TstpStep:
         ``formula_text`` parsed into a toolkit :class:`Node` via
         :func:`fol.tptp_input.parse_tptp_formula`, or ``None`` if that parse
         failed (a TSTP formula shape the grammar does not cover, e.g. one
-        carrying ``$distinct`` or other constructs outside its scope) — the
+        carrying ``$distinct`` or other constructs outside its scope), or a
+        symbol of it would be read as one that another step of the derivation
+        spells differently (``foo`` and ``'Foo'``) — the
         raw text is kept either way, nothing is lost.
     ``rule``
         the inference rule name from an ``inference(rule, info, parents)``
@@ -544,9 +547,13 @@ def parse_tstp_derivation(output: str) -> TstpDerivation:
         ``SZS status Theorem`` line with proof output not requested.
     """
     steps = []
+    # The steps are one text, so they share one record of its symbols: foo in one step and
+    # 'Foo' in another are two predicates, which the capitalising of a predicate's first
+    # letter would make one (foo(a) and ~'Foo'(a) contradict each other only then).
+    symbols = SourceSymbols("TPTP", TptpParsingError)
     for language, name, role, formula_text, source_text in _iter_statement_fields(output):
         try:
-            formula: Optional[Node] = parse_tptp_formula(formula_text)
+            formula: Optional[Node] = parse_tptp_formula(formula_text, symbols=symbols)
         except ParsingError:
             formula = None
         rule, parents = _parse_source(source_text)
