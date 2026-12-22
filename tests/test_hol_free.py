@@ -215,7 +215,7 @@ class TestIsabelleStructure:
     def test_quantifier_is_e_guarded(self):
         out = to_isabelle_free(ALL_P)
         lemma = out.split('lemma goal: "')[1]
-        assert "(\\<forall> x. ((existsBang x) \\<longrightarrow> ((denotes x) \\<and> (p x))))" in lemma
+        assert "(\\<forall> x::e. ((existsBang x) \\<longrightarrow> ((denotes x) \\<and> (p x))))" in lemma
 
     def test_object_level_exists_predicate_reuses_the_guard(self):
         out = to_isabelle_free(E(a))

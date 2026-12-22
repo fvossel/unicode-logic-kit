@@ -71,33 +71,26 @@ and not under the actualist modes. ``a = b → □(a = b)``, ``a ≠ b → □(a
 ordering atoms ``<`` ``>`` ``≤`` ``≥`` remain ordinary world-relativized predicates, as in
 ``qml``.
 
-CAVEAT — temporal closure. ``satisfies_modal`` reads ``G``/``F`` over the
-*reflexive-transitive closure* of the temporal relation, and ``X`` over the immediate
-successors. A first-order / higher-order shallow embedding cannot express transitive
-closure (it is not first-order definable). This module therefore embeds:
+Temporal closure. ``satisfies_modal`` reads ``G``/``F`` over the *reflexive-transitive
+closure* of the temporal relation, and ``X`` over the immediate successors. This module
+embeds:
 
 - ``Xφ`` as a box over the **one-step** relation ``tnext`` — faithful to
   ``satisfies_modal`` on the *universal* "all next states" reading of ``Next``;
-- ``Gφ`` / ``Fφ`` as box / diamond over ``t`` **made reflexive and transitive** by the
-  emitted ``t_refl`` / ``t_trans`` frame axioms. On a frame whose ``t`` is already its
-  own reflexive-transitive closure the embedding coincides with the evaluator; in
-  general the embedding's ``G``/``F`` quantify over the *transitive closure of the
-  emitted ``t``*, which is the standard SSE rendering of LTL ``G``/``F`` but is only an
-  **approximation** of ``satisfies_modal``'s closure over the caller's raw temporal
-  edges. ``Until`` / ``Since`` **are supported**: TH0 quantifies over predicates, so
-  strong Until/Since embed directly as the impredicative Knaster–Tarski least
-  fixpoints ``muntil`` / ``msince`` over the one-step ``tnext`` — the same least
-  fixpoint Isabelle's ``inductive muntil`` compiles to.
+- ``Gφ`` / ``Fφ`` as box / diamond over ``t``, which the emitted axioms make the
+  reflexive-transitive closure of ``tnext``: ``t_refl``, ``t_trans`` and ``tnext_in_t`` say that
+  ``t`` contains the closure, and ``t_in_tnext_star`` says that it contains nothing else.
+  Transitive closure is not first-order definable, but TH0 quantifies over predicates, so it
+  is stated impredicatively: ``t w v`` only if ``v`` lies in EVERY set of worlds that holds
+  ``w`` and is closed under ``tnext``. Without that axiom ``t`` could reach a world no path of
+  steps leads to, and temporal induction ``(φ ∧ G(φ→Xφ)) → Gφ`` had a countermodel. It is
+  written when a formula has both kinds of operator; without a one-step operator ``t`` is any
+  reflexive-transitive relation, which is the closure of itself, so nothing is missing;
+- ``Until`` / ``Since`` as the impredicative Knaster–Tarski least fixpoints ``muntil`` /
+  ``msince`` over the one-step ``tnext`` — the same least fixpoint Isabelle's
+  ``inductive muntil`` compiles to.
 
-  The two temporal relations are **linked** by the emitted ``tnext_in_t`` inclusion
-  axiom ``![W,V]: (tnext @ W @ V) => (t @ W @ V)``. In ``satisfies_modal`` ``X`` reads
-  the immediate successors of the *single* ``"temporal"`` relation while ``G``/``F``
-  read its reflexive-transitive closure, so every one-step ``X``-successor is reachable
-  by ``G``/``F``; the inclusion axiom reproduces exactly that containment in the
-  embedding. Without it ``Gφ→Xφ`` — valid for the evaluator — was a non-theorem of the
-  emitted problem (``t`` and ``tnext`` were unconstrained relative to each other); with
-  it ``Gφ→Xφ`` (and ``Xφ→Fφ`` wherever the evaluator agrees) is now a theorem of the
-  embedding.
+``temporal_closure=False`` keeps only the inclusion ``tnext_in_t``.
 
 Cross-family bridges (``bridges=``). ``frame=`` and ``systems=`` each constrain ONE
 relation; a *bridge* relates two relations of different families and is therefore a
@@ -150,14 +143,14 @@ from ..fol._hybrid_nodes import Down
 from ..fol.qml import (
     _FRAMES, _CONSTANT_MODES, _ACTUALIST_MODES,
     _THF_FRAME, _THF_DOMAIN, _THF_PRED_ALIAS, _THF_RESERVED,
-    _thf_name, _thf_term, _thf_signature, _ThfNames,
-    _FORALL, _EQUALITY_PREDICATES,
+    _thf_name, _thf_term, _thf_signature, _ThfNames, _EQUALITY_PREDICATES,
 )
 from ..fol._free_parameters import free_parameter_names
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
 from ..fol._truth_constants import truth_value
 from ..fol._msfl_nodes import _reduce_nl_nodes, nonempty_sort_axioms, sort_membership_axioms
+from ._ho_common import checked_systems, is_universal
 
 # The cross-family bridge REGISTRY is single-sourced from the Isabelle route: the
 # names, the families each bridge needs, and the fact names are shared, so the two
@@ -264,12 +257,20 @@ class _RigidNames(_ThfNames):
     #: Nominal name -> its world constant, filled by :func:`_resolve_names`.
     nominal: Dict[str, str]
 
+    #: The bound world variable of the lift of ``@i φ``, whose scope holds the lifted ``φ``. An
+    #: object variable ``w`` is written ``W`` as well, so the token is taken from the pool the
+    #: object variables are named from, clear of every one of them.
+    world: str
+
     def __init__(self, formula: Node, reserved=_THF_RESERVED):
         if _has_identity(formula):
             reserved = frozenset(reserved) | {_THF_RIGID_EQ}
         super().__init__(formula, reserved=reserved)
         for key in [k for k in self.pred if k[0] in _EQUALITY_PREDICATES]:
             del self.pred[key]
+        self.world = dedupe("W", {_thf_name(n.name).upper() for n in formula.walk()
+                                  if isinstance(n, Variable)})
+        self._var_used.add(self.world)
 
     def atom(self, node: Atom) -> str:
         if node.predicate == "=":
@@ -278,7 +279,7 @@ class _RigidNames(_ThfNames):
 
 
 # Frame axioms for the *temporal* relation t. G/F are read over a reflexive-transitive
-# t (see the module-level caveat), so t carries refl+trans; X uses a separate one-step
+# t (see "Temporal closure" in the module docstring), so t carries refl+trans; X uses a separate one-step
 # relation tnext. The `tnext ⊆ t` inclusion links the two relations: every one-step
 # successor (over which X quantifies) is reachable by the henceforth relation t (over
 # which G/F quantify). Without it Gφ→Xφ — VALID for satisfies_modal, where X's
@@ -293,6 +294,14 @@ _THF_TEMPORAL_AXIOMS = [
     "thf(tnext_in_t, axiom, ( ! [W: mu, V: mu] : "
     "( ( tnext @ W @ V ) => ( t @ W @ V ) ) )).",
 ]
+
+#: ``t ⊆ tnext**``: ``v`` lies in every set of worlds that holds ``w`` and is closed under one step.
+#: With the three axioms above, ``t`` is the reflexive-transitive closure of ``tnext`` (see the
+#: module docstring). ``hol.ho_modal`` names the two relations alike and writes this very line.
+_THF_TEMPORAL_CLOSURE_AXIOM = (
+    "thf(t_in_tnext_star, axiom, ( ! [W: mu, V: mu] : ( ( t @ W @ V ) => "
+    "( ! [S: mu > $o] : ( ( ( S @ W ) & ( ! [X: mu, Y: mu] : "
+    "( ( ( S @ X ) & ( tnext @ X @ Y ) ) => ( S @ Y ) ) ) ) => ( S @ V ) ) ) ) )).")
 
 # Deontic d is serial (Standard Deontic Logic / KD): every world has a d-successor.
 _THF_DEONTIC_AXIOM = "thf(d_serial, axiom, ( ! [W: mu] : ? [V: mu] : ( d @ W @ V ) ))."
@@ -484,8 +493,8 @@ def _lift(node: Node, names: "_RigidNames") -> str:
         return f"( mnext @ {_lift(node.formula, names)} )"
 
     if isinstance(node, Quantifier):
-        x = node.variable.name.upper()
-        binder = "mforall" if node.type in (_FORALL, "forall") else "mexists"
+        x = names.variable(node.variable.name)
+        binder = "mforall" if is_universal(node) else "mexists"
         return f"( {binder} @ ( ^ [{x}: $i] : {_lift(node.formula, names)} ) )"
 
     if isinstance(node, Historically):
@@ -513,7 +522,7 @@ def _lift(node: Node, names: "_RigidNames") -> str:
         # nominals whose names sanitise alike ('A' / 'a') stay distinct worlds.
         return f"( ^ [W: mu] : ( W = {names.nominal[node.name]} ) )"
     if isinstance(node, At):
-        return (f"( ^ [W: mu] : ( {_lift(node.formula, names)} "
+        return (f"( ^ [{names.world}: mu] : ( {_lift(node.formula, names)} "
                 f"@ {names.nominal[node.nominal.name]} ) )")
     if isinstance(node, Down):
         raise NotImplementedError(
@@ -671,9 +680,9 @@ def thf_full_frame_axioms(frame: str = "K",
     ``frame`` constrains the alethic relation ``r`` (K/T/S4/S5/KD/KD45); ``systems`` is
     an optional mapping that constrains the agent-indexed epistemic / doxastic /
     assertive / bouletic relations, e.g. ``{"epistemic": "S5", "doxastic": "KD45"}``.
-    The deontic relation ``d`` is always serial; the temporal relation ``t`` is
-    reflexive-transitive unless ``temporal_closure=False`` (which keeps only the
-    ``tnext ⊆ t`` inclusion, leaving ``t`` an arbitrary relation — mirroring
+    The deontic relation ``d`` is always serial; the temporal relation ``t`` is the
+    reflexive-transitive closure of ``tnext`` unless ``temporal_closure=False`` (which keeps
+    only the ``tnext ⊆ t`` inclusion, leaving ``t`` an arbitrary relation — mirroring
     ``isabelle_modal_theory``'s parameter of the same name). ``bridges`` appends the
     cross-family bridge axioms (see :func:`_thf_bridge_axioms`).
 
@@ -681,24 +690,20 @@ def thf_full_frame_axioms(frame: str = "K",
     it takes no formula, so it cannot know which families occur and emits every
     requested axiom UNCONDITIONALLY — exactly as it already emits the ``systems=``
     axioms and ``d_serial`` unconditionally while :func:`to_thf_modal_full` gates
-    them on the families actually used. Unknown bridge names are still rejected
-    here, so a typo is caught in the inspection path too; the "family absent"
+    them on the families actually used. Unknown bridge names, ``systems=`` families and
+    systems are still rejected here, so a typo is caught in the inspection path too; the "family absent"
     refusal can only be made by the real emitter.
     """
     if frame not in _FRAMES:
         raise ValueError(f"to_thf_modal_full: unknown frame {frame!r}.")
-    systems = systems or {}
+    checked = checked_systems(systems, "to_thf_modal_full")
     axioms: List[str] = [_THF_FRAME[c] for c in _FRAMES[frame]]
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:
-        sys = systems.get(fam)
-        if sys is not None:
-            if sys not in _FRAMES:
-                raise ValueError(
-                    f"to_thf_modal_full: unknown system {sys!r} for {fam} "
-                    f"(use one of {sorted(_FRAMES)}).")
-            axioms += _agent_frame_axioms(rel, _FRAMES[sys], tag)
+        if fam in checked:
+            axioms += _agent_frame_axioms(rel, _FRAMES[checked[fam]], tag)
     axioms.append(_THF_DEONTIC_AXIOM)
-    axioms += _THF_TEMPORAL_AXIOMS if temporal_closure else _THF_TEMPORAL_AXIOMS[-1:]
+    axioms += (_THF_TEMPORAL_AXIOMS + [_THF_TEMPORAL_CLOSURE_AXIOM] if temporal_closure
+               else _THF_TEMPORAL_AXIOMS[-1:])
     requested = _validate_bridges(bridges, "to_thf_modal_full")
     for name in _BRIDGE_SPEC:      # registry order, not the caller's set order
         if name in requested:
@@ -738,9 +743,11 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
             doxastic / assertive / bouletic relations, e.g. ``{"epistemic": "S5",
             "doxastic": "KD45"}``. Each value is a frame name from
             ``{K,T,S4,S5,KD,KD45}``; the property is asserted ``∀A`` over the agent, so
-            it holds per agent.
-        temporal_closure: emit the ``t_refl`` / ``t_trans`` axioms making ``t``
-            reflexive-transitive (default). ``False`` keeps only the ``tnext ⊆ t``
+            it holds per agent. An unknown family or system raises ``ValueError``; a known
+            family whose operators do not occur in the formula is skipped.
+        temporal_closure: emit the axioms making ``t`` the reflexive-transitive closure of
+            ``tnext`` (default): ``t_refl`` / ``t_trans``, and ``t_in_tnext_star`` when the
+            formula has both kinds of operator. ``False`` keeps only the ``tnext ⊆ t``
             inclusion, so ``t`` denotes an arbitrary relation — mirroring
             ``isabelle_modal_theory``'s parameter of the same name.
         bridges: optional collection of CROSS-family bridge names (:data:`BRIDGES`,
@@ -764,9 +771,8 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     Caveats: ``Until`` / ``Since`` ARE supported — as the impredicative
     Knaster–Tarski least-fixpoint macros ``muntil`` / ``msince`` over the one-step
     ``tnext`` (TH0 quantifies over predicates, so the least fixpoint is directly
-    expressible). Temporal ``G``/``F`` are read over a reflexive-transitive ``t`` and
-    only approximate ``satisfies_modal``'s closure over the caller's raw temporal
-    edges (see the module docstring). Equality ``=`` / ``≠`` is RIGID identity — THF's
+    expressible), and temporal ``G``/``F`` are read over the reflexive-transitive closure
+    ``t`` of ``tnext``, as ``satisfies_modal`` reads them (see the module docstring). Equality ``=`` / ``≠`` is RIGID identity — THF's
     own ``=`` with no world argument, through the ``meq`` macro (``≠`` lowered to
     ``¬(=)``) — the reading of :func:`~unicode_logic_kit.fol.qml.qml_is_valid`, so
     ``a = a`` and ``a = b → □(a = b)`` are theorems and ``□(a = b) → a = b`` is one
@@ -780,8 +786,10 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
         raise ValueError(
             f"to_thf_modal_full: unknown mode {mode!r} (use one of "
             f"{sorted(_ACTUALIST_MODES | _CONSTANT_MODES)}).")
-    # Reject a bare string / an unknown bridge name before any emission work.
+    # Reject a bare string / an unknown bridge name / an unknown family or system before any
+    # emission work.
     _validate_bridges(bridges, "to_thf_modal_full")
+    checked = checked_systems(systems, "to_thf_modal_full")
 
     # A many-sorted formula (SortedQuantifier / SortedConstant) is relativized
     # ONCE, here, before anything scans or lifts it — same choice, and same
@@ -804,7 +812,6 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     formula = _lower_identity(formula, "to_thf_modal_full")
 
     used = _families_used(formula)
-    systems = systems or {}
 
     lines: List[str] = [
         f"% Full-family shallow embedding of a quantified modal formula "
@@ -891,23 +898,14 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
 
     # --- agent-indexed epistemic/doxastic/assertive/bouletic system axioms ---
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:
-        if not used[fam]:
-            continue
-        sys = systems.get(fam)
-        if sys is None:
-            continue
-        if sys not in _FRAMES:
-            raise ValueError(
-                f"to_thf_modal_full: unknown system {sys!r} for {fam} "
-                f"(use one of {sorted(_FRAMES)}).")
-        for ax in _agent_frame_axioms(rel, _FRAMES[sys], tag):
-            lines.append(ax)
+        if used[fam] and fam in checked:
+            lines += _agent_frame_axioms(rel, _FRAMES[checked[fam]], tag)
 
     # --- deontic seriality (Standard Deontic Logic, KD) ---
     if used["deontic"]:
         lines.append(_THF_DEONTIC_AXIOM)
 
-    # --- temporal frame axioms: refl/trans for G/F (see caveat) plus the tnext ⊆ t
+    # --- temporal frame axioms: refl/trans for G/F plus the tnext ⊆ t
     # inclusion linking X's one-step relation to G/F's henceforth relation. Emitted
     # whenever EITHER the temporal (G/F) or next (X) family occurs, since the linking
     # axiom is exactly what makes a mixed formula such as Gφ→Xφ — valid for
@@ -915,6 +913,9 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     # unconditionally, so the axiom is always well-formed.)
     if used["temporal"] or used["tnext"]:
         lines += _THF_TEMPORAL_AXIOMS if temporal_closure else _THF_TEMPORAL_AXIOMS[-1:]
+    # ... and its converse, which needs both relations in use (see the module docstring).
+    if used["temporal"] and used["tnext"] and temporal_closure:
+        lines.append(_THF_TEMPORAL_CLOSURE_AXIOM)
 
     # --- opt-in cross-family bridge axioms (raises when a partner family is absent) ---
     lines += _thf_bridge_axioms(used, bridges)

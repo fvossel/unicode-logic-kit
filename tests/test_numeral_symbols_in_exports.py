@@ -150,7 +150,7 @@ def _count_at_least(number):
 
 def test_a_number_compared_with_a_cardinality_is_the_natural_not_a_constant():
     text = to_isabelle_so(_count_at_least(Number(2)))
-    assert re.search(r"\(\(card \{x\. \(p x\)\}\) \\<ge> 2\)", text), text
+    assert re.search(r"\(\(card \{x::i\. \(p x\)\}\) \\<ge> 2\)", text), text
     assert "consts n2" not in text and _uses(text, "n2") == 0
 
 

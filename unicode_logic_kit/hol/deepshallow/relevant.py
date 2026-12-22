@@ -14,10 +14,8 @@ worlds — sound and complete for **B**. ``\<leftrightarrow>`` desugars to ``(A 
 
 from typing import Optional
 
-from unicode_logic_kit.fol.nodes import Node, Atom, Not, And, Or, Implies, Iff, Variable
-from unicode_logic_kit.fol._msfl_nodes import key_text
-from unicode_logic_kit.fol._truth_constants import refuse_truth_constants
-from ._common import AtomConsts, wrap_theory, formula_section, NO_CONSTANT_WHY
+from unicode_logic_kit.fol.nodes import Node, Atom, Not, And, Or, Implies, Iff
+from ._common import AtomConsts, encode_letter, wrap_theory, formula_section
 
 # --------------------------------------------------------------------------- #
 # Verified theory body (checked verbatim by the Isabelle-gated tests).
@@ -162,21 +160,21 @@ def rel_to_deep(formula: Node, atoms: AtomConsts) -> str:
 
     Handles atoms, ``\<not> \<and> \<or> \<rightarrow>`` and ``\<leftrightarrow>`` (which desugars to
     ``(A \<rightarrow> B) \<and> (B \<rightarrow> A)``, matching :mod:`unicode_logic_kit.semantics.relevant`).
+    Each side of a ``\<leftrightarrow>`` stands in that term twice; when a side holds a
+    ``\<leftrightarrow>`` itself the sides are the arguments of a function that repeats its
+    parameters, or the term would double with every level.
     Raises :class:`NotImplementedError` on any other node (modalities, ``Xor``,
-    quantifiers, free variables).
+    quantifiers, free variables), an identity atom, and two different atoms that print alike.
     """
     if isinstance(formula, Atom):
-        refuse_truth_constants([formula], "rel_to_deep", NO_CONSTANT_WHY)
-        if any(isinstance(n, Variable) for a in formula.args for n in a.walk()):
-            raise NotImplementedError(
-                "rel_to_deep: atom with a free variable is first-order; the deep "
-                "embedding is propositional.")
-        return f"(Atm {atoms.name(key_text(formula))})"
+        return encode_letter(formula, atoms, "rel_to_deep")
     if isinstance(formula, Not):
         return f"(NegD {rel_to_deep(formula.formula, atoms)})"
     if isinstance(formula, Iff):
         a = rel_to_deep(formula.left, atoms)
         b = rel_to_deep(formula.right, atoms)
+        if any(isinstance(n, Iff) for side in (formula.left, formula.right) for n in side.walk()):
+            return f"((\\<lambda>a b. (AndD (ImpD a b) (ImpD b a))) {a} {b})"
         return f"(AndD (ImpD {a} {b}) (ImpD {b} {a}))"
     if type(formula) in _ARROW:
         ctor = _ARROW[type(formula)]

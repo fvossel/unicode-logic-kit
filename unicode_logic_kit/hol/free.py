@@ -100,18 +100,23 @@ logic is first-order, so it is semi-decidable only, same as
 Public API: :func:`to_thf_free`, :func:`to_isabelle_free`, :func:`free_theory`.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, List, Optional
 
-from ..fol._fol_nodes import constant_name_to_ascii
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
-from ..fol._symbol_names import dedupe
-from ._isabelle_words import ISABELLE_WORDS
+from ._ho_common import is_universal
+from ._names import ISABELLE_RESERVED
 from ..fol._truth_constants import truth_value
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function,
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
 )
-from .classical import _refuse_open_assertion
+# The words of the names, the resolvers of symbols and variables and the free variables of a formula
+# are those of hol.classical, imported and not restated: a second copy here once kept a rule for
+# digits and underscores that the original had long corrected.
+from .classical import (
+    _CAT_CONST, _CAT_FUNC, _CAT_PRED, _PRED_ALIAS, _SymbolResolver, _VarResolver,
+    _free_variables, _isabelle_stem, _refuse_open_assertion, _sanitize,
+)
 
 #: The object-language existence predicate — the SAME name
 #: :mod:`~unicode_logic_kit.semantics.free_logic` reserves for it
@@ -133,15 +138,10 @@ _EXISTS_PRED = "E!"
 #: silently change its meaning.
 _DENOTES_PRED = "D!"
 
-# Comparison glyphs and the two guard predicates get valid, collision-priority
-# THF/Isabelle identifiers (the SAME flt/fgt/fle/fge stems as classical.py's
-# _PRED_ALIAS, extended with the guard predicates' own stems). "=" is absent on
-# purpose: it is always printed as native identity, and "≠" is rewritten to
-# the negation of "=" before printing (see the module docstring's Equality).
-_PRED_ALIAS = {
-    "<": "flt", ">": "fgt", "≤": "fle", "≥": "fge",
-    _DENOTES_PRED: "denotes", _EXISTS_PRED: "existsBang",
-}
+# The words of the two guard predicates in the emitted text. "=" needs none: it is always
+# printed as native identity, and "≠" is rewritten to the negation of "=" before printing (see
+# the module docstring's Equality).
+_GUARD_STEMS = {_DENOTES_PRED: "denotes", _EXISTS_PRED: "existsBang"}
 
 _FORALL = "∀"
 _EXISTS = "∃"
@@ -257,11 +257,9 @@ def _guard(node: Node, policy: str) -> Node:
     if isinstance(node, Quantifier):
         body = _guard(node.formula, policy)
         exists_here = Atom(_EXISTS_PRED, [node.variable])
-        if node.type in (_FORALL, "forall"):
+        if is_universal(node):
             return Quantifier(_FORALL, node.variable, Implies(exists_here, body))
-        if node.type in (_EXISTS, "exists"):
-            return Quantifier(_EXISTS, node.variable, And(exists_here, body))
-        raise ValueError(f"hol.free: unknown quantifier type {node.type!r}.")
+        return Quantifier(_EXISTS, node.variable, And(exists_here, body))
     raise NotImplementedError(
         f"hol.free: {type(node).__name__} is outside the free-logic fragment this "
         "export covers -- classical connectives (not/and/or/xor/implies/iff), "
@@ -270,32 +268,6 @@ def _guard(node: Node, policy: str) -> Node:
         "/ Łukasiewicz / substructural / lambda nodes have no free-logic reading "
         "here."
     )
-
-
-def _free_variables(formula: Node) -> List[str]:
-    """Names of variables occurring free in ``formula`` (first-occurrence order).
-
-    ``Quantifier`` binds its variable; everything else is structural. Mirrors
-    :func:`unicode_logic_kit.hol.classical._free_variables`, restricted to the
-    node types this module's guard rewrite supports.
-    """
-    out: List[str] = []
-    seen = set()
-
-    def rec(node: Node, bound: frozenset) -> None:
-        if isinstance(node, Variable):
-            if node.name not in bound and node.name not in seen:
-                seen.add(node.name)
-                out.append(node.name)
-            return
-        if isinstance(node, Quantifier):
-            rec(node.formula, bound | {node.variable.name})
-            return
-        for child in node._child_nodes():
-            rec(child, bound)
-
-    rec(formula, frozenset())
-    return out
 
 
 def _close(formula: Node) -> Node:
@@ -316,29 +288,25 @@ def _close(formula: Node) -> Node:
 # Shared: name sanitisation and signature extraction
 # ===========================================================================
 
-def _sanitize(name: str) -> str:
-    """Lower-case-initial ASCII alnum/underscore functor stem for THF/Isabelle.
+def _thf_stem(name: str) -> str:
+    """The THF word of a predicate / function / constant: the two guard predicates have words of
+    their own, every other name has the one :mod:`~unicode_logic_kit.hol.classical` gives it."""
+    return _GUARD_STEMS.get(name) or _sanitize(name)
 
-    Structurally identical to
-    :func:`unicode_logic_kit.hol.classical._sanitize` (see there for the full
-    rationale): equality/comparison glyphs and the two guard predicates map
-    through ``_PRED_ALIAS`` first; every other name is transliterated to ASCII
-    via :func:`~unicode_logic_kit.fol._fol_nodes.constant_name_to_ascii`, filtered
-    to alnum-or-underscore, and lower-cased at the initial character (THF/
-    Isabelle both read an upper-case initial as a VARIABLE, not a constant).
-    De-collision across distinct source symbols is :class:`_SymbolResolver`'s
-    job, not this function's — never emit its output directly for a
-    declaration or a usage.
+
+def _isa_stem(name: str) -> str:
+    """:func:`_thf_stem` for the Isabelle text."""
+    return _GUARD_STEMS.get(name) or _isabelle_stem(name)
+
+
+def _resolver(guarded: Node, stem: Callable[[str], str], reserved=frozenset()) -> _SymbolResolver:
+    """The names of every symbol of ``guarded``, the guards of the embedding included.
+
+    The guards and the comparison glyphs claim their words first, so a user symbol that has the
+    same one (a predicate ``Denotes``) is the one that is renamed.
     """
-    if name in _PRED_ALIAS:
-        return _PRED_ALIAS[name]
-    ascii_name = constant_name_to_ascii(name)
-    safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in ascii_name)
-    if not safe:
-        return "p"
-    if safe[0].isdigit():
-        safe = "p" + safe
-    return safe[:1].lower() + safe[1:]
+    return _SymbolResolver(guarded, reserved=reserved, stem=stem, signature=_signature(guarded),
+                           first=_PRED_ALIAS.keys() | _GUARD_STEMS.keys())
 
 
 def _signature(formula: Node):
@@ -356,93 +324,16 @@ def _signature(formula: Node):
         if isinstance(n, Atom):
             if not _is_identity(n) and truth_value(n) is None:
                 preds.add((n.predicate, len(n.args)))
-        elif isinstance(n, Function):
+        elif isinstance(n, Function) and n.args:
             funcs.add((n.name, len(n.args)))
+        elif isinstance(n, Function):
+            consts.add(n.name)          # a function of no arguments is the constant of its name
         elif isinstance(n, Constant):
             consts.add(n.name)
         elif isinstance(n, Number):
             consts.add("n" + str(n.value))
     preds |= {(_DENOTES_PRED, 1), (_EXISTS_PRED, 1)}
     return preds, funcs, consts
-
-
-# ===========================================================================
-# Global symbol resolver — DISTINCT source symbols map to DISTINCT identifiers
-# ===========================================================================
-
-_CAT_PRED = "pred"
-_CAT_FUNC = "func"
-_CAT_CONST = "const"
-
-
-class _SymbolResolver:
-    """Assign a UNIQUE, valid emitted identifier to every source symbol.
-
-    Structurally identical to
-    :class:`unicode_logic_kit.hol.classical._SymbolResolver` (see there for the
-    full rationale): keyed by ``(category, raw_name, arity)``, so a predicate
-    used at two arities — or a predicate/function/constant sharing a raw name —
-    gets distinct identifiers. The ``_PRED_ALIAS`` targets (``flt``/``fgt``/…
-    and ``D``/``E!``'s own ``denotes``/``existsBang`` stems) are assigned FIRST,
-    so they claim their natural stem and a colliding user symbol (e.g. a
-    predicate literally named ``D``) is de-collided away from them instead of
-    the other way round. ``reserved`` are spellings no symbol takes (the words of
-    Isabelle's syntax, for the Isabelle export).
-    """
-
-    def __init__(self, formula: Node, reserved=frozenset()):
-        self._used = set(reserved)
-        self._map: Dict[Tuple[str, str, int], str] = {}
-        preds, funcs, consts = _signature(formula)
-        for name, arity in sorted(preds):
-            if name in _PRED_ALIAS:
-                self._assign(_CAT_PRED, name, arity)
-        for name, arity in sorted(preds):
-            if name not in _PRED_ALIAS:
-                self._assign(_CAT_PRED, name, arity)
-        for name, arity in sorted(funcs):
-            self._assign(_CAT_FUNC, name, arity)
-        for name in sorted(consts):
-            self._assign(_CAT_CONST, name, 0)
-
-    def _assign(self, category: str, raw: str, arity: int) -> str:
-        key = (category, raw, arity)
-        if key in self._map:
-            return self._map[key]
-        cand = dedupe(_sanitize(raw), self._used)
-        self._map[key] = cand
-        return cand
-
-    def name(self, category: str, raw: str, arity: int) -> str:
-        """Return the unique emitted identifier for ``(category, raw, arity)``."""
-        key = (category, raw, arity)
-        if key not in self._map:
-            return self._assign(category, raw, arity)
-        return self._map[key]
-
-
-class _VarResolver:
-    """Map DISTINCT bound/free variable names to DISTINCT emitted variable tokens.
-
-    Identical to :class:`unicode_logic_kit.hol.classical._VarResolver`: THF
-    upper-cases variable tokens, so two source names differing only by case
-    would otherwise collide on one token. ``used`` is the set of tokens a variable
-    must not take (shared, not copied): the Isabelle export passes the tokens of the
-    theory's constants, functions and predicates, because a binder shadows a
-    constant of its own name inside its scope.
-    """
-
-    def __init__(self, render, used=None):
-        self._render = render
-        self._used = set() if used is None else used
-        self._map: Dict[str, str] = {}
-
-    def token(self, raw: str) -> str:
-        if raw in self._map:
-            return self._map[raw]
-        cand = dedupe(self._render(raw), self._used)
-        self._map[raw] = cand
-        return cand
 
 
 # ===========================================================================
@@ -496,7 +387,7 @@ def _thf_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver") -> 
         return f"( {f(node.left)} <~> {f(node.right)} )"
     if isinstance(node, Quantifier):
         x = vars_.token(node.variable.name)
-        binder = "!" if node.type in (_FORALL, "forall") else "?"
+        binder = "!" if is_universal(node) else "?"
         return f"( {binder} [{x}: $i] : {f(node.formula)} )"
     raise NotImplementedError(
         f"to_thf_free: {type(node).__name__} should not occur in the guarded AST "
@@ -560,7 +451,7 @@ def to_thf_free(formula: Node, *, policy: str = "negative", conjecture: bool = T
     _refuse_open_assertion(formula, conjecture, "to_thf_free")
     guarded = _guard(_close(formula), policy)
     role = "conjecture" if conjecture else "axiom"
-    syms = _SymbolResolver(guarded)
+    syms = _resolver(guarded, _thf_stem)
     vars_ = _VarResolver(lambda raw: _sanitize(raw).upper())
     d_name = syms.name(_CAT_PRED, _DENOTES_PRED, 1)
     e_name = syms.name(_CAT_PRED, _EXISTS_PRED, 1)
@@ -625,8 +516,10 @@ def _isa_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver") -> 
         inner = f"({g(node.left)} \\<longleftrightarrow> {g(node.right)})"
         return f"(\\<not> {inner})"
     if isinstance(node, Quantifier):
-        binder = "\\<forall>" if node.type in (_FORALL, "forall") else "\\<exists>"
-        return f"({binder} {vars_.token(node.variable.name)}. {g(node.formula)})"
+        # The type is written: HOL's "=" is polymorphic, so nothing else in "∀x. x = x" says that x
+        # is an individual. The formula is closed, so every variable has a binder.
+        binder = "\\<forall>" if is_universal(node) else "\\<exists>"
+        return f"({binder} {vars_.token(node.variable.name)}::e. {g(node.formula)})"
     raise NotImplementedError(
         f"to_isabelle_free: {type(node).__name__} should not occur in the guarded "
         "AST this printer renders."
@@ -698,8 +591,8 @@ def to_isabelle_free(formula: Node, *, policy: str = "negative",
     [formula], _ = numerals_as_constants([formula], where="to_isabelle_free",
                                          spell=prefixed_numeral_name)
     guarded = _guard(_close(formula), policy)
-    syms = _SymbolResolver(guarded, reserved=ISABELLE_WORDS)
-    vars_ = _VarResolver(_sanitize, used=syms._used)
+    syms = _resolver(guarded, _isa_stem, reserved=ISABELLE_RESERVED)
+    vars_ = _VarResolver(_isabelle_stem, used=syms.taken)
     d_name = syms.name(_CAT_PRED, _DENOTES_PRED, 1)
     e_name = syms.name(_CAT_PRED, _EXISTS_PRED, 1)
     tie = f"(\\<forall>x. {e_name} x \\<longrightarrow> {d_name} x)"

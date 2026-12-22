@@ -67,7 +67,7 @@ Python bound stays 2, its enumeration being an order of magnitude larger per wor
 so a ``True`` from ``cf_valid`` there is the weaker claim of the two.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple, Type
+from typing import Dict, Optional, Sequence, Tuple, Type
 
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Would, Might,
@@ -77,7 +77,7 @@ from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
 from .deepshallow._common import AtomConsts, theory_name_ok
-from ._ho_common import ThfNames
+from ._ho_common import ThfNames, name_copied_operands
 from ..semantics.conditional import CENTERING_LEVELS, check_centering  # noqa: F401
 from ..semantics._modal_reject import reject_equality
 
@@ -234,13 +234,7 @@ def to_isabelle_conditional(formula: Node,
             :func:`~unicode_logic_kit.semantics.conditional.cf_satisfies` enforces —
             so they are rejected rather than silently reinterpreted.
     """
-    atoms = AtomConsts() if atoms is None else atoms
-    term = _encode(formula, atoms)
-    # An atom is named by the text it prints as: two different atoms that print alike would be
-    # ONE constant and the theory another problem (checked after the encoding, which refuses
-    # the nodes it cannot read first).
-    AtomKeys("to_isabelle_conditional", "refuse").letters([formula])
-    return term
+    return _encode(formula, AtomConsts() if atoms is None else atoms)
 
 
 def _encode(formula: Node, atoms: AtomConsts) -> str:
@@ -257,7 +251,8 @@ def _encode(formula: Node, atoms: AtomConsts) -> str:
             raise NotImplementedError(
                 "to_isabelle_conditional: atom with a free variable is first-order; "
                 "the sphere embedding is propositional.")
-        return atoms.name(key_text(formula))
+        # named by its text; two different atoms with one text are refused by name
+        return atoms.letter(formula, "to_isabelle_conditional")
     if isinstance(formula, (Quantifier, Variable)):
         raise NotImplementedError(
             "to_isabelle_conditional: quantifiers/variables are first-order; the "
@@ -406,6 +401,10 @@ def isabelle_conditional_theory(formula: Node, *,
 #    ``CondC``'s own ``?[S:w>$o]``/``![S:w>$o]`` sphere quantifiers are
 #    genuinely higher-order, and a BOUND variable applied to an argument needs
 #    no reduction, unlike a NAMED combinator that must first be unfolded).
+# An operand that would be inlined several times and holds a ``□→`` itself is
+# the exception: it is named once (see _ho_common.name_copied_operands), as a
+# predicate of worlds with an ordinary ``<=>`` definition, which needs no
+# higher-order unification either.
 # Both changes are meaning-preserving -- the same shallow truth conditions,
 # just not indirected through a rewrite Vampire's default strategy struggled
 # to perform -- and mirror isabelle_relevant.py's own THF side exactly.
@@ -451,6 +450,12 @@ _THF_CENTERING_PREMISE: Dict[str, Optional[str]] = {
     "weak": "weakly_centered",
     "strong": "strongly_centered",
 }
+
+
+def _thf_copied(node: Node) -> Tuple[str, ...]:
+    """The operands of ``node`` that :func:`_thf_would_at` writes more than once: the antecedent of
+    a counterfactual, three times."""
+    return ("left",) if isinstance(node, (Would, Might)) else ()
 
 
 def _thf_would_at(left: Node, right: Node, world: str,
@@ -576,13 +581,20 @@ def to_thf_conditional(formula: Node, *, centering: str = "weak") -> str:
     """
     check_centering(centering)
     names = ThfNames(reserved=_THF_RESERVED)
-    body = _thf_encode(formula, "X", names)
+    # An antecedent that holds a counterfactual itself is written once, as a definition: copied
+    # into every case of the outer one, the text would triple with every level.
+    goal, definitions = name_copied_operands(formula, _thf_copied)
+    body = _thf_encode(goal, "X", names)
+    bodies = [(letter, _thf_encode(operand, "X", names)) for letter, operand in definitions]
     AtomKeys("to_thf_conditional", "refuse").letters([formula])
     lines = list(_THF_PRELUDE)
-    for label in sorted({key_text(atom) for atom in formula.atoms()
-                         if _truth_value(atom) is None}):
+    for label in sorted({key_text(atom) for part in [goal] + [operand for _, operand in definitions]
+                         for atom in part.atoms() if _truth_value(atom) is None}):
         functor = names.functor("predicate", label)
         lines.append(f"thf({functor}_type, type, ( {functor} : w > $o )).")
+    for letter, text in bodies:
+        functor = names.functor("predicate", key_text(letter))
+        lines.append(f"thf({functor}_def, definition, ( ! [X: w] : ( ( {functor} @ X ) <=> {text} ) )).")
     conclusion = f"( ! [X: w] : {body} )"
     extra = _THF_CENTERING_PREMISE[centering]
     if extra is None:

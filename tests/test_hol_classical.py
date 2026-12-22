@@ -221,7 +221,7 @@ def test_isabelle_fol_is_real_lemma():
     assert "consts mortal :: \"i \\<Rightarrow> bool\"" in out
     assert "typedecl i" in out
     # the lemma body uses HOL quantifiers and connectives.
-    assert "\\<forall> x." in out
+    assert "\\<forall> x::i." in out
     assert "\\<longrightarrow>" in out
     # the lemma is stated, left open with 'oops' by default (loads without claiming proof).
     assert "\n  oops\n" in out
@@ -322,7 +322,7 @@ def test_isabelle_msfol_relativized():
     f = SortedQuantifier("∀", X, "Human", Atom("Mortal", [X]))
     out = to_isabelle_msfol(f)
     assert "consts human :: \"i \\<Rightarrow> bool\"" in out
-    assert "\\<forall> x." in out
+    assert "\\<forall> x::i." in out
     assert "(human x) \\<longrightarrow> (mortal x)" in out
 
 

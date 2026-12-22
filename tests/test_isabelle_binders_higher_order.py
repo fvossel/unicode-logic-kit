@@ -60,7 +60,7 @@ def test_second_order_cardinality_variable_is_renamed_off_a_constant_of_its_spel
     count = Cardinality(V("x"), P(V("x")))
     formula = And(Atom("=", [count, Number(2)]), Atom("Q", [C("x")]))
     text = to_isabelle_so(formula)
-    assert "(card {x_2. (p x_2)})" in text
+    assert "(card {x_2::i. (p x_2)})" in text
     assert 'consts x :: "i"' in text
 
 
@@ -140,11 +140,11 @@ def test_modal_text_without_a_clash_is_as_before():
 
 TOKEN = re.compile(r"\\<[A-Za-z]+>|[A-Za-z][A-Za-z0-9_']*|::|\S")
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_']*\Z")
-#: the words that open a binder; ``\<setbinder>`` stands for the ``{`` of ``card {x. …}`` once
+#: the words that open a binder; ``\<setbinder>`` stands for the ``{`` of ``card {x::i. …}`` once
 #: :func:`_set_binders_as_quantifiers` has rewritten it
 QUANTIFIER_WORDS = {"\\<forall>", "\\<exists>", "\\<lambda>", "\\<setbinder>"}
 #: the names the text itself gives a meaning to
-BUILT_IN = {"card", "True", "False"}
+BUILT_IN = {"card", "finite", "bij_betw", "inj_on", "True", "False"}
 
 
 def _declared(text):
@@ -163,7 +163,7 @@ def _goal_lines(text):
 
 def _binders_and_canonical(line):
     """The binder names of a goal line, and the line with every bound occurrence replaced by the
-    ordinal of its binder. A binder is ``<q>NAME::TYPE.`` or the set comprehension ``{NAME.``; its
+    ordinal of its binder. A binder is ``<q>NAME::TYPE.`` or the set comprehension ``{NAME::i.``; its
     scope is the parenthesis or brace it stands in."""
     tokens = TOKEN.findall(line)
     out, binders, stack, ordinal = [], [], [], 0
@@ -202,9 +202,9 @@ def _binders_and_canonical(line):
 
 
 def _set_binders_as_quantifiers(line):
-    """``card {x. body}`` has a binder the quantifier syntax does not show: rewrite ``{NAME.`` as a
+    """``card {x::i. body}`` has a binder the quantifier syntax does not show: rewrite ``{NAME::i.`` as a
     quantifier-like binder so :func:`_binders_and_canonical` can read it."""
-    return re.sub(r"\{([A-Za-z][A-Za-z0-9_']*)\.", r"{ \\<setbinder>\1::i.", line)
+    return re.sub(r"\{([A-Za-z][A-Za-z0-9_']*)::i\.", r"{ \\<setbinder>\1::i.", line)
 
 
 def _analyse(text):

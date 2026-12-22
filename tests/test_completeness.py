@@ -215,9 +215,9 @@ class TestExporterCompleteness:
 
     def test_so_cardinality_embeds_as_hol_card(self):
         out = to_isabelle_so(SO.parse("|{x : Student(x)}| = 3"))
-        assert "(card {x. (student x)})" in out
+        assert "(card {x::i. (student x)})" in out
         out2 = to_isabelle_so(SO.parse("∀P (|{x : P(x)}| ≥ 0)"))
-        assert "card {x. (P x)}" in out2
+        assert "card {x::i. (P x)}" in out2
 
     def test_so_cardinality_comparison_is_numeric_or_a_clear_error(self):
         # An individual operand is a category error the emitter must NAME.

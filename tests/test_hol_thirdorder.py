@@ -477,9 +477,10 @@ def test_isabelle_reads_identity_as_hol_equality_under_an_unused_world_binder():
     # ... and nothing is declared for it: the two individuals are, the relation is not.
     assert 'consts a :: "i"' in theory and 'consts b :: "i"' in theory
     assert "feq" not in theory and "fneq" not in theory
-    # the SAME text the first-order modal exporter writes for the same atom
+    # the SAME text the first-order modal exporter writes for the same atom; there `a` and `b`
+    # are free variables of the lemma, which carry their type (HOL's `=` is polymorphic)
     first_order = isabelle_modal_theory(MSFLParser(modal=True).parse("a = b"))
-    assert "(\\<lambda>_. a = b)" in first_order
+    assert "(\\<lambda>_. (a::e) = (b::e))" in first_order
 
 
 def test_the_anonymous_world_binder_cannot_capture_a_user_variable_called_w():

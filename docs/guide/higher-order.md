@@ -70,7 +70,7 @@ print(to_isabelle_fol(syllogism))
 #   consts human :: "i \<Rightarrow> bool"
 #   consts mortal :: "i \<Rightarrow> bool"
 #
-#   lemma goal: "(\<forall> x. ((human x) \<longrightarrow> (mortal x)))"
+#   lemma goal: "(\<forall> x::i. ((human x) \<longrightarrow> (mortal x)))"
 #     oops
 #
 #   end
@@ -221,7 +221,7 @@ isa = to_isabelle_msfol(f)
 print("theory MSFOL_Export" in isa)      # → True
 print('consts person ::' in isa)          # → True
 print('consts document ::' in isa)        # → True
-print("(\<forall> x. ((person x)" in isa)  # → True  (universal relativised to the guard)
+print("(\<forall> x::i. ((person x)" in isa)  # → True  (universal relativised to the guard)
 ```
 
 The relativisation alone forgets two facts of the many-sorted reading: a sort is the **non-empty** extension of the unary predicate of its name, and a sorted constant `c:S` is an element of `S`. `include_sort_facts=` (default `True`) states them as separate axioms beside the conjecture, `nonempty_sort_<i>` (`∃x S(x)`) for each sort and `sort_member_<i>` (`S(c)`) for each sorted constant and each sort it is written with, and never as conjuncts of the goal (`Human(socrates) ∧ φ` cannot be proved even for a tautology `φ`). In Isabelle they are premises of the lemma, `⟦ … ⟧ ⟹ φ`. `include_sort_facts=False` is the bare relativisation. For the formula above the default adds the two non-emptiness axioms and the goal line is the same:
@@ -242,7 +242,7 @@ print("\n".join(to_thf_msfol(g).splitlines()[-3:]))
 #   thf(sort_member_0, axiom, ( human @ socrates )).
 #   thf(goal, conjecture, ( mortal @ socrates )).
 print([l for l in to_isabelle_msfol(g).splitlines() if l.startswith("lemma")][0])
-# → lemma goal: "\<lbrakk>(\<exists> x0. (human x0)); (human socrates)\<rbrakk> \<Longrightarrow> (mortal socrates)"
+# → lemma goal: "\<lbrakk>(\<exists> x0::i. (human x0)); (human socrates)\<rbrakk> \<Longrightarrow> (mortal socrates)"
 print(to_thf_msfol(g, conjecture=False).splitlines()[-1])
 # → thf(goal, axiom, ( ( human @ socrates ) & ( mortal @ socrates ) )).
 ```
@@ -1025,8 +1025,7 @@ from unicode_logic_kit.hol import check_theory
 # Isabelle names). Sharing consts's de-collision pool with atoms's is the
 # caller's job, done once like this:
 atoms = AtomConsts()
-consts = AtomConsts()
-consts._used = atoms._used
+consts = AtomConsts(atoms.pool)
 print(qml_to_deep(BARCAN, atoms, consts))
 # → (ImpD (DiaD (ExD (Atm p_A [(BVar 0)]))) (ExD (DiaD (Atm p_A [(BVar 0)]))))
 
@@ -1036,8 +1035,8 @@ print(qml_to_deep(BARCAN, atoms, consts))
 x = Variable("x")
 A = lambda t: Atom("A", [t])
 nested_cbf = Implies(Box(Quantifier("∀", x, A(x))), Quantifier("∀", x, Box(A(x))))
-atoms2, consts2 = AtomConsts(), AtomConsts()
-consts2._used = atoms2._used
+atoms2 = AtomConsts()
+consts2 = AtomConsts(atoms2.pool)
 print(qml_to_deep(nested_cbf, atoms2, consts2))
 # → (ImpD (BoxD (AllD (Atm p_A [(BVar 0)]))) (AllD (BoxD (Atm p_A [(BVar 0)]))))
 

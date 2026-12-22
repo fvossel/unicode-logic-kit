@@ -89,6 +89,12 @@ stem of it; THF always uses the stem), and every symbol of the problem — predi
 free variable, constant, and the embedding's own vocabulary (``R``, ``mall``, ``Rk``, ``nom_i``,
 …) — gets a name of its own, so two names that share a stem are still two symbols.
 
+Under an actualist ``mode=`` a free variable EXISTS at the world of evaluation (the reading of
+:mod:`unicode_logic_kit.fol.qml` and of both first-order writers), so ``∃x (x = z)`` is valid for a
+free ``z`` under every regime. A goal therefore reads ``existsAt z → φ`` for each free variable
+``z`` of its axioms and itself. A constant is not guarded: it may name an individual that lies
+outside the domain of a world.
+
 **Sorts.** A many-sorted formula (``many_sorted=True`` next to ``modal=True`` at
 second or third order) is read as :mod:`unicode_logic_kit.hol.isabelle_modal`
 reads one at first order. The sort ``S`` is a WORLD-RELATIVE unary predicate of
@@ -128,6 +134,7 @@ extra vocabulary and axioms, reusing the pattern of isabelle_modal.py's
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from ..fol._free_parameters import free_parameter_names
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     SecondOrderQuantifier, PredicateTerm,
@@ -150,10 +157,11 @@ from ..fol._ho_nodes import INDIVIDUAL
 from ..fol._truth_constants import truth_value
 from ..fol.frames import FRAMES, resolve_frame, UnsupportedFrameCondition
 from ._ho_common import (
-    UnsupportedHigherOrderNode, ORDERING, FREE_VARIABLE, CONSTANT, ISABELLE_BUILT_IN,
-    peel_lambdas, rename_apart, bound_pred_names, atom_predicates,
-    function_symbols, individual_symbols, ThfNames, IsabelleNames, bound_token,
-    sorted_reading,
+    UnsupportedHigherOrderNode, ORDERING, FREE_VARIABLE, CONSTANT, NOMINAL, ISABELLE_BUILT_IN,
+    peel_lambdas, rename_apart, bound_pred_names, atom_predicates, checked_systems,
+    existing_parameters, function_kind, function_symbols, individual_symbols, is_universal,
+    ThfNames, IsabelleNames, BOUND_INDIVIDUAL, BOUND_PREDICATE, bound_token,
+    sorted_reading, with_arities,
 )
 from ._isabelle_binders import (
     PREDICATE, VARIABLE, BinderScope, binder_tokens, collect_binders, declared_names,
@@ -173,7 +181,8 @@ from .isabelle_modal import _ACTUALIST_MODES, _CONSTANT_MODES
 # is thf_modal's -- so the first-order, second-order and third-order modal routes
 # cannot disagree about what an identity atom is.
 from .isabelle_modal import _has_identity, _lower_identity
-from .thf_modal import _THF_RIGID_EQ, _THF_RIGID_EQ_DEF
+# So is the axiom that makes the henceforth relation the closure of the one-step one.
+from .thf_modal import _THF_RIGID_EQ, _THF_RIGID_EQ_DEF, _THF_TEMPORAL_CLOSURE_AXIOM
 
 
 # Isabelle's ASCII escapes, spelled once.
@@ -281,12 +290,6 @@ class _FamilyUsage:
         return self.next_ or self.previous or self.until or self.since
 
 
-# The four agent-indexed families a ``systems=`` dict may name -- each is
-# also the exact attribute name on _FamilyUsage that reports whether the
-# formula set uses it (see _validate_systems).
-_AGENT_FAMILIES = frozenset({"epistemic", "doxastic", "assertive", "bouletic"})
-
-
 def _isa_family_rel(family: str) -> str:
     """The Isabelle relation constant for an agent-indexed family."""
     return {"epistemic": "Rk", "doxastic": "Rb",
@@ -375,11 +378,6 @@ def _agent_system_axioms(family: str, system: str) -> List[str]:
     the same refusal :func:`~unicode_logic_kit.hol.isabelle_modal._agent_system_axioms`
     makes.
     """
-    if system not in FRAMES:
-        raise ValueError(
-            f"isabelle_ho_modal_theory: unknown system {system!r} for "
-            f"{family} (use one of {sorted(FRAMES)})."
-        )
     conditions = resolve_frame(system)
     unsupported = [c for c in conditions if c not in _ISA_AGENT_CONDS]
     if unsupported:
@@ -401,30 +399,24 @@ def _validate_systems(usage: _FamilyUsage, systems: Optional[dict],
                       caller: str = "isabelle_ho_modal_theory") -> dict:
     """Validate ``systems=`` and return it (``{}`` if ``None``).
 
-    Every key must be one of the four agent-indexed families; a family named
-    that the formula set never actually uses is refused (the axiom would be
-    dead weight the caller never asked to constrain, and silently accepting
-    it risks a typo -- e.g. ``"epistemc"`` -- going unnoticed). Shared between
-    :func:`isabelle_ho_modal_theory` and :func:`to_thf_ho_modal` (``caller``
-    only changes what the error names), so the two HOL routes can never
-    accept a different ``systems=`` for the same input.
+    Every key must be one of the four agent-indexed families and every value a known
+    system (:func:`~unicode_logic_kit.hol._ho_common.checked_systems`, the check of every
+    modal writer); a family that the formula set never actually uses is refused
+    here as well (the axiom would be dead weight the caller never asked to
+    constrain). Shared between :func:`isabelle_ho_modal_theory` and
+    :func:`to_thf_ho_modal` (``caller`` only changes what the error names), so the two
+    HOL routes can never accept a different ``systems=`` for the same input.
     """
-    if not systems:
-        return {}
-    unknown = sorted(set(systems) - set(_AGENT_FAMILIES))
-    if unknown:
-        raise ValueError(
-            f"{caller}: unknown systems= famil{'y' if len(unknown) == 1 else 'ies'} "
-            f"{unknown} (use any of {sorted(_AGENT_FAMILIES)})."
-        )
-    unused = [fam for fam in systems if not getattr(usage, fam)]
+    checked = checked_systems(systems, caller)
+    # A family's name is the attribute of _FamilyUsage that says whether it occurs.
+    unused = [fam for fam in checked if not getattr(usage, fam)]
     if unused:
         raise ValueError(
             f"{caller}: systems= names {sorted(unused)}, but "
             f"the formula set contains no matching operator "
             f"(K_a / B_a / Say_a / Want_a respectively)."
         )
-    return dict(systems)
+    return checked
 
 
 # --------------------------------------------------------------------------
@@ -508,11 +500,17 @@ def _family_vocab_lines(usage: _FamilyUsage) -> List[str]:
     return out
 
 
-def _hybrid_vocab_lines(nominal_consts: Sequence[str]) -> List[str]:
-    """``consts nom_<name> :: world`` -- one world constant per nominal (H(@))."""
-    return [f'consts {c} :: "world"'
-           '  \\<comment> \\<open>the world named by a hybrid nominal\\<close>'
-           for c in nominal_consts]
+def _hybrid_vocab_lines(nominals: Sequence[str], symbols: IsabelleNames) -> List[str]:
+    """``consts nom_<name> :: world`` -- one world constant per nominal (H(@)).
+
+    The constant comes from the pool every other symbol of the theory is named from, so two
+    nominals never share one (``θ`` and ``theta``) and a user symbol spelled ``nom_i`` is another
+    constant than the world of the nominal ``i``.
+    """
+    symbols.claim([(NOMINAL, name) for name in nominals])
+    return [f'consts {symbols.symbol(NOMINAL, name)} :: "world"'
+            '  \\<comment> \\<open>the world named by a hybrid nominal\\<close>'
+            for name in nominals]
 
 
 def _family_axiom_lines(usage: _FamilyUsage, systems: dict,
@@ -545,6 +543,13 @@ def _family_axiom_lines(usage: _FamilyUsage, systems: dict,
     if usage.temporal and usage.needs_next_rel:
         lines.append(f'axiomatization where Rn_in_Rt: "{_ALL}w v. Rn w v '
                      f'{_IMP} Rt w v"')
+        # The converse, Rt ⊆ Rn**: with it Rt IS the reflexive-transitive closure of Rn, which
+        # is how satisfies_modal reads Always / Eventually. Without it Rt may reach a world no
+        # path of Rn-steps leads to, and temporal induction (p ∧ G(p → Xp)) → Gp, valid for the
+        # evaluator, has a countermodel. isabelle_modal.py's t_in_nstar.
+        if temporal_closure:
+            lines.append(f'axiomatization where Rt_in_Rnstar: "{_ALL}w v. Rt w v '
+                         f'{_IMP} rtranclp Rn w v"')
     return lines
 
 
@@ -737,21 +742,6 @@ def _prop_type(arity: int) -> str:
     return "".join(f"i {_FUN} " for _ in range(arity)) + "sigma"
 
 
-def _nominal_const(name: str) -> str:
-    """The Isabelle ``world`` constant naming a hybrid nominal (``i`` -> ``nom_i``).
-
-    A plain prefix, not a full de-collision registry: nominal names are
-    already legal (lowercase) identifiers, so two distinct source names stay
-    distinct after prefixing, and ``nom_<name>`` cannot coincide with any of
-    this module's own fixed identifiers (``R``, ``Rk``, ``mall``, a bound
-    ``w``/``v``/``u``/``x``, …) or with a free individual/predicate constant
-    (a DIFFERENT Isabelle type, ``world`` rather than ``i``/``sigma``, so even
-    a same-spelled clash would be a type error caught at load time, not a
-    silent misreading).
-    """
-    return f"nom_{name}"
-
-
 def _domain_vocab_lines() -> List[str]:
     """``existsAt`` + the existsAt-guarded ``mforall``/``mexists`` (actualist modes only).
 
@@ -772,6 +762,16 @@ def _domain_vocab_lines() -> List[str]:
         f'abbreviation mexists :: "(i {_FUN} sigma) {_FUN} sigma" where',
         f'  "mexists P {_EQUIV} {_LAM}v. {_EX}x. existsAt x v {_AND} P x v"',
     ]
+
+
+def _existing(formulas: Sequence[Node], mode: str, usage: "_FamilyUsage") -> Tuple[str, ...]:
+    """The free variables a goal states to exist at the world of evaluation.
+
+    ``formulas`` are the axioms and the goal, since a free variable is one parameter of the whole
+    problem. Without an individual quantifier nothing in the problem reads the domains (and
+    ``existsAt`` is not declared), so nothing is stated.
+    """
+    return existing_parameters(free_parameter_names(formulas) if usage.has_quant else (), mode)
 
 
 def _domain_axiom_lines(mode: str) -> List[str]:
@@ -823,7 +823,7 @@ def _isa_arg(node: Node, bound_arity: Dict[str, int],
             binders.append(f"{_LAM}{token}::i.")
         return f"({' '.join(binders)} {_isa_sigma(body, bound_arity, display, mode, scope, symbols)})"
     if isinstance(node, Function):
-        head = symbols.symbol("function", node.name)
+        head = symbols.symbol(function_kind(len(node.args)), node.name)
         args = " ".join(_isa_arg(a, bound_arity, display, mode, scope, symbols) for a in node.args)
         return f"({head} {args})" if args else head
     raise UnsupportedHigherOrderNode(
@@ -889,14 +889,14 @@ def _isa_sigma(node: Node, bound_arity: Dict[str, int],
         # actualist mode; a property binder (SecondOrderQuantifier, below)
         # never is.
         if mode in _ACTUALIST_MODES:
-            binder = "mforall" if node.type == "∀" else "mexists"
+            binder = "mforall" if is_universal(node) else "mexists"
         else:
-            binder = "mall" if node.type == "∀" else "mex"
+            binder = "mall" if is_universal(node) else "mex"
         token, inner = scope.enter(VARIABLE, node.variable.name)
         body = _isa_sigma(node.formula, bound_arity, display, mode, inner, symbols)
         return f"({binder} ({_LAM}{token}::i. {body}))"
     if isinstance(node, SecondOrderQuantifier):
-        binder = "mall" if node.type == "∀" else "mex"
+        binder = "mall" if is_universal(node) else "mex"
         arity = bound_arity.get(node.predicate, node.arity)
         name = display.get(node.predicate, node.predicate)
         body = _isa_sigma(node.formula, bound_arity, display, mode, scope, symbols)
@@ -932,12 +932,12 @@ def _isa_sigma(node: Node, bound_arity: Dict[str, int],
         right = _isa_sigma(node.right, bound_arity, display, mode, scope, symbols)
         return f"(msince {left} {right})"
     if isinstance(node, Nominal):
-        return f"({_LAM}v::world. v = {_nominal_const(node.name)})"
+        return f"({_LAM}v::world. v = {symbols.symbol(NOMINAL, node.name)})"
     if isinstance(node, At):
         # The world binder is anonymous: ``body`` holds the caller's own symbols, and a binder
         # named ``v`` would capture a constant, a function or a predicate called ``v`` there.
         body = _isa_sigma(node.formula, bound_arity, display, mode, scope, symbols)
-        return f"({_LAM}_. {body} {_nominal_const(node.nominal.name)})"
+        return f"({_LAM}_. {body} {symbols.symbol(NOMINAL, node.nominal.name)})"
     if isinstance(node, Down):
         raise UnsupportedHigherOrderNode(_NO_DOWN)
     if isinstance(node, Atom):
@@ -990,21 +990,22 @@ def _signature_lines(apart: Sequence[Node], signatures, symbols: IsabelleNames) 
     Every symbol is declared under the name ``symbols`` gives it, and ``symbols`` is the one
     the formulas are rendered with. A theory has one namespace for its constants, so a
     predicate, a function, a free variable and a constant that are spelled alike are four
-    constants with four names, and none takes a name of the embedding's own vocabulary.
+    constants with four names, and none takes a name of the embedding's own vocabulary. A symbol
+    whose name is taken there is RENAMED, never left out: an undeclared name in an
+    ``axiomatization`` is a variable, and the axiom would speak about every predicate.
     """
     bound = set()
     for formula in apart:
         bound |= bound_pred_names(formula)
     predicates = [pred for pred in sorted(signatures.slots)
-                  if not (pred in bound or pred in EQUALITY_PREDICATES or pred in ORDERING
-                          or pred in ORDERING.values())]
+                  if not (pred in bound or pred in EQUALITY_PREDICATES or pred in ORDERING)]
     # Free individual symbols: a bare NAME parses to a Constant, and a variable left unbound
     # by any quantifier denotes a particular individual too. Both are individuals of type i,
     # but a free variable is a parameter and a constant a particular element: two symbols.
     individuals = individual_symbols(apart)
-    functions = sorted(function_symbols(apart).items())
+    functions = function_symbols(apart)
     symbols.claim([("predicate", pred) for pred in predicates]
-                  + [("function", name) for name, _ in functions] + individuals)
+                  + [(function_kind(arity), name) for name, arity in functions] + individuals)
 
     lines: List[str] = []
     for pred in predicates:
@@ -1026,7 +1027,7 @@ def _signature_lines(apart: Sequence[Node], signatures, symbols: IsabelleNames) 
     # Function symbols in term position.
     for name, arity in functions:
         arrow = "".join(f"i {_FUN} " for _ in range(arity))
-        lines.append(f'consts {symbols.symbol("function", name)} :: "{arrow}i"')
+        lines.append(f'consts {symbols.symbol(function_kind(arity), name)} :: "{arrow}i"')
     return lines
 
 
@@ -1180,11 +1181,9 @@ def isabelle_ho_modal_theory(name: str,
     # exactly the case a per-formula answer gets wrong.
     bound_arity = signatures.arity
     axiom_bodies = apart[:len(axioms)]
-    typed_bodies = dict(zip((g.name for g in typed_goals), apart[len(axioms):]))
     usage = _scan_family_usage(apart)
     resolved_systems = _validate_systems(usage, systems)
-    nominal_consts = sorted({_nominal_const(n.name) for f in apart for n in f.walk()
-                            if isinstance(n, Nominal)})
+    nominals = sorted({n.name for f in apart for n in f.walk() if isinstance(n, Nominal)})
 
     lines = [
         "(* Third-order modal logic in HOL: shallow (Benzmuller-style) embedding. *)",
@@ -1195,19 +1194,20 @@ def isabelle_ho_modal_theory(name: str,
         "",
         ho_modal_definitions(),
     ]
-    extra_vocab = (_family_vocab_lines(usage) + _hybrid_vocab_lines(nominal_consts))
+    extra_vocab = _family_vocab_lines(usage)
     if mode in _ACTUALIST_MODES and usage.has_quant:
         extra_vocab = _domain_vocab_lines() + extra_vocab
+    # The symbols of the formulas share one namespace with the vocabulary (R, mall, mnot, Rk,
+    # existsAt, ...): none of them may take one of those names, and none takes the name of
+    # another symbol, whatever its kind.
+    fixed = declared_names([ho_modal_definitions()] + extra_vocab)
+    symbols = IsabelleNames((fixed - declared_names(())) | ISABELLE_BUILT_IN
+                            | set(_used_ordering(apart)))
+    extra_vocab += _hybrid_vocab_lines(nominals, symbols)
     if extra_vocab:
         lines.append("")
         lines += extra_vocab
     lines.append("")
-    # The symbols of the formulas share one namespace with the vocabulary above (R, mall,
-    # mnot, Rk, existsAt, nom_i, ...): none of them may take one of those names, and none
-    # takes the name of another symbol, whatever its kind.
-    fixed = declared_names([ho_modal_definitions()] + extra_vocab)
-    symbols = IsabelleNames((fixed - declared_names(())) | ISABELLE_BUILT_IN
-                            | set(_used_ordering(apart)))
     signature = _signature_lines(apart, signatures, symbols)
     frame_lines = _frame_axiom_lines(frame)
     frame_lines += _family_axiom_lines(usage, resolved_systems, temporal_closure)
@@ -1246,13 +1246,19 @@ def isabelle_ho_modal_theory(name: str,
     if axioms:
         lines.append("")
 
+    # The formulas of the goals are taken in order, not looked up by the goal's name: two goals may
+    # have one name (Isabelle accepts that for goals that end in ``oops``).
+    goal_bodies = iter(apart[len(axioms):])
     for goal in goals:
         if goal.comment:
             lines.append(f"\\<comment> \\<open>{goal.comment}\\<close>")
         if goal.statement is not None:
             proposition = goal.statement
         else:
-            body = _isa_sigma(typed_bodies[goal.name], bound_arity, display, mode, scope, symbols)
+            goal_body = next(goal_bodies)
+            body = _isa_sigma(goal_body, bound_arity, display, mode, scope, symbols)
+            for parameter in reversed(_existing(axiom_bodies + [goal_body], mode, usage)):
+                body = f"(mimp (existsAt {symbols.symbol(FREE_VARIABLE, parameter)}) {body})"
             proposition = f"mvalid {body}"
         lines.append(f'{goal.kind} {goal.name}: "{proposition}"')
         lines.append(f"  {goal.proof}")
@@ -1438,11 +1444,6 @@ _THF_FAMILY_REL = {"epistemic": "rk", "doxastic": "rb",
 
 def _thf_agent_system_axioms(family: str, system: str) -> List[str]:
     """THF counterpart of :func:`_agent_system_axioms` -- same systems, same refusals."""
-    if system not in FRAMES:
-        raise ValueError(
-            f"to_thf_ho_modal: unknown system {system!r} for {family} "
-            f"(use one of {sorted(FRAMES)})."
-        )
     conditions = resolve_frame(system)
     unsupported = [c for c in conditions if c not in _THF_AGENT_CONDS]
     if unsupported:
@@ -1477,6 +1478,8 @@ def _thf_family_axiom_lines(usage: "_FamilyUsage", systems: dict,
     if usage.temporal and usage.needs_next_rel:
         lines.append("thf(tnext_in_t, axiom, ( ! [W: mu, V: mu] : "
                      "( ( tnext @ W @ V ) => ( t @ W @ V ) ) )).")
+        if temporal_closure:
+            lines.append(_THF_TEMPORAL_CLOSURE_AXIOM)
     return lines
 
 
@@ -1512,31 +1515,38 @@ def _thf_type(kind) -> str:
     return "( " + " > ".join(["$i"] * kind[1] + ["mu", "$o"]) + " )"
 
 
-def _thf_arg(node: Node, upper: Dict[str, str], display: Dict[str, str],
+#: The binders in scope: ``(BOUND_INDIVIDUAL | BOUND_PREDICATE, source name)`` to THF token.
+_Upper = Dict[Tuple[str, str], str]
+
+
+def _thf_arg(node: Node, upper: _Upper, display: Dict[str, str],
              depth: int, names: ThfNames, mode: str) -> str:
     """Render an argument-position node in THF — an individual or a property.
 
-    ``upper`` maps each source name bound in scope to its THF variable token;
-    a variable that is not in it is free and spelled through ``names``. A constant
-    is never looked up in ``upper``: no binder captures it, whatever its spelling.
+    ``upper`` maps each binder in scope to its THF variable token; a variable that is
+    not in it is free and spelled through ``names``. A constant is never looked up in
+    ``upper``: no binder captures it, whatever its spelling, and a predicate is looked up
+    among the bound predicates only.
     """
     if isinstance(node, (Variable, LambdaVar)):
-        return upper.get(node.name) or names.functor(FREE_VARIABLE, node.name)
+        return (upper.get((BOUND_INDIVIDUAL, node.name))
+                or names.functor(FREE_VARIABLE, node.name))
     if isinstance(node, Constant):
         return names.functor(CONSTANT, node.name)
     if isinstance(node, PredicateTerm):
-        return upper.get(node.name) or names.functor("predicate", node.name)
+        return (upper.get((BOUND_PREDICATE, node.name))
+                or names.functor("predicate", node.name))
     if isinstance(node, Lambda):
         params, body = peel_lambdas(node)
         fresh = dict(upper)
         for n in params:
-            fresh[n] = bound_token(n, "_V", fresh)
+            fresh[(BOUND_INDIVIDUAL, n)] = bound_token(n, "_V", fresh)
         world = f"W{depth}"
-        binders = ", ".join(f"{fresh[n]}: $i" for n in params)
+        binders = ", ".join(f"{fresh[(BOUND_INDIVIDUAL, n)]}: $i" for n in params)
         return (f"( ^ [{binders}, {world}: mu] : "
                 f"( {_thf(body, fresh, display, depth + 1, names, mode)} @ {world} ) )")
     if isinstance(node, Function):
-        functor = names.functor("function", node.name)
+        functor = names.functor(function_kind(len(node.args)), node.name)
         args = " @ ".join(_thf_arg(a, upper, display, depth, names, mode)
                           for a in node.args)
         return f"( {functor} @ {args} )" if node.args else functor
@@ -1586,9 +1596,12 @@ _NO_THF_DOWN = (
 )
 
 
-def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
+def _thf(node: Node, upper: _Upper, display: Dict[str, str],
          depth: int, names: ThfNames, mode: str) -> str:
     """Render ``node`` as a THF term of type ``mu > $o``.
+
+    A predicate quantifier is typed by the arity of its node, so ``node`` has been through
+    :func:`~unicode_logic_kit.hol._ho_common.with_arities`.
 
     ``depth`` numbers the world binders this rendering introduces (``W0``,
     ``W1``, …). Shadowing would be sound — each application picks up its own
@@ -1604,14 +1617,19 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
         left = _thf(node.left, upper, display, depth, names, mode)
         right = _thf(node.right, upper, display, depth, names, mode)
         return f"( {op} @ {left} @ {right} )"
+    if isinstance(node, Xor):
+        # The prelude has no macro of its own for it: ¬(φ ↔ ψ), as hol.thf_modal writes it.
+        left = _thf(node.left, upper, display, depth, names, mode)
+        right = _thf(node.right, upper, display, depth, names, mode)
+        return f"( mnot @ ( miff @ {left} @ {right} ) )"
     if isinstance(node, Box):
         return f"( mbox @ {_thf(node.formula, upper, display, depth, names, mode)} )"
     if isinstance(node, Diamond):
         return f"( mdia @ {_thf(node.formula, upper, display, depth, names, mode)} )"
     if isinstance(node, Quantifier):
         var = bound_token(node.variable.name, "_V", upper)
-        fresh = dict(upper, **{node.variable.name: var})
-        quant = "!" if node.type == "∀" else "?"
+        fresh = {**upper, (BOUND_INDIVIDUAL, node.variable.name): var}
+        quant = "!" if is_universal(node) else "?"
         world = f"W{depth}"
         body = f"( {_thf(node.formula, fresh, display, depth + 1, names, mode)} @ {world} )"
         if mode in _ACTUALIST_MODES:
@@ -1626,8 +1644,8 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
         return f"( ^ [{world}: mu] : {inner} )"
     if isinstance(node, SecondOrderQuantifier):
         var = bound_token(display.get(node.predicate, node.predicate), "_P", upper)
-        fresh = dict(upper, **{node.predicate: var})
-        quant = "!" if node.type == "∀" else "?"
+        fresh = {**upper, (BOUND_PREDICATE, node.predicate): var}
+        quant = "!" if is_universal(node) else "?"
         ptype = " > ".join(["$i"] * node.arity + ["mu", "$o"])
         world = f"W{depth}"
         return (f"( ^ [{world}: mu] : ( {quant} [{var}: {ptype}] : "
@@ -1663,10 +1681,10 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
         right = _thf(node.right, upper, display, depth, names, mode)
         return f"( msince @ {left} @ {right} )"
     if isinstance(node, Nominal):
-        return f"( ^ [W: mu] : ( W = {names.functor('nominal', node.name)} ) )"
+        return f"( ^ [W: mu] : ( W = {names.functor(NOMINAL, node.name)} ) )"
     if isinstance(node, At):
         body = _thf(node.formula, upper, display, depth, names, mode)
-        return f"( ^ [W: mu] : ( {body} @ {names.functor('nominal', node.nominal.name)} ) )"
+        return f"( ^ [W: mu] : ( {body} @ {names.functor(NOMINAL, node.nominal.name)} ) )"
     if isinstance(node, Down):
         raise UnsupportedHigherOrderNode(_NO_THF_DOWN)
     if isinstance(node, Atom):
@@ -1680,7 +1698,8 @@ def _thf(node: Node, upper: Dict[str, str], display: Dict[str, str],
         elif node.predicate in ORDERING:
             name = ORDERING[node.predicate]
         else:
-            name = upper.get(node.predicate) or names.functor("predicate", node.predicate)
+            name = (upper.get((BOUND_PREDICATE, node.predicate))
+                    or names.functor("predicate", node.predicate))
         if not node.args:
             return name
         args = " @ ".join(_thf_arg(a, upper, display, depth, names, mode)
@@ -1727,6 +1746,7 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
     formulas = _rigid_identity([fact for _, fact in facts] + relativised, "to_thf_ho_modal")
     apart, display = rename_apart(formulas)
     signatures = analyse_signatures(apart)
+    apart = [with_arities(f, signatures.arity) for f in apart]
     bound = set()
     for f in apart:
         bound |= bound_pred_names(f)
@@ -1755,8 +1775,8 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
     for symbol in sorted({ORDERING[p] for f in apart for p in atom_predicates(f)
                           if p in ORDERING}):
         lines.append(f"thf({symbol}_type, type, ( {symbol} : $i > $i > mu > $o )).")
-    for name, arity in sorted(function_symbols(apart).items()):
-        functor = names.functor("function", name)
+    for name, arity in function_symbols(apart):
+        functor = names.functor(function_kind(arity), name)
         ftype = " > ".join(["$i"] * (arity + 1))
         lines.append(f"thf({functor}_type, type, ( {functor} : {ftype} )).")
     # Hybrid nominals: one `mu`-typed constant per distinct nominal NAME across
@@ -1766,7 +1786,7 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
     nominal_names = sorted({n.name for f in apart for n in f.walk()
                             if isinstance(n, Nominal)})
     for name in nominal_names:
-        functor = names.functor("nominal", name)
+        functor = names.functor(NOMINAL, name)
         lines.append(f"thf({functor}_type, type, ( {functor} : mu )).")
 
     for condition in resolve_frame(frame):
@@ -1789,6 +1809,8 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
         lines.append(f"thf({names.unit(axiom.name)}, axiom, ( mvalid @ "
                      f"{_thf(renamed, {}, display, 0, names, mode)} )).")
     goal = names.unit("goal")
-    lines.append(f"thf({goal}, conjecture, "
-                 f"( mvalid @ {_thf(apart[-1], {}, display, 0, names, mode)} )).")
+    body = _thf(apart[-1], {}, display, 0, names, mode)
+    for parameter in reversed(_existing(apart, mode, usage)):
+        body = f"( mimp @ ( existsat @ {names.functor(FREE_VARIABLE, parameter)} ) @ {body} )"
+    lines.append(f"thf({goal}, conjecture, ( mvalid @ {body} )).")
     return "\n".join(lines) + "\n"

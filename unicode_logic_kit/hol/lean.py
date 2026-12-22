@@ -72,7 +72,15 @@ relativisation with no sort facts at all.
 ``feq`` / ``fneq`` (not Lean's own ``=``), matching the toolkit-wide HOL
 convention (:mod:`~unicode_logic_kit.hol.classical`, ``qml.to_thf_modal``). Pass
 ``native_equality=True`` to emit Lean's own built-in, congruence-free ``=`` /
-``≠`` instead — genuine identity at ``Ind``, so no axioms are needed for it.
+``≠`` instead — genuine identity at ``Ind``, so no axioms are needed for it. The
+witnesses of a counting quantifier (``∃≥2 x``) are kept apart by Lean's ``≠`` either way:
+that they are two is what the quantifier says.
+
+**Names.** The declarations stand in ``namespace UFK``. At the root they would stand next to
+those of Lean's own library, where ``measure``, ``id`` or ``flip`` is already declared. A name
+that is a word of Lean's syntax (``example``, ``export``, ``repeat``) gets a numbered variant
+(``example_2``); the words are read off Lean's sources
+(:mod:`~unicode_logic_kit.hol._lean_words`).
 
 **Propositional modal-K.** :func:`to_lean_modal_k` is a Benzmüller-style
 shallow embedding, faithful to
@@ -134,12 +142,17 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
-from ..fol._msfl_nodes import _reduce_nl_nodes, key_text
+from ..fol._atom_keys import AtomKeys
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
 from ..fol._truth_constants import truth_value
+from ..semantics._modal_reject import reject_equality_in
+from ._build_output import timeout_output
+from ._ho_common import is_universal
+from ._lean_words import LEAN_WORDS
+from ._names import NamePool
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function, Measure,
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
@@ -147,7 +160,8 @@ from ..fol.nodes import (
 )
 from .classical import (
     _signature, _sanitize, _SymbolResolver, _VarResolver, _free_variables,
-    _CAT_PRED, _CAT_FUNC, _CAT_CONST, _is_native_eq, _FORALL,
+    _CAT_PRED, _CAT_FUNC, _CAT_CONST, _is_native_eq, _is_equal_sign, _FORALL,
+    _counts, _reduce_counting, _writes_equality,
     _scope, _msfol_split, _refuse_open_assertion,
 )
 
@@ -164,89 +178,31 @@ __all__ = [
 # Lean 4 identifier safety: reserved words + this module's own scaffold names
 # ===========================================================================
 
-# Lean 4 keywords / predeclared core identifiers a sanitised source-symbol
-# name (e.g. a natural-language predicate literally called "in" or "at")
-# could otherwise collide with. Not claimed to be exhaustive of every Lean
-# parser token, but covers every keyword class (binders, declarations, macro/
-# syntax machinery, control flow, placeholders) plus the handful of lowercase
-# core names (`true`/`false`/...) most likely to appear in a translated
-# natural-language formula.
-_LEAN_RESERVED = frozenset({
-    "fun", "let", "in", "do", "at", "with", "where", "from", "have", "show",
-    "suffices", "calc", "this", "match", "if", "then", "else", "by",
-    "forall", "exists", "nomatch", "rec", "generalizing", "deriving",
-    "def", "theorem", "lemma", "axiom", "opaque", "constant", "abbrev",
-    "instance", "class", "structure", "inductive", "mutual", "partial",
-    "unsafe", "noncomputable", "private", "protected", "scoped", "local",
-    "variable", "variables", "universe", "universes", "namespace", "section",
-    "end", "open", "import", "extends", "attribute",
-    "macro", "macro_rules", "syntax", "elab", "elab_rules", "notation",
-    "infix", "infixl", "infixr", "prefix", "postfix",
-    "set_option", "run_cmd",
-    "sorry", "admit", "native_decide", "stop",
-    "for", "while", "return", "try", "catch", "finally", "break", "continue",
-    "mut",
-    "true", "false", "and", "or", "not", "iff", "eq", "ne",
-})
+# Every name of an emitted file comes from one pool (hol._names.NamePool), which starts with the
+# words of Lean's syntax (:data:`~unicode_logic_kit.hol._lean_words.LEAN_WORDS`, read off Lean's
+# sources: no name at all in Lean) and the scaffold names below. The declarations of Lean's own
+# library need no list: the file declares its symbols inside the namespace :data:`_NAMESPACE`, so a
+# function ``measure`` or a predicate ``id`` is ``UFK.measure`` / ``UFK.id``, and inside a namespace
+# its own names come first.
+#
+# The words added here are legal names. They stay free because a proof written under the theorem
+# names them: ``this``, Lean's Boolean and propositional vocabulary, and the words that Mathlib
+# makes part of the syntax.
+_LEAN_RESERVED = LEAN_WORDS | {
+    "this", "true", "false", "and", "or", "not", "iff", "eq", "ne", "lemma", "admit", "stop",
+    "constant", "variables", "universes", "native_decide",
+}
 
+#: The namespace of the declarations of an emitted file.
+_NAMESPACE = "UFK"
 
-class _LeanNames:
-    """Wrap an already-de-collided identifier (from :class:`_SymbolResolver`,
-    :class:`_VarResolver`, or a locally synthesised name) into one that ALSO
-    avoids Lean 4 reserved words and this emission's own scaffold identifiers
-    (``Ind`` / ``World`` / ``R`` / ``goal`` / ...), while staying globally
-    injective: two distinct LOGICAL symbols never map to the same output.
-
-    Memoisation is keyed on an explicit, caller-supplied ``key`` that
-    identifies the *logical* symbol requesting a name — e.g. ``(category,
-    raw_name, arity)`` for a predicate/function/constant (the same key
-    :class:`_SymbolResolver` itself uses), ``("var", raw_name)`` for a bound
-    variable, or ``("atom", atom_key)`` / ``("world", depth)`` for the modal
-    encoding — NEVER the candidate string itself. This distinguishes "the
-    same logical symbol requested twice" (which must be idempotent: the
-    second request returns the identifier already assigned) from "two
-    DIFFERENT logical symbols whose independently-sanitised candidate
-    strings just happen to coincide" (which must still be de-collided against
-    each other). Caching on the candidate string alone cannot tell these
-    apart — a predicate resolved by :class:`_SymbolResolver` and a bound
-    variable resolved by the entirely separate :class:`_VarResolver` (or the
-    ``w{n}`` Kripke-world counter in :func:`to_lean_modal_k`) run their OWN
-    de-collision within their own namespace, so they can and do produce the
-    identical candidate string for two distinct symbols (e.g. a predicate
-    named ``Foo`` and a bound variable also named ``Foo`` both sanitise to
-    ``"foo"``; an atom literally named ``w1`` and the Kripke-world binder at
-    depth 1 both produce ``"w1"``) — exactly the scenario this class exists
-    to rule out.
-
-    One instance is threaded through a whole emission (declarations first,
-    then the formula body), so a synthesised bound-variable name is checked
-    against every symbol identifier already declared, not just against other
-    bound-variable names — Lean itself tolerates a local binder shadowing a
-    top-level ``axiom`` (verified by hand: it elaborates, just silently reads
-    the wrong one inside the shadowed scope, or in the modal case fails to
-    elaborate at all because the shadowed ``axiom``'s function type is gone),
-    so keying only by logical identity, never by the rendered string, is what
-    keeps that from being a silent semantic bug.
-    """
-
-    def __init__(self, reserved=frozenset()):
-        self._used = set(_LEAN_RESERVED) | set(reserved)
-        self._map: Dict[object, str] = {}
-
-    def safe(self, key: object, ident: str) -> str:
-        """Return the unique Lean identifier for the logical symbol ``key``.
-
-        ``ident`` is that symbol's already-sanitised candidate string (from
-        the appropriate resolver). The SAME ``key`` always returns the SAME
-        identifier (idempotent); a DIFFERENT ``key`` whose ``ident`` collides
-        with one already assigned is de-collided via :func:`dedupe` instead
-        of silently reusing it.
-        """
-        if key in self._map:
-            return self._map[key]
-        cand = dedupe(ident, self._used)
-        self._map[key] = cand
-        return cand
+#: The comment and the command that open it. It stays open to the end of the file, so a text a
+#: caller appends still names ``goal`` and the symbols as they are written here.
+_NAMESPACE_LINES = [
+    "-- The names below live in a namespace of their own: none meets a name of Lean's library.",
+    f"namespace {_NAMESPACE}",
+    "",
+]
 
 
 # ===========================================================================
@@ -255,45 +211,40 @@ class _LeanNames:
 
 _LEAN_BINOP = {And: "∧", Or: "∨", Implies: "→", Iff: "↔"}
 
-_FOL_RESERVED = frozenset({"Ind", "Ind_nonempty", "goal"})
+_FOL_RESERVED = _LEAN_RESERVED | {"Ind", "Ind_nonempty", "goal"}
 
 
-def _lean_term(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
-               names: "_LeanNames") -> str:
+def _lean_term(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver") -> str:
     """Render an individual (``Ind``) term in Lean prefix-application syntax."""
     if isinstance(node, Variable):
-        return names.safe(("var", node.name), vars_.token(node.name))
+        return vars_.token(node.name)
     if isinstance(node, Constant):
-        return names.safe((_CAT_CONST, node.name, 0), syms.name(_CAT_CONST, node.name, 0))
-    if isinstance(node, Number):
-        raw = prefixed_numeral_name(node.value)     # one constant per VALUE: 1 and 1.0 are ``n1``
-        return names.safe((_CAT_CONST, raw, 0), syms.name(_CAT_CONST, raw, 0))
+        return syms.name(_CAT_CONST, node.name, 0)
+    if isinstance(node, Number):        # one constant per VALUE: 1 and 1.0 are ``n1``
+        return syms.name(_CAT_CONST, prefixed_numeral_name(node.value), 0)
     if isinstance(node, Function):
-        key = (_CAT_FUNC, node.name, len(node.args))
-        head = names.safe(key, syms.name(_CAT_FUNC, node.name, len(node.args)))
-        args = [_lean_term(a, syms, vars_, names) for a in node.args]
-        return "(" + " ".join([head] + args) + ")"
+        head = syms.name(_CAT_FUNC, node.name, len(node.args))
+        return "(" + " ".join([head] + [_lean_term(a, syms, vars_) for a in node.args]) + ")"
     if isinstance(node, Measure):
-        key = (_CAT_FUNC, "measure", 2)
-        head = names.safe(key, syms.name(_CAT_FUNC, "measure", 2))
-        return ("(" + " ".join([head, _lean_term(node.entity, syms, vars_, names),
-                                _lean_term(node.dimension, syms, vars_, names)]) + ")")
+        head = syms.name(_CAT_FUNC, "measure", 2)
+        return ("(" + " ".join([head, _lean_term(node.entity, syms, vars_),
+                                _lean_term(node.dimension, syms, vars_)]) + ")")
     raise NotImplementedError(
         f"to_lean_fol: unsupported term {type(node).__name__} (classical FOL terms only)."
     )
 
 
 def _lean_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
-                  names: "_LeanNames", native_equality: bool = False) -> str:
+                  native_equality: bool = False) -> str:
     """Render a classical FOL formula as a Lean ``Prop`` term.
 
     Connectives use Lean 4's own Unicode notation (``¬ ∧ ∨ → ↔``, all part of
     core, no import needed); quantifiers bind ``Ind`` variables (``∀ x : Ind,
     …`` / ``∃ x : Ind, …``); atoms apply their declared predicate by plain
-    juxtaposition. Every predicate / function / constant / variable name is
-    routed through the resolvers AND :class:`_LeanNames`, so distinct source
-    symbols stay distinct and none collides with a Lean keyword or this
-    emission's own scaffold names. Anything outside the classical fragment
+    juxtaposition. Every predicate / function / constant / variable name comes from
+    the resolvers, which share one pool: a bound variable never has the name of a
+    declared symbol (its binder would hide it) and nothing has the name of a Lean
+    keyword or of this emission's own scaffold. Anything outside the classical fragment
     (modal, second-order, many-valued, substructural, lambda) raises
     ``NotImplementedError``.
 
@@ -302,21 +253,19 @@ def _lean_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
     functor — genuine, axiom-free Lean identity.
     """
     def f(n):
-        return _lean_formula(n, syms, vars_, names, native_equality)
+        return _lean_formula(n, syms, vars_, native_equality)
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "True" if truth_value(node) else "False"
         if _is_native_eq(node.predicate, len(node.args), native_equality):
-            op = "=" if node.predicate == "=" else "≠"
-            left = _lean_term(node.args[0], syms, vars_, names)
-            right = _lean_term(node.args[1], syms, vars_, names)
+            op = "=" if _is_equal_sign(node.predicate) else "≠"
+            left = _lean_term(node.args[0], syms, vars_)
+            right = _lean_term(node.args[1], syms, vars_)
             return f"({left} {op} {right})"
-        key = (_CAT_PRED, node.predicate, len(node.args))
-        head = names.safe(key, syms.name(_CAT_PRED, node.predicate, len(node.args)))
+        head = syms.name(_CAT_PRED, node.predicate, len(node.args))
         if not node.args:
             return head
-        return "(" + " ".join([head] + [_lean_term(a, syms, vars_, names)
-                                        for a in node.args]) + ")"
+        return "(" + " ".join([head] + [_lean_term(a, syms, vars_) for a in node.args]) + ")"
     if isinstance(node, Not):
         return f"(¬ {f(node.formula)})"
     if type(node) in _LEAN_BINOP:
@@ -325,8 +274,8 @@ def _lean_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
     if isinstance(node, Xor):
         return f"(¬ ({f(node.left)} ↔ {f(node.right)}))"
     if isinstance(node, Quantifier):
-        x = names.safe(("var", node.variable.name), vars_.token(node.variable.name))
-        binder = "∀" if node.type in (_FORALL, "forall") else "∃"
+        x = vars_.token(node.variable.name)
+        binder = "∀" if is_universal(node) else "∃"
         return f"({binder} {x} : Ind, {f(node.formula)})"
     raise NotImplementedError(
         f"to_lean_fol: {type(node).__name__} is outside the classical FOL fragment "
@@ -337,15 +286,14 @@ def _lean_formula(node: Node, syms: "_SymbolResolver", vars_: "_VarResolver",
     )
 
 
-def _lean_signature_decls(formula: Node, syms: "_SymbolResolver", names: "_LeanNames",
+def _lean_signature_decls(formula: Node, syms: "_SymbolResolver",
                           native_equality: bool = False) -> List[str]:
     """``axiom`` declarations for every predicate / function / constant.
 
     Individuals live in the single uninterpreted, explicitly-``Nonempty`` type
     ``Ind``; a k-ary predicate has type ``Ind → … → Prop`` and a k-ary
-    function ``Ind → … → Ind``. Each declaration uses the resolver-assigned,
-    then :class:`_LeanNames`-wrapped identifier, so no two declarations share
-    a name and every name matches its usages. A binary ``=``/``≠`` skips its
+    function ``Ind → … → Ind``. Each declaration uses the resolver-assigned
+    identifier, so no two declarations share a name and every name matches its usages. A binary ``=``/``≠`` skips its
     declaration when ``native_equality=True`` — Lean's own polymorphic ``=``
     needs no ``axiom``.
     """
@@ -354,18 +302,15 @@ def _lean_signature_decls(formula: Node, syms: "_SymbolResolver", names: "_LeanN
     for name, arity in sorted(preds):
         if _is_native_eq(name, arity, native_equality):
             continue
-        key = (_CAT_PRED, name, arity)
-        ident = names.safe(key, syms.name(_CAT_PRED, name, arity))
+        ident = syms.name(_CAT_PRED, name, arity)
         typ = " → ".join(["Ind"] * arity + ["Prop"]) if arity else "Prop"
         decls.append(f"axiom {ident} : {typ}")
     for name, arity in sorted(funcs):
-        key = (_CAT_FUNC, name, arity)
-        ident = names.safe(key, syms.name(_CAT_FUNC, name, arity))
+        ident = syms.name(_CAT_FUNC, name, arity)
         typ = " → ".join(["Ind"] * (arity + 1))
         decls.append(f"axiom {ident} : {typ}")
     for name in sorted(consts):
-        key = (_CAT_CONST, name, 0)
-        ident = names.safe(key, syms.name(_CAT_CONST, name, 0))
+        ident = syms.name(_CAT_CONST, name, 0)
         decls.append(f"axiom {ident} : Ind")
     return decls
 
@@ -433,15 +378,14 @@ def _lean_problem(formula: Node, conjecture: bool, native_equality: bool, proof:
     formulas, _ = numerals_as_constants([formula, *background], where=where,
                                         spell=prefixed_numeral_name)
     formula, background = formulas[0], formulas[1:]
-    formula = _reduce_nl_nodes(formula)   # Contrast -> And, Count -> witnesses
+    formula = _reduce_counting(formula)   # Contrast -> And, Count -> witnesses
     _refuse_open_assertion(formula, conjecture, where)
     closed = formula
     for name in reversed(_free_variables(formula)):
         closed = Quantifier(_FORALL, Variable(name), closed)
     scope = _scope(closed, background)
-    syms = _SymbolResolver(scope, native_equality=native_equality)
-    vars_ = _VarResolver(_sanitize)
-    names = _LeanNames(_FOL_RESERVED)
+    syms = _SymbolResolver(scope, native_equality=native_equality, reserved=_FOL_RESERVED)
+    vars_ = _VarResolver(_sanitize, used=syms.taken)
 
     lines = [
         "-- Classical FOL embedded into Lean 4 core (no Mathlib) over an",
@@ -449,12 +393,13 @@ def _lean_problem(formula: Node, conjecture: bool, native_equality: bool, proof:
         "-- uninterpreted predicates/functions/constants declared as `axiom`s.",
     ]
     preds, _, _ = _signature(scope)
-    if any(_is_native_eq(n, a, native_equality) for n, a in preds):
+    if native_equality and _writes_equality(preds):
         lines.append("-- '=' / '≠' are Lean's own built-in identity (no axioms needed).")
     else:
         lines.append("-- '=' / '≠' are the uninterpreted predicates feq / fneq, NOT Lean's `=`.")
-    lines += [
-        "",
+        if _counts(preds):
+            lines.append("-- The witnesses of a counting quantifier are kept apart by Lean's `=`.")
+    lines += _NAMESPACE_LINES + [
         "axiom Ind : Type",
         "axiom Ind_nonempty : Nonempty Ind",
         "instance : Nonempty Ind := Ind_nonempty",
@@ -462,11 +407,11 @@ def _lean_problem(formula: Node, conjecture: bool, native_equality: bool, proof:
         "open Classical",
         "",
     ]
-    decls = _lean_signature_decls(scope, syms, names, native_equality=native_equality)
+    decls = _lean_signature_decls(scope, syms, native_equality=native_equality)
     if decls:
         lines += decls
         lines.append("")
-    body = _lean_formula(closed, syms, vars_, names, native_equality=native_equality)
+    body = _lean_formula(closed, syms, vars_, native_equality=native_equality)
     facts = []
     nonempty = member = 0
     for fact in background:
@@ -474,8 +419,8 @@ def _lean_problem(formula: Node, conjecture: bool, native_equality: bool, proof:
             label, nonempty = f"sort_nonempty_{nonempty}", nonempty + 1
         else:
             label, member = f"sort_member_{member}", member + 1
-        facts.append((names.safe(("sort_fact", label), label),
-                      _lean_formula(fact, syms, vars_, names, native_equality=native_equality)))
+        facts.append((dedupe(label, syms.taken),
+                      _lean_formula(fact, syms, vars_, native_equality=native_equality)))
     if conjecture:
         hypotheses = "".join(f" ({label} : {text})" for label, text in facts)
         lines.append(f"theorem goal{hypotheses} : {body} := by")
@@ -525,7 +470,13 @@ def to_lean_msfol(formula: Node, conjecture: bool = True, include_sort_facts: bo
 
 _MODAL_K_ALLOWED = (Atom, Not, And, Or, Xor, Implies, Iff, Box, Diamond)
 _MODAL_GROUND_TERM = (Constant, Number, Function)
-_MODAL_RESERVED = frozenset({"World", "World_nonempty", "R", "goal"})
+_MODAL_RESERVED = _LEAN_RESERVED | {"World", "World_nonempty", "R", "goal"}
+
+#: Why an identity atom is refused: the wording of the refusal every propositional route gives
+#: (:func:`~unicode_logic_kit.semantics._modal_reject.reject_equality`).
+_EQUALITY_ROUTE = "the propositional modal-K embedding"
+_EQUALITY_ATOM_READING = ("a ground atom is a letter, a valuation axiom named by its text, and no "
+                          "term is interpreted")
 
 
 def _reject_non_propositional_modal(formula: Node) -> None:
@@ -535,7 +486,8 @@ def _reject_non_propositional_modal(formula: Node) -> None:
     ``Quantifier``), an agent-indexed modality (``Knows``/``Believes``/…), or
     a deontic/temporal operator is rejected — the same node-type gate
     :func:`~unicode_logic_kit.hol.isabelle_runner._is_alethic_propositional`
-    uses for the analogous Isabelle-side check.
+    uses for the analogous Isabelle-side check. An identity atom is refused by name: read as
+    letters, ``a = b`` and ``a ≠ b`` would have nothing to do with each other.
     """
     for n in formula.walk():
         if isinstance(n, _MODAL_K_ALLOWED) or isinstance(n, _MODAL_GROUND_TERM):
@@ -546,33 +498,21 @@ def _reject_non_propositional_modal(formula: Node) -> None:
             "GROUND atoms only -- no quantifiers, free variables, agent-indexed "
             "modalities Knows/Believes, or deontic/temporal operators)."
         )
+    reject_equality_in(formula, "to_lean_modal_k", _EQUALITY_ROUTE,
+                       atom_reading=_EQUALITY_ATOM_READING)
 
 
-class _ModalAtomNames:
-    """Map each DISTINCT ground atom (by its rendered Unicode key,
-    ``key_text(atom)`` — the text with every constant written by its bare name, the same
-    key :func:`~unicode_logic_kit.semantics.kripke.satisfies_modal` uses) to a
-    unique Lean identifier stem, exactly the way :class:`_SymbolResolver`
-    de-collides FOL symbols: keyed on the ORIGINAL atom key, not the
-    sanitised string, so two semantically distinct atoms that happen to
-    sanitise to the same stem (``_sanitize`` is not injective — see its
-    docstring) still get distinct identifiers instead of silently colliding.
+def _modal_letter(names: NamePool, atom_key: str) -> str:
+    """The ``World → Prop`` constant of the ground atom whose key is ``atom_key``.
+
+    The pool is keyed by the key of the atom and not by the sanitised word, so two atoms that
+    sanitise alike keep two constants.
     """
-
-    def __init__(self):
-        self._used: set = set()
-        self._map: Dict[str, str] = {}
-
-    def ident(self, atom_key: str) -> str:
-        if atom_key in self._map:
-            return self._map[atom_key]
-        cand = dedupe(_sanitize(atom_key), self._used)
-        self._map[atom_key] = cand
-        return cand
+    return names.name(("atom", atom_key), _sanitize(atom_key))
 
 
 def _lean_modal_body(node: Node, world: str, counter: List[int],
-                     names: "_LeanNames", atoms: "_ModalAtomNames") -> str:
+                     names: NamePool, keys: AtomKeys) -> str:
     """Render ``node``'s Kripke truth condition at the Lean world-variable ``world``.
 
     ``Box``/``Diamond`` allocate a FRESH bound-world name from ``counter``
@@ -584,31 +524,29 @@ def _lean_modal_body(node: Node, world: str, counter: List[int],
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "True" if truth_value(node) else "False"
-        atom_key = key_text(node)
-        ident = names.safe(("atom", atom_key), atoms.ident(atom_key))
-        return f"({ident} {world})"
+        return f"({_modal_letter(names, keys.key(node))} {world})"
     if isinstance(node, Not):
-        return f"(¬ {_lean_modal_body(node.formula, world, counter, names, atoms)})"
+        return f"(¬ {_lean_modal_body(node.formula, world, counter, names, keys)})"
     if type(node) in _LEAN_BINOP:
         op = _LEAN_BINOP[type(node)]
-        left = _lean_modal_body(node.left, world, counter, names, atoms)
-        right = _lean_modal_body(node.right, world, counter, names, atoms)
+        left = _lean_modal_body(node.left, world, counter, names, keys)
+        right = _lean_modal_body(node.right, world, counter, names, keys)
         return f"({left} {op} {right})"
     if isinstance(node, Xor):
-        left = _lean_modal_body(node.left, world, counter, names, atoms)
-        right = _lean_modal_body(node.right, world, counter, names, atoms)
+        left = _lean_modal_body(node.left, world, counter, names, keys)
+        right = _lean_modal_body(node.right, world, counter, names, keys)
         return f"(¬ ({left} ↔ {right}))"
     if isinstance(node, Box):
         depth = counter[0]
         counter[0] += 1
-        v = names.safe(("world", depth), f"w{depth}")
-        inner = _lean_modal_body(node.formula, v, counter, names, atoms)
+        v = names.name(("world", depth), f"w{depth}")
+        inner = _lean_modal_body(node.formula, v, counter, names, keys)
         return f"(∀ {v} : World, R {world} {v} → {inner})"
     if isinstance(node, Diamond):
         depth = counter[0]
         counter[0] += 1
-        v = names.safe(("world", depth), f"w{depth}")
-        inner = _lean_modal_body(node.formula, v, counter, names, atoms)
+        v = names.name(("world", depth), f"w{depth}")
+        inner = _lean_modal_body(node.formula, v, counter, names, keys)
         return f"(∃ {v} : World, R {world} {v} ∧ {inner})"
     raise NotImplementedError(
         f"to_lean_modal_k: unsupported node {type(node).__name__} "
@@ -637,7 +575,8 @@ def to_lean_modal_k(formula: Node, conjecture: bool = True, proof: str = "sorry"
     the two-way validation of this encoding against
     :func:`~unicode_logic_kit.semantics.kripke.satisfies_modal`). A numeral inside an atom is
     the constant of its value (``P(1)`` and ``P(1.0)`` are one letter); a constant spelled
-    like it (``n1`` next to the number ``1``) is refused by name.
+    like it (``n1`` next to the number ``1``) is refused by name, and so are an identity atom
+    (``=`` / ``≠``, which no letter can read) and two different atoms with one text.
 
     This function only emits the file; it does not run Lean — see
     :func:`check_theory` / :func:`lean_decide_modal_k` for the optional live tier.
@@ -648,17 +587,11 @@ def to_lean_modal_k(formula: Node, conjecture: bool = True, proof: str = "sorry"
     # as the constant of its value gives them one text (and refuses a constant spelled like it).
     [formula], _ = numerals_as_constants([formula], where="to_lean_modal_k",
                                          spell=prefixed_numeral_name)
-    names = _LeanNames(_MODAL_RESERVED)
-    atoms = _ModalAtomNames()
-
-    seen: List[str] = []
-    seen_set = set()
-    for n in formula.walk():
-        if isinstance(n, Atom) and truth_value(n) is None:
-            key = key_text(n)
-            if key not in seen_set:
-                seen_set.add(key)
-                seen.append(key)
+    names = NamePool(_MODAL_RESERVED)
+    # Two different atoms that print alike (``P(f(a))`` with a function and with the constant named
+    # ``f(a)``) would be one letter, and ``P(f(a)) → P('f(a)')`` a tautology: refused by name.
+    keys = AtomKeys("to_lean_modal_k", "refuse")
+    letters = [_modal_letter(names, key) for key in keys.letters([formula])]
 
     lines = [
         "-- Propositional modal K embedded into Lean 4 core (no Mathlib): a shallow",
@@ -667,7 +600,7 @@ def to_lean_modal_k(formula: Node, conjecture: bool = True, proof: str = "sorry"
         "-- propositional fragment, over frame K (R is UNCONSTRAINED -- no frame",
         "-- conditions). World is EXPLICITLY NONEMPTY, same reasoning as `Ind` in",
         "-- the classical FOL export (see hol.lean's module docstring).",
-        "",
+    ] + _NAMESPACE_LINES + [
         "axiom World : Type",
         "axiom World_nonempty : Nonempty World",
         "instance : Nonempty World := World_nonempty",
@@ -677,15 +610,13 @@ def to_lean_modal_k(formula: Node, conjecture: bool = True, proof: str = "sorry"
         "axiom R : World → World → Prop",
         "",
     ]
-    decls = [f"axiom {names.safe(('atom', key), atoms.ident(key))} : World → Prop"
-            for key in seen]
-    if decls:
-        lines += decls
+    if letters:
+        lines += [f"axiom {letter} : World → Prop" for letter in letters]
         lines.append("")
 
     counter = [1]
-    w0 = names.safe(("world", 0), "w0")
-    body = _lean_modal_body(formula, w0, counter, names, atoms)
+    w0 = names.name(("world", 0), "w0")
+    body = _lean_modal_body(formula, w0, counter, names, keys)
     if conjecture:
         lines.append(f"theorem goal : ∀ {w0} : World, {body} := by")
         lines.extend(f"  {pl}" for pl in proof.split("\n"))
@@ -873,10 +804,7 @@ def check_theory(lean_source: str, theory_name: str, *,
             code = proc.returncode
             output = (proc.stdout or "") + (proc.stderr or "")
         except subprocess.TimeoutExpired as e:
-            out = (e.stdout or "") + (e.stderr or "")
-            if isinstance(out, bytes):
-                out = out.decode("utf-8", "replace")
-            code, output = 124, out + f"\n[runner] wall-clock timeout after {timeout}s\n"
+            code, output = 124, timeout_output(e, timeout)
         elapsed = time.perf_counter() - t0
         return LeanBuildResult(
             ok=(code == 0), exit_code=code, output=output, theory_name=theory_name,

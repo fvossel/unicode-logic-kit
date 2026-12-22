@@ -347,7 +347,7 @@ SHAPES = [
     ("Alice", "alice", "Alice", "alice"),                   # upper-case first: a THF constant is a lower word
     ("John Doe", "john_Doe", "john_Doe", "john_Doe"),       # a space
     ("G-910", "g_910", "g_910", "g_910"),                   # punctuation
-    ("C++", "c__", "c__", "c__"),
+    ("C++", "c__", "c", "c"),                               # Isabelle refuses an underscore at the end
     ("it's", "it_s", "it's", "it_s"),                       # an apostrophe: an Isabelle identifier has one
     ("2008SummerOlympics", "p2008SummerOlympics", "p2008SummerOlympics", "p2008SummerOlympics"),   # digit-led
     ("1", "p1", "p1", "p1"),                                # numeral-shaped
