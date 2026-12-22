@@ -19,9 +19,8 @@ node is freshly built.  ``eliminate_lambdas`` produces a node ready for
 
 from dataclasses import fields, is_dataclass
 
-from . import _hybrid_nodes, _modal_nodes
 from ._hybrid_nodes import Nominal
-from ._msfl_nodes import _name_world_children
+from ._msfl_nodes import _is_modal, _name_worlds
 from .nodes import (
     Node,
     Variable, Constant, Number, Function,
@@ -153,12 +152,6 @@ def _individual_as_formula(kind: str, text: str) -> str:
             "human)")
 
 
-def _is_modal(node: Node) -> bool:
-    """Whether ``node`` has an operator of the modal or hybrid languages."""
-    return any(type(n).__module__ in (_modal_nodes.__name__, _hybrid_nodes.__name__)
-               for n in node.walk())
-
-
 # ---------------------------------------------------------------------------
 # Lambda elimination
 # ---------------------------------------------------------------------------
@@ -215,6 +208,11 @@ def beta_reduce_step(node: Node) -> tuple:
         When reduced is False the node is already in beta-normal form and is
         returned unchanged (the same object).  The input is never mutated.
     """
+    stepped, reduced = _step(node)
+    return (_name_worlds(stepped) if reduced and _is_modal(node) else stepped), reduced
+
+
+def _step(node: Node) -> tuple:
     if isinstance(node, Application) and isinstance(node.func, Lambda):
         # The application itself is a redex, so it is the outermost one: it goes before any
         # redex inside the λ or the argument. Only this order reaches a normal form
@@ -227,11 +225,11 @@ def beta_reduce_step(node: Node) -> tuple:
         nonlocal done
         if done:
             return child
-        child, done = beta_reduce_step(child)
+        child, done = _step(child)
         return child
 
     rebuilt = node.map_children(visit)      # the children from left to right
-    return (_name_world_children(rebuilt), True) if done else (node, False)
+    return (rebuilt, True) if done else (node, False)
 
 
 # ---------------------------------------------------------------------------

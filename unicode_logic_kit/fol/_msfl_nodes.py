@@ -1172,12 +1172,14 @@ _NO_FORMULA_FIELDS = frozenset({"variable", "param", "agent", "group", "nominal"
                                 "func", "arg", "body"})
 
 
+def _is_modal(node: Node) -> bool:
+    """Whether ``node`` has an operator or a nominal of the modal and hybrid languages."""
+    from . import _hybrid_nodes, _modal_nodes
+    modules = (_modal_nodes.__name__, _hybrid_nodes.__name__)
+    return any(type(part).__module__ in modules for part in node.walk())
+
+
 def _name_worlds(node: Node) -> Node:
-    """:func:`_name_world_children` for ``node`` and everything under it."""
-    return _name_world_children(node).map_children(_name_worlds)
-
-
-def _name_world_children(node: Node) -> Node:
     """Read a variable or constant that stands where a formula has to as the nominal of its name.
 
     ``λi. ◇i`` binds the nominal ``i``. Its argument is parsed as a term, because the text does not
@@ -1190,7 +1192,7 @@ def _name_world_children(node: Node) -> Node:
             child = getattr(node, field.name)
             if field.name not in _NO_FORMULA_FIELDS and isinstance(child, (Variable, Constant)):
                 node = replace(node, **{field.name: Nominal(child.name)})
-    return node
+    return node.map_children(_name_worlds)
 
 
 def substitute(term: Node, target, replacement: Node) -> Node:
@@ -1239,10 +1241,7 @@ def _beta_reduce(node: Node, steps: list) -> Node:
     # Structural (an Application without a redex at its head, Lambda, Quantifier,
     # SortedQuantifier, Atom, Function, Not, and the binary connectives): reduce inside
     # every child. Bound-variable fields are leaves, so they pass through unchanged.
-    before = steps[0]
-    reduced = node.map_children(lambda c: _beta_reduce(c, steps))
-    # A child that was a redex may have become a bare name: ``□((λi. i)(j))`` is ``□j``.
-    return reduced if steps[0] == before else _name_world_children(reduced)
+    return node.map_children(lambda c: _beta_reduce(c, steps))
 
 
 def beta_reduce(node: Node) -> Node:
@@ -1258,7 +1257,9 @@ def beta_reduce(node: Node) -> Node:
     """
     steps = [0]
     try:
-        return _beta_reduce(node, steps)
+        reduced = _beta_reduce(node, steps)
+        # A redex in the place of a formula may have become a bare name: ``□((λi. i)(j))`` is ``□j``.
+        return _name_worlds(reduced) if steps[0] and _is_modal(node) else reduced
     except RecursionError:
         if not steps[0]:
             raise           # nothing was contracted: the formula itself is nested that deep

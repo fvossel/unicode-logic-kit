@@ -135,7 +135,7 @@ def test_the_reduct_does_not_depend_on_the_spelling_of_a_bound_predicate():
     (MODAL, "(λi. ◇i)(j)", "◇j"),
     (MODAL, "(λi. (i ∧ P(i)))(home)", "home ∧ P(home)"),
     (MODAL, "◇((λi. i)(j))", "◇j"),             # the redex itself stands where a formula has to
-    (MODAL, "P ∧ ((λi. i)(j))", "P ∧ j"),
+    (MODAL, "□P ∧ ((λi. i)(j))", "□P ∧ j"),
 ])
 def test_beta_replaces_every_occurrence_of_the_parameter(parser, redex, reduct):
     result = beta_reduce(parser.parse(redex))
