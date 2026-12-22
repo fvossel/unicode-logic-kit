@@ -334,7 +334,9 @@ class HetsClient:
     of the module docstring), or a JSON body that fails to parse all raise
     ``RuntimeError`` carrying an excerpt of the offending body, so a failure
     is always visible in the traceback rather than degrading to an empty
-    result the caller might mistake for "no goals found".
+    result the caller might mistake for "no goals found". So does every failure of the
+    transport: no server, a connection that is reset, and a server that sends no answer
+    within ``timeout`` seconds, at whatever point of the exchange it happens.
     """
 
     def __init__(self, base_url: str, *, timeout: float = 30.0):
@@ -351,6 +353,29 @@ class HetsClient:
 
     def _request(self, method: str, path: str, *, data: Optional[bytes] = None,
                  content_type: Optional[str] = None) -> str:
+        """One HTTP exchange, and the one place where a failure of it becomes the
+        ``RuntimeError`` this class documents."""
+        try:
+            body = self._exchange(method, path, data, content_type)
+        except TimeoutError as exc:
+            raise RuntimeError(f"hets: {method} {path} failed: no answer within "
+                               f"{self.timeout:g} s ({exc})") from exc
+        except OSError as exc:
+            # urllib wraps an OSError in its URLError (an OSError itself) only while it
+            # SENDS; while the answer is awaited and read the error arrives as it is.
+            raise RuntimeError(f"hets: {method} {path} failed: "
+                               f"{getattr(exc, 'reason', None) or repr(exc)}") from exc
+        except http.client.HTTPException as exc:
+            # e.g. http.client.InvalidURL for control characters that slipped past
+            # encoding, or IncompleteRead: no OSError, so it needs its own clause.
+            raise RuntimeError(
+                f"hets: {method} {path} failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        self._check_error_body(method, path, body)
+        return body
+
+    def _exchange(self, method: str, path: str, data: Optional[bytes],
+                  content_type: Optional[str]) -> str:
         url = self.base_url + path
         headers = {"Content-Type": content_type} if content_type else {}
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -389,17 +414,6 @@ class HetsClient:
                         body=body,
                     ) from exc
             raise generic from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"hets: {method} {path} failed: {exc.reason}") from exc
-        except http.client.HTTPException as exc:
-            # e.g. http.client.InvalidURL for control characters that
-            # slipped past encoding — a sibling of URLError, not a subclass,
-            # so it needs its own clause to honour the RuntimeError contract
-            # (review-confirmed leak).
-            raise RuntimeError(
-                f"hets: {method} {path} failed: {type(exc).__name__}: {exc}"
-            ) from exc
-        self._check_error_body(method, path, body)
         return body
 
     @staticmethod
