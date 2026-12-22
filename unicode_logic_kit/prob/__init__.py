@@ -37,9 +37,9 @@ fragment is an error, never a quiet best-effort guess.
 
 Both are PROPOSITIONAL / FINITE-DOMAIN in scope: :mod:`nilsson` evaluates over
 the ``2^n`` truth-value assignments to a formula's distinct atoms (no
-quantifiers at all); :mod:`distribution` grounds over the finite constants
-occurring in the program and goal (no function symbols, no infinite Herbrand
-universe). Both document the resulting exponential blow-up honestly and
+quantifiers, no identity at all); :mod:`distribution` grounds over the finite set
+of constants and numerals occurring in the program and goal, over which an identity
+is decided (no function symbols, no infinite Herbrand universe). Both document the resulting exponential blow-up honestly and
 expose an explicit, overridable brake on it (``max_atoms`` /
 ``max_choice_facts``) rather than hiding a silent cutoff.
 """

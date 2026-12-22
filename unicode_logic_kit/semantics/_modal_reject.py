@@ -15,11 +15,18 @@ there, and silently treating identity as one is the kind of approximation this
 kit refuses. The propositional modal tableau (:mod:`..atp.modal_tableau`) and the
 intuitionistic GMT embedding (:mod:`..hol.intuitionistic`) share it; the message
 is parameterised by the route it speaks for.
+
+An atom that holds a **cardinality term** (``|{x : P(x)}| ≥ 2``) is out of scope for
+the same routes: its truth is fixed by the formula inside it and by the domain it
+counts over, so it is no letter of its own (``|{x : P(x)}| ≥ 0`` holds everywhere,
+and ``|{x : P(x)}| ≥ 2`` and ``|{y : P(y)}| ≥ 2`` are one statement with two texts).
+:func:`reject_cardinality` is the refusal, and the whole-tree scan
+:func:`reject_equality_in` makes both.
 """
 
-from typing import NoReturn, TypeGuard
+from typing import NoReturn, Type, TypeGuard
 
-from ..fol.nodes import Atom, Node
+from ..fol.nodes import Atom, Cardinality, Node, SortedCardinality
 from ..fol._msfl_nodes import (
     LukNegation, WeakConjunction, WeakDisjunction,
     StrongConjunction, StrongDisjunction,
@@ -95,7 +102,8 @@ def is_equality_atom(node: Node) -> TypeGuard[Atom]:
 def reject_equality(node: Node, caller: str, route: str = _KRIPKE_ROUTE, *,
                     atom_reading: str = _KRIPKE_ATOM_READING,
                     consequence: str = _KRIPKE_CONSEQUENCE,
-                    instead: str = _QML_POINTER) -> None:
+                    instead: str = _QML_POINTER,
+                    error: Type[Exception] = NotImplementedError) -> None:
     """Refuse, by name, ``node`` if it is an equality / disequality atom.
 
     Same shape as :func:`reject_fuzzy` / :func:`reject_lambda` (a
@@ -119,12 +127,13 @@ def reject_equality(node: Node, caller: str, route: str = _KRIPKE_ROUTE, *,
     ``atom_reading`` because the two are not the same claim: a propositional route
     reads an atom by its rendered key AND therefore gets 'a = a' false, while a
     route refusing identity at a PROPERTY type would not get that wrong — it has
-    no single right answer to give.
+    no single right answer to give. ``error`` is the exception class, for a route
+    whose callers already handle another one for the input it refuses.
     """
     if not is_equality_atom(node):
         return
     kind = "equality" if node.predicate == "=" else "disequality"
-    raise NotImplementedError(
+    raise error(
         f"{caller}: the {kind} atom {node.to_unicode_str()!r} "
         f"({node.predicate!r}) is refused by name — equality is not "
         f"interpreted by {route}. It has no term "
@@ -133,11 +142,48 @@ def reject_equality(node: Node, caller: str, route: str = _KRIPKE_ROUTE, *,
     )
 
 
+def holds_cardinality(node: Node) -> TypeGuard[Atom]:
+    """True iff ``node`` is an atom with a cardinality term (sorted or not) in an argument.
+
+    A cardinality inside a compound term (``f(|{x : P(x)}|)``) counts too: wherever it
+    stands, the atom's truth depends on the formula inside it.
+    """
+    return isinstance(node, Atom) and any(
+        isinstance(term, (Cardinality, SortedCardinality))
+        for argument in node.args for term in argument.walk())
+
+
+def reject_cardinality(node: Node, caller: str, route: str = _KRIPKE_ROUTE, *,
+                       error: Type[Exception] = NotImplementedError) -> None:
+    """Refuse, by name, ``node`` if it is an atom that holds a cardinality term.
+
+    Check-and-raise like :func:`reject_equality`, and for the same reason: a route that
+    names an atom by its text would read ``|{x : P(x)}| ≥ 2`` as a letter unrelated to
+    ``P``, to ``|{y : P(y)}| ≥ 2`` and to ``|{x : P(x)}| ≥ 1``.
+    """
+    if not holds_cardinality(node):
+        return
+    raise error(
+        f"{caller}: the atom {node.to_unicode_str()!r} is refused by name — it holds a "
+        f"cardinality term, which counts the individuals that satisfy a formula, and "
+        f"cardinality is not interpreted by {route}. Read as a letter of its own it would "
+        f"be unrelated to the atoms it counts, and the answer wrong, e.g. "
+        f"'|{{x : P(x)}}| ≥ 0' false. Evaluate it where there is a domain to count over: "
+        f"semantics.tarski.satisfies in a structure, semantics.kripke.satisfies_modal in a "
+        f"Kripke model with a domain."
+    )
+
+
 def reject_equality_in(formula: Node, caller: str, route: str = _KRIPKE_ROUTE, *,
                        atom_reading: str = _KRIPKE_ATOM_READING,
                        consequence: str = _KRIPKE_CONSEQUENCE,
-                       instead: str = _QML_POINTER) -> None:
-    """:func:`reject_equality` on every node of ``formula`` (whole-tree scan).
+                       instead: str = _QML_POINTER,
+                       error: Type[Exception] = NotImplementedError) -> None:
+    """:func:`reject_equality` and :func:`reject_cardinality` on every node of ``formula``.
+
+    The whole-tree scan of a route that names an atom by its text: the atoms whose truth is
+    fixed by something other than a valuation (identity, and a comparison of the size of a
+    set) are refused by name, every other atom is a letter.
 
     ``Node.walk`` is generic over the node's fields, so the scan reaches into
     every operator's sub-formula — the body of a modality, both sides of a
@@ -145,5 +191,6 @@ def reject_equality_in(formula: Node, caller: str, route: str = _KRIPKE_ROUTE, *
     and agent terms — without this module naming any of them.
     """
     for node in formula.walk():
+        reject_cardinality(node, caller, route, error=error)
         reject_equality(node, caller, route, atom_reading=atom_reading,
-                        consequence=consequence, instead=instead)
+                        consequence=consequence, instead=instead, error=error)
