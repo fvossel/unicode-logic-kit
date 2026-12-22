@@ -15,7 +15,8 @@ module factors out the two pieces that were duplicated across those exporters:
 
 from typing import Callable
 
-from .nodes import Atom, Constant, Number, Function, Node
+from ._fol_nodes import constant_symbol_name
+from .nodes import Atom, Number, Function, Node
 from ._numeral_symbols import prefixed_numeral_name
 from ._truth_constants import truth_value
 
@@ -36,7 +37,8 @@ class SymbolNames:
     ``alias`` is the set/mapping of names that should claim their natural sanitised form
     first (e.g. ``=`` → ``feq``), so a user symbol that sanitises to the same stem is
     pushed off it rather than the other way round. Predicates are keyed by
-    ``(name, arity)`` so a predicate used at two arities yields two distinct symbols.
+    ``(name, arity)`` so a predicate used at two arities yields two distinct symbols. A function
+    of no arguments is the constant of its name and has that constant's functor.
 
     ``reserved`` pre-claims the target's OWN fixed identifiers (built-in functors,
     relation names, defined operators), so a user symbol that sanitises onto one of
@@ -53,8 +55,8 @@ class SymbolNames:
                 if truth_value(n) is not None:
                     continue    # `$true` / `$false` are written as the target's own constants
                 preds.add((n.predicate, len(n.args)))
-            elif isinstance(n, Constant):
-                consts.add(n.name)
+            elif (constant := constant_symbol_name(n)) is not None:
+                consts.add(constant)
             elif isinstance(n, Number):
                 # one constant per VALUE (``1`` and ``1.0`` are ``n1``); a writer that must also
                 # refuse a constant spelled ``n1`` rewrites its numerals first
@@ -78,4 +80,6 @@ class SymbolNames:
         return self.const[name]
 
     def function(self, node) -> str:
+        if not node.args:
+            return self.const[node.name]
         return self.func[(node.name, len(node.args))]

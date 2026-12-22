@@ -18,18 +18,18 @@
 275	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 282	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 289	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
-321	NamingError	SYNTAX_ERROR: Unexpected character '∧' at position 65 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
-327	NamingError	SYNTAX_ERROR: Unexpected character '∧' at position 65 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+321	NamingError	SYNTAX_ERROR: Unexpected character '∧' at position 65 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
+327	NamingError	SYNTAX_ERROR: Unexpected character '∧' at position 65 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 392	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 399	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 406	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 497	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 505	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 513	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
-549	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+549	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 550	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
-555	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
-561	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+555	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
+561	NamingError	SYNTAX_ERROR: Unexpected character '⊕' at position 58 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 565	NamingError	SYNTAX_ERROR: Unexpected character '⟷' at position 33 after closing parenthesis ')'
 599	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis
 610	ParsingError	SYNTAX_ERROR: Incomplete formula - the input ended unexpectedly. Expected: closing parenthesis

@@ -408,12 +408,13 @@ class TestMixingErrors:
         msg = self._error_str(MSFLParser(), "P(x) ∧ Q(y) ⊕ R(z)")
         assert "exclusive or" in msg
 
-    def test_msfol_mixing_hint_no_exclusive_or(self):
+    def test_msfol_mixing_hint_names_the_group_of_the_mode(self):
         p = MSFLParser(many_sorted=True)
-        # In MSFOL mode, ⊕ isn't even in the grammar, but ∧/∨ mixing is the error
-        msg = self._error_str(p, "P(x) ∧ Q(y) ∨ R(z)")
-        assert "exclusive or" not in msg
-        assert "mix" in msg or "conjunction" in msg
+        # ⊕ is a connective of the sorted mode as well, on the level of ∧ and ∨.
+        assert p.parse("P ⊕ Q") == MSFLParser().parse("P ⊕ Q")
+        for text in ("P(x) ∧ Q(y) ∨ R(z)", "P(x) ∧ Q(y) ⊕ R(z)"):
+            msg = self._error_str(p, text)
+            assert "Cannot mix" in msg and "exclusive or" in msg
 
     def test_msfol_mixing_hint_text(self):
         p = MSFLParser(many_sorted=True)
@@ -462,8 +463,8 @@ class TestMixingErrors:
 
     def test_bare_atom_mixing_hint_is_mode_aware_like_the_applied_case(self):
         msg = self._error_str(MSFLParser(many_sorted=True), "A ∧ B ∨ C")
-        assert "exclusive or" not in msg          # ⊕ is not in MSFOL's group
-        assert "conjunction" in msg and "disjunction" in msg
+        assert "strong" not in msg                # the ⊗ and ⊕ of the fuzzy modes
+        assert "conjunction" in msg and "disjunction" in msg and "exclusive or" in msg
 
     def test_a_genuine_naming_error_still_names_the_pattern(self):
         """The narrowing is confined to same-level connectives: a character

@@ -180,7 +180,8 @@ import re
 from pathlib import Path
 from typing import FrozenSet, Iterator, List, Sequence, Tuple, Union
 
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, NameTable, _register_dataset_info, string_list
+from ...fol._identifiers import is_bare_constant, is_predicate_name
 from ...fol.nodes import Node, Atom, Not, And, Implies, Quantifier, Variable, Constant
 from ...atp.protocol import PROVED
 
@@ -229,10 +230,9 @@ def _example_from_record(record: dict, line_no: int,
 
     meta = {k: v for k, v in record.items()
             if k not in ("id", "context", "question", "answer")}
-    if meta.get("options") is not None:
-        meta["options"] = tuple(meta["options"])
-    if meta.get("raw_logic_programs") is not None:
-        meta["raw_logic_programs"] = tuple(meta["raw_logic_programs"])
+    for key in ("options", "raw_logic_programs"):
+        if meta.get(key) is not None:
+            meta[key] = string_list(meta, key, f"prontoqa: line {line_no}")
     meta["line_no"] = line_no
 
     return DatasetExample(
@@ -279,6 +279,7 @@ def load_prontoqa(path: Union[str, Path], *,
             silently-skipped row (matches
             :func:`~unicode_logic_kit.eval.datasets.folio.load_folio` /
             :func:`~unicode_logic_kit.eval.datasets.malls.load_malls`).
+        ValueError: ``options`` or ``raw_logic_programs`` is not a list of strings.
     """
     import json                       # local: mirrors folio.py/malls.py's own style
 
@@ -300,15 +301,9 @@ _FORALL = "∀"                    # matches unicode_logic_kit.fol.modal_transla
 
 # A DSL atom: PredicateName(arg, True|False) -- arg is either a bare entity
 # name (Facts:/Query:) or a "$x"-style variable placeholder (Rules:).
-_ATOM_RE = re.compile(
-    r'^(?P<pred>[A-Za-z_][A-Za-z0-9_]*)\(\s*(?P<arg>[^,()]+?)\s*,\s*(?P<val>True|False)\s*\)$'
+_LITERAL_RE = re.compile(
+    r'(?P<pred>[A-Za-z_][A-Za-z0-9_]*)\(\s*(?P<arg>[^,()]+?)\s*,\s*(?P<val>True|False)\s*\)'
 )
-
-# The kit's own grammar (unicode_logic_kit/fol/grammars/terminals.lark), used here only
-# to decide whether a DSL name is ALREADY a legal kit token or needs the documented
-# fallback: PREDICATE = [A-Z][a-zA-Z0-9]*; a bare NAME constant = lowercase, >=2 letters.
-_LEGAL_PREDICATE_RE = re.compile(r'^[A-Z][a-zA-Z0-9]*$')
-_LEGAL_CONSTANT_RE = re.compile(r'^[a-z][a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*$')
 
 _SECTION_MARKERS = ("Facts:", "Rules:", "Query:")
 
@@ -317,32 +312,46 @@ def _alnum(s: str) -> str:
     return "".join(ch for ch in s if ch.isalnum())
 
 
-def _sanitize_predicate(name: str) -> str:
-    """DSL predicate names are already legal kit PREDICATE tokens
-    (``[A-Z][a-zA-Z0-9]*``) in every row this adapter was verified against --
-    this is a defensive fallback (force-capitalise, strip non-alnum) for
-    anything that is not, never exercised by the shipped fixture."""
-    if _LEGAL_PREDICATE_RE.match(name):
-        return name
+def _spell_predicate(name: str) -> str:
+    """A DSL predicate name that is no legal kit PREDICATE token, made one: capitalised, and
+    without the characters a token cannot hold. Never needed in the rows this adapter was verified
+    against, which spell every predicate legally."""
     base = _alnum(name) or "P"
     if not base[0].isalpha():
         base = "P" + base
     return base[0].upper() + base[1:]
 
 
-def _sanitize_constant(name: str) -> str:
-    """Lowercase the DSL's bare entity name into the kit's plain multi-letter
-    NAME constant token: ``'Max' -> 'max'`` -- the convention this adapter
-    follows throughout (see module docstring), verified to succeed for every
+def _spell_constant(name: str) -> str:
+    """The DSL's bare entity name as a kit constant: ``'Max' -> 'max'``, the convention this
+    adapter follows throughout (see module docstring), verified to succeed for every
     entity name in the rows this adapter was built against (Max, Stella,
     Wren, Alex, Fae, Sam, Sally, Rex, Polly, ...). Falls back to the kit's
     explicit ``c_``-prefixed CONSTANT form for anything that would not
-    lowercase into a legal >=2-letter NAME (e.g. a single-letter entity
+    lowercase into a legal bare constant (e.g. a single-letter entity
     name) -- never exercised by the shipped fixture."""
-    lowered = name[:1].lower() + name[1:] if name else name
-    if _LEGAL_CONSTANT_RE.match(lowered):
-        return lowered
-    return "c_" + (_alnum(name) or "0")
+    lowered = name[:1].lower() + name[1:]
+    return lowered if is_bare_constant(lowered) else "c_" + (_alnum(name) or "0")
+
+
+class _Names:
+    """The predicates and entities of ONE program, each with a kit name of its own.
+
+    The program keeps names apart by their spelling (``Wumpus`` and ``wumpus`` are two predicates,
+    and a rule about the one says nothing about the other: see the module docstring on what
+    the LLM-written programs get wrong), so the kit names have to differ too. A name that is
+    legal in the kit keeps its spelling; one that has to be respelled gets a number where its new
+    spelling is another name's.
+    """
+
+    def __init__(self, program: str) -> None:
+        literals = list(_LITERAL_RE.finditer(program))
+        table = NameTable("parse_logic_program")
+        self.predicate = table.spell_apart(
+            "predicate", (m.group("pred") for m in literals), is_predicate_name, _spell_predicate)
+        self.constant = table.spell_apart(
+            "constant", (m.group("arg").strip() for m in literals if "$" not in m.group("arg")),
+            is_bare_constant, _spell_constant)
 
 
 def _nonblank_lines(text: str) -> List[str]:
@@ -373,7 +382,7 @@ def _split_sections(program: str) -> Tuple[str, str, str]:
     return sections[1], sections[2], remainder
 
 
-def _parse_ground_literal(line: str) -> Tuple[Node, bool]:
+def _parse_ground_literal(line: str, names: _Names) -> Tuple[Node, bool]:
     """Parse one ``Facts:``/``Query:`` line: ``Predicate(Entity, True|False)``.
 
     Returns ``(node, polarity)`` where ``node`` is ``Atom(...)`` (polarity
@@ -381,7 +390,7 @@ def _parse_ground_literal(line: str) -> Tuple[Node, bool]:
     parsed boolean, returned separately for callers that want it without
     re-inspecting the node (see :func:`parse_logic_program`).
     """
-    m = _ATOM_RE.match(line)
+    m = _LITERAL_RE.fullmatch(line)
     if not m:
         raise ValueError(f"parse_logic_program: cannot parse fact/query line: {line!r}")
     arg = m.group("arg").strip()
@@ -390,8 +399,7 @@ def _parse_ground_literal(line: str) -> Tuple[Node, bool]:
             f"parse_logic_program: expected a ground constant in a Facts:/"
             f"Query: line, found a Rules:-style variable placeholder {arg!r}: "
             f"{line!r}")
-    predicate = _sanitize_predicate(m.group("pred"))
-    atom = Atom(predicate, (Constant(_sanitize_constant(arg)),))
+    atom = Atom(names.predicate[m.group("pred")], (Constant(names.constant[arg]),))
     polarity = m.group("val") == "True"
     return (atom if polarity else Not(atom)), polarity
 
@@ -399,12 +407,12 @@ def _parse_ground_literal(line: str) -> Tuple[Node, bool]:
 _RULE_VARIABLE = Variable("x")
 
 
-def _parse_rule_literal(chunk: str) -> Node:
+def _parse_rule_literal(chunk: str, names: _Names) -> Node:
     """Parse one ``&&``-conjunct of a ``Rules:`` line's premise/conclusion:
     ``Predicate($x, True|False)``. Only ``$x`` is a verified placeholder for
     ProntoQA (see module docstring); any other name raises rather than
     silently mis-binding it to the wrong (or a fresh) variable."""
-    m = _ATOM_RE.match(chunk.strip())
+    m = _LITERAL_RE.fullmatch(chunk.strip())
     if not m:
         raise ValueError(f"parse_logic_program: cannot parse rule literal: {chunk!r}")
     arg = m.group("arg").strip()
@@ -413,8 +421,7 @@ def _parse_rule_literal(chunk: str) -> Node:
             f"parse_logic_program: unsupported rule variable {arg!r} -- every "
             f"renma/ProntoQA rule verified while building this adapter used "
             f"only '$x' as its single bound variable: {chunk!r}")
-    predicate = _sanitize_predicate(m.group("pred"))
-    atom = Atom(predicate, (_RULE_VARIABLE,))
+    atom = Atom(names.predicate[m.group("pred")], (_RULE_VARIABLE,))
     return atom if m.group("val") == "True" else Not(atom)
 
 
@@ -425,7 +432,7 @@ def _conjoin(nodes: Sequence[Node]) -> Node:
     return result
 
 
-def _parse_rule(line: str) -> Node:
+def _parse_rule(line: str, names: _Names) -> Node:
     """``Pred1($x, V1) [&& Pred2($x, V2) ...] >>> Pred3($x, V3) [&& ...]``
     becomes ``∀x ( premise-conjunction(x) → conclusion-conjunction(x) )``.
     ``&&`` on either side is supported per the shared Logic-LM DSL grammar
@@ -435,8 +442,8 @@ def _parse_rule(line: str) -> Node:
     if ">>>" not in line:
         raise ValueError(f"parse_logic_program: rule line has no '>>>': {line!r}")
     premise_text, conclusion_text = line.split(">>>", 1)
-    premises = [_parse_rule_literal(c) for c in premise_text.split("&&")]
-    conclusions = [_parse_rule_literal(c) for c in conclusion_text.split("&&")]
+    premises = [_parse_rule_literal(c, names) for c in premise_text.split("&&")]
+    conclusions = [_parse_rule_literal(c, names) for c in conclusion_text.split("&&")]
     body = Implies(_conjoin(premises), _conjoin(conclusions))
     return Quantifier(_FORALL, _RULE_VARIABLE, body)
 
@@ -478,18 +485,21 @@ def parse_logic_program(program: str) -> Tuple[List[Node], Node, bool]:
     predicates are used verbatim (already legal kit ``PREDICATE`` tokens in
     every verified row); entity names are lowercased into the kit's bare
     ``NAME`` constant token (``"Max"`` -> ``"max"``); the DSL's ``$x`` becomes
-    the kit variable ``x``.
+    the kit variable ``x``. Two names of the program never become one: where the
+    new spelling of a name is another name of the program (``wumpus`` next to
+    ``Wumpus``), it gets a number (``Wumpus2``).
     """
     facts_text, rules_text, query_text = _split_sections(program)
-    facts = [_parse_ground_literal(line)[0] for line in _nonblank_lines(facts_text)]
-    rules = [_parse_rule(line) for line in _nonblank_lines(rules_text)]
+    names = _Names(program)
+    facts = [_parse_ground_literal(line, names)[0] for line in _nonblank_lines(facts_text)]
+    rules = [_parse_rule(line, names) for line in _nonblank_lines(rules_text)]
 
     query_lines = _nonblank_lines(query_text)
     if len(query_lines) != 1:
         raise ValueError(
             f"parse_logic_program: expected exactly one Query: line, got "
             f"{len(query_lines)}: {query_lines!r}")
-    query, query_polarity = _parse_ground_literal(query_lines[0])
+    query, query_polarity = _parse_ground_literal(query_lines[0], names)
 
     return facts + rules, query, query_polarity
 

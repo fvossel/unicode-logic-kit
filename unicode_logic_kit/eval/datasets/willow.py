@@ -67,13 +67,13 @@ whatever parsed, ``unicode_logic_kit.api.check``:
      ``nltk.sem.logic``'s (and most textbooks') convention of ``∧`` binding
      tighter than ``∨``.
   2. (remaining few) A predicate identifier that does not start with an
-     uppercase ASCII letter, which this kit's ``fol`` grammar requires
-     (predicate names match ``[A-Z][a-zA-Z0-9]*``; a lower-initial identifier
+     uppercase letter, which this kit's ``fol`` grammar requires
+     (a lower-initial identifier
      is parsed as a TERM, not a predicate, so e.g. row 1554's
      ``"∀x (Device(x) → (Android(x) ∨ iOS(x)))"`` fails because ``iOS`` starts
-     with a lowercase letter, and row 15071's ``"...∃y (Café(y) ∧ ...)"``
-     fails because ``é`` is outside the grammar's ASCII letter class for
-     predicate names.
+     with a lowercase letter). Row 15071's ``"...∃y (Café(y) ∧ ...)"`` was
+     counted here too: the grammar of that measurement had only ASCII letters in
+     a predicate name; today's reads it.
 
 * 1 / 2100 (0.05%) PARSES but fails ``check()``: row 15947,
   ``"∃x (Chef(x) ∧ ∃y (Cook(y) ∧ ∀z (Meal(z) ∧ CookedBy(z, y) → Cook(x, z))))"``
@@ -128,11 +128,12 @@ from typing import Dict, FrozenSet, Iterator, Optional, Tuple, Union
 from lark import Lark, Transformer
 from lark.exceptions import LarkError, VisitError
 
+from ...fol._identifiers import is_bare_constant, is_predicate_name, is_variable_name
 from ...fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Variable, Constant, Function, free_variables,
 )
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, NameTable, _register_dataset_info, not_first_order
 
 __all__ = ["load_willow", "repair_willow_formula"]
 
@@ -179,14 +180,18 @@ _register_dataset_info(
 #      own pipeline accepted. (∨-vs-⊕ mixing without parens never occurred
 #      in the measured sample; the relative order chosen here is documented,
 #      not observed.)
-#   2. Predicate identifiers outside the kit's ``[A-Z][a-zA-Z0-9]*`` class
-#      (``iOS``, ``Café``). The converter renames minimally: NFKD
-#      transliteration for non-ASCII letters (``Café`` → ``Cafe``), then the
-#      first letter upcased (``iOS`` → ``IOS``) — injectively per namespace,
-#      with the mapping recorded in ``meta``.
+#   2. Identifiers the kit's grammar reads as something else in their place: a
+#      predicate that starts lower-case (``iOS``), a constant that starts
+#      upper-case (``John``, which the first-order mode refuses and the
+#      third-order one reads as a predicate). What is legal is asked of the
+#      grammar itself (``fol._identifiers``), so ``Café`` and ``new_york`` stay as
+#      they are. The converter renames minimally: the case of the first letter
+#      (``iOS`` → ``IOS``, ``John`` → ``john``), and an NFKD transliteration where
+#      that is not enough — injectively per namespace, with the mapping
+#      recorded in ``meta``.
 #
 # The loader (``convert_fol=True``, the default) first tries ``api.parse_any``
-# — a formula the kit already accepts stays byte-for-byte verbatim — and only
+# — a formula the kit already reads as first-order stays byte-for-byte verbatim — and only
 # a formula the kit refuses goes through this repair grammar; whatever fails
 # BOTH keeps its verbatim string plus a recorded ``fol_conversion_error``
 # (e.g. a genuinely malformed formula), never a crash or a silent drop.
@@ -214,11 +219,6 @@ IDENT: /[^\W\d]\w*/
 %ignore WS
 """
 
-_KIT_PREDICATE_RE = re.compile(r"[A-Z][a-zA-Z0-9]*\Z")
-_KIT_CONSTANT_RE = re.compile(r"[a-z][a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*\Z")
-_KIT_VARIABLE_RE = re.compile(r"[a-z][0-9]*\Z")
-
-
 def _ascii_fold(name: str) -> str:
     """NFKD-transliterate ``name`` to its ASCII-alnum core (``Café``→``Cafe``).
 
@@ -236,56 +236,49 @@ def _ascii_fold(name: str) -> str:
 
 
 class _WillowNameConverter:
-    """Minimal, injective renaming into kit conventions (see dialect block)."""
+    """Minimal, injective renaming into kit conventions (see dialect block).
+
+    A name the kit's grammar reads in its place is kept, and it takes its spelling, so that no
+    other name of the formula is renamed to it.
+    """
 
     def __init__(self) -> None:
-        self.pred_map: Dict[str, str] = {}
-        self.term_map: Dict[str, str] = {}
-        self._final: Dict[str, Dict[str, str]] = {"predicate": {}, "term": {}}
-
-    def _claim(self, namespace: str, source: str, target: str) -> str:
-        owner = self._final[namespace].setdefault(target, source)
-        if owner != source:
-            raise ValueError(
-                f"willow: {namespace} names {owner!r} and {source!r} would "
-                f"both end up as {target!r} — the renaming must stay "
-                "injective, so this formula cannot be repaired.")
-        return target
+        self._names = NameTable("willow")
 
     def predicate(self, name: str) -> str:
-        if _KIT_PREDICATE_RE.match(name):
-            return self._claim("predicate", name, name)
-        folded = _ascii_fold(name)
-        target = folded[0].upper() + folded[1:]
-        if not _KIT_PREDICATE_RE.match(target):
+        if is_predicate_name(name):
+            return self._names.claim("predicate", name, name)
+        target = name[0].upper() + name[1:]
+        if not is_predicate_name(target):
+            folded = _ascii_fold(name)
+            target = folded[0].upper() + folded[1:]
+        if not is_predicate_name(target):
             raise ValueError(
                 f"willow: predicate {name!r} does not repair to a legal kit "
                 f"predicate (got {target!r}).")
-        self._claim("predicate", name, target)
-        self.pred_map[name] = target
-        return target
+        return self._names.claim("predicate", name, target)
 
     def term_name(self, name: str) -> str:
         """A constant or function name (both live in the kit's NAME space)."""
-        if _KIT_CONSTANT_RE.match(name) or _KIT_VARIABLE_RE.match(name):
-            return name
-        folded = _ascii_fold(name)
-        target = folded[0].lower() + folded[1:]
-        if _KIT_VARIABLE_RE.match(target):
+        if is_bare_constant(name) or is_variable_name(name):
+            return self._names.claim("term", name, name)
+        target = name[0].lower() + name[1:]
+        if not (is_bare_constant(target) or is_variable_name(target)):
+            folded = _ascii_fold(name)
+            target = folded[0].lower() + folded[1:]
+        if is_variable_name(target):
             raise ValueError(
                 f"willow: term name {name!r} would repair to {target!r}, "
                 "which the kit lexes as a VARIABLE — refusing the silent "
                 "semantics change.")
-        if not _KIT_CONSTANT_RE.match(target):
+        if not is_bare_constant(target):
             raise ValueError(
                 f"willow: term name {name!r} does not repair to a legal kit "
                 f"constant (got {target!r}).")
-        self._claim("term", name, target)
-        self.term_map[name] = target
-        return target
+        return self._names.claim("term", name, target)
 
     def mapping(self) -> Dict[str, Dict[str, str]]:
-        return {"predicates": dict(self.pred_map), "terms": dict(self.term_map)}
+        return {"predicates": self._names.changed("predicate"), "terms": self._names.changed("term")}
 
 
 class _WillowTransformer(Transformer):
@@ -297,7 +290,7 @@ class _WillowTransformer(Transformer):
 
     def term_ident(self, children) -> Node:
         name = str(children[0])
-        if _KIT_VARIABLE_RE.match(name):
+        if is_variable_name(name):
             return Variable(name)
         return Constant(self._conv.term_name(name))
 
@@ -314,10 +307,10 @@ class _WillowTransformer(Transformer):
 
     def _binder(self, token) -> Variable:
         name = str(token)
-        if not _KIT_VARIABLE_RE.match(name):
+        if not is_variable_name(name):
             raise ValueError(
                 f"willow: quantified variable {name!r} is not a kit variable "
-                "token ([a-z][0-9]*) — refusing to rename a BOUND name.")
+                "token (one letter, then digits) — refusing to rename a BOUND name.")
         return Variable(name)
 
     def forall(self, children) -> Node:
@@ -401,7 +394,10 @@ def _example_from_record(record: dict, line_no: int,
     if convert_fol and fol is not None:
         from ... import api        # lazy: same cost/cycle rationale as _base
 
-        if not api.parse_any(fol).ok:
+        parsed = api.parse_any(fol)
+        # The gold is first-order. ``Likes(x, John)`` parses as a third-order formula about
+        # a predicate John, so what was read counts, not that something was.
+        if parsed.formula is None or not_first_order(parsed.formula) is not None:
             try:
                 node, mapping = repair_willow_formula(fol)
             except (LarkError, ValueError) as exc:
@@ -443,8 +439,8 @@ def load_willow(path: Union[str, Path], *,
             yielded example with a matching id gets ``known_bad=True``.
             Defaults to an empty set.
         convert_fol: with the default ``True``, a formula the kit's own
-            grammar already accepts stays byte-for-byte verbatim, and ONLY a
-            kit-refused formula goes through the repair dialect grammar
+            grammar already reads as first-order stays byte-for-byte
+            verbatim, and ONLY another one goes through the repair dialect grammar
             (NLTK-precedence reading of unparenthesised ∧/∨/⊕ mixes, minimal
             injective renaming of out-of-class identifiers — see the dialect
             comment block); a repaired example records the verbatim original

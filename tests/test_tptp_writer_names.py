@@ -336,7 +336,8 @@ def test_tf0_and_tfa_refuse_a_measure_node_by_name():
 
 def all_node_classes() -> List[type]:
     """Every node class of the PACKAGE (a test module may define node classes of its own
-    that render, which is not what the tables below classify)."""
+    that render, which is not what the tables below classify). A private class is a mark
+    the parser sets on a constant and takes off again before it returns the formula."""
     gc.collect()
     seen, stack = set(), [Node]
     while stack:
@@ -344,7 +345,8 @@ def all_node_classes() -> List[type]:
             if sub not in seen:
                 seen.add(sub)
                 stack.append(sub)
-    return sorted((c for c in seen if c.__module__.startswith("unicode_logic_kit")),
+    return sorted((c for c in seen if c.__module__.startswith("unicode_logic_kit")
+                   and not c.__name__.startswith("_")),
                   key=lambda c: (c.__module__, c.__qualname__))
 
 

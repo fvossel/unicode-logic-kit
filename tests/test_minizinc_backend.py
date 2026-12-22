@@ -193,7 +193,8 @@ def test_number_int_rejects_bool():
     # bool is an int subclass in Python; True/False silently read as 1/0
     # would be exactly the accidental-acceptance bug the kit's loud-refusal
     # convention exists to catch (see e.g. fol.signature._require_arity).
-    with pytest.raises(NotImplementedError, match="not an integer"):
+    # Number itself refuses it, so no route has to.
+    with pytest.raises(ValueError, match="bool"):
         mb._number_int(Number(True))
 
 

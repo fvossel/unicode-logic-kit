@@ -74,6 +74,8 @@ class Nominal(Node):
     is then true at that world and false everywhere else.
     """
 
+    _NAMES = ("nominal", "name")
+
     name: str
 
     def _tree_parts(self):
@@ -182,16 +184,19 @@ class Down(Node):
     anywhere in ``formula`` NOT itself inside a nested ``Down(Nominal(x), …)``
     refers to THIS binder — a nested ``↓x`` of the same name shadows it
     exactly the way a nested ``∀x`` would shadow an outer one, so
-    ``↓x.↓x.φ`` makes the outer binding entirely inert. This is deliberately
-    NOT wired into the generic ``_subst`` / capture-avoiding ``replace`` /
-    alpha-renaming machinery those FOL binders use (``fol/_msfl_nodes.py``):
-    a nominal is never a first-order term, so no first-order substitution
-    ever needs to reach inside one, and the two evaluators that DO give ↓ its
-    meaning (:func:`~unicode_logic_kit.semantics.kripke.satisfies_modal` and
+    ``↓x.↓x.φ`` makes the outer binding entirely inert. The two evaluators that
+    give ↓ its meaning
+    (:func:`~unicode_logic_kit.semantics.kripke.satisfies_modal` and
     :func:`~unicode_logic_kit.fol.modal_translation.standard_translation`) each
     implement this by-name (re)binding directly, as a small environment keyed
-    on the name — see their own docstrings.
+    on the name — see their own docstrings. A substitution
+    (:func:`~unicode_logic_kit.fol._msfl_nodes.substitute`, beta-reduction)
+    treats ↓ like every other binder: beta-reduction inserts whole formulas,
+    a formula may hold the free nominal ``x``, and ``↓x`` is renamed before such
+    a formula is put into its scope.
     """
+
+    _BINDS = ("nominal", "variable", "formula")
 
     variable: Nominal
     formula: Node
@@ -260,7 +265,8 @@ def _at_transform(items):
 # Both token classes are accepted because the lexer splits lowercase identifiers
 # by shape: single letters (+digits) are VARIABLE, multi-letter names are NAME —
 # and the standard hybrid nominals i, j, k fall in the VARIABLE class. ATNOM has
-# lexer priority 5 so '@i' lexes as one token.
+# lexer priority 5 so '@i' lexes as one token, and the name in it has the patterns of
+# the same two terminals (%%BARE_NAME%%), so @world_1 and @é name what world_1 and é do.
 #
 # The bare-name form is emitted as a SEPARATE rule at grammar priority -1 (injected
 # via the terminal-defs hook) rather than an inline prefix alternative. A lambda
@@ -275,7 +281,7 @@ register_parser_op(Nominal, "modal", "prefix", "nominal_", "nominal",
                    terminal_def="?nominal.-1: (NAME | VARIABLE)")
 register_parser_op(At, "modal", "prefix", "at_", "ATNOM prefix",
                    _at_transform,
-                   terminal_name="ATNOM", terminal_def="ATNOM.5: /@[a-z][a-zA-Z0-9]*/")
+                   terminal_name="ATNOM", terminal_def="ATNOM.5: /@%%BARE_NAME%%/")
 
 
 def _down_transform(items):

@@ -116,7 +116,7 @@ constant_text("it's")            # → "'it\\'s'"
 
 `constant_text` raises `ValueError` for a name that has no text at all: the empty name, and a name that holds one of the excluded characters; the message names the constant.
 
-**What has no quoted form.** Only a constant can be quoted. The name of a function, of a predicate, of a variable or a binder, of a sort, the subscript of `K_a` (and of the other agent operators), and a nominal (`@i`) are written as they are, and `'f'(x)` is a syntax error. So `Function("foo", [])` still prints `foo()`, a predicate named `hasChild` still prints `hasChild(x)` (which does not read back, because a predicate starts upper-case), and a variable with an underscore (`var_gn_x1`, as a TPTP import can produce one) still prints as it is and does not read back. A quoted name never stands for one of these; `∀'x' P(x)`, `K_'a' P`, `@'i' P`, `'P'(x)` and `∀x:'S' P(x)` are all syntax errors.
+**What has no quoted form.** Only a constant can be quoted. The name of a function, of a predicate, of a variable or a binder, of a sort, the subscript of `K_a` (and of the other agent operators), and a nominal (`@i`) are written as they are, and `'f'(x)` is a syntax error. So `Function("foo", [])` still prints `foo()`, a predicate named `hasChild` still prints `hasChild(x)` (which does not read back, because a predicate starts upper-case), and a variable with an underscore (`var_gn_x1`, as a TPTP import can produce one) still prints as it is and does not read back. A name that the text would give to the wrong binder is refused instead (`ValueError`): the constant agent `a` under `∀a` would read as the bound agent, a predicate `P` under `λP` as the parameter. `substitute` and `beta_reduce` rename the binder, so their results always have a text. A quoted name never stands for one of these; `∀'x' P(x)`, `K_'a' P`, `@'i' P`, `'P'(x)` and `∀x:'S' P(x)` are all syntax errors.
 
 **A stray apostrophe.** A quote opens a name that runs to the next quote, whatever lies between, so a text with a single apostrophe in two places can read as something other than what was meant: `P('x) ∧ Q(y')` is the atom `P` of one constant named `x) ∧ Q(y`.
 
@@ -124,7 +124,7 @@ constant_text("it's")            # → "'it\\'s'"
 p.parse("P('x) ∧ Q(y')")             # → Atom(predicate='P', args=(Constant(name='x) ∧ Q(y'),))
 ```
 
-Two more limits belong to the text of a formula. `to_latex()` writes a constant by its name, without quotes, and the LaTeX reader (`parse_latex`) refuses an input that holds a quote, so the LaTeX text of a formula with a quoted constant does not read back; the Unicode text does. And a key of a valuation or a model table (`"P(a)"`, in the evaluators over a finite domain) is not formula text: it writes every constant by its bare name, as it always did.
+Two more limits belong to the text of a formula. `to_latex()` writes a constant by its name, without quotes (every LaTeX special in it escaped: `'50% off'` is `50\% off`), and the LaTeX reader (`parse_latex`) refuses an input that holds a quote, so the LaTeX text of a formula with a quoted constant does not read back; the Unicode text does. And a key of a valuation or a model table (`"P(a)"`, in the evaluators over a finite domain) is not formula text: it writes every constant by its bare name, as it always did.
 
 ## Atomic formulas
 
@@ -363,7 +363,7 @@ A lambda abstraction is written `λ` followed by a parameter name, a literal `.`
 | Parameter form | Example | Typical use |
 |---|---|---|
 | Single term-valued letter | `λx. P(x)` | value variable |
-| Multi-letter term-valued name | `λfoo. P(foo(x))` | named-constant parameter |
+| Multi-letter term-valued name | `λfoo. P(foo, foo(x))` | value or function variable with a longer name |
 | Uppercase predicate symbol | `λP. P(x)` | predicate / higher-order parameter |
 
 All three token classes become a `LambdaVar` in the AST. Scope resolution (applied automatically by `parse()`) then rewrites body occurrences of the lambda-bound name:
@@ -371,8 +371,11 @@ All three token classes become a `LambdaVar` in the AST. Scope resolution (appli
 - **Variable occurrence** — `λx. P(x)`: the `x` in `P(x)` becomes `LambdaVar("x")`.
 - **Predicate-application occurrence** — `λP. P(x)`: the `P(x)` in the body becomes `Application(LambdaVar("P"), Variable("x"))`. Multi-argument atoms curry left: `P(x, y)` → `Application(Application(LambdaVar("P"), x), y)`.
 - **Named-function occurrence** — `λfoo. P(foo(x))`: the `foo(x)` in `P`'s argument list (a term-level function call) becomes `Application(LambdaVar("foo"), Variable("x"))`.
+- **Bare-name occurrence** — `λfoo. P(foo)`: the `foo` becomes `LambdaVar("foo")`. So does the agent of `λalice. K_alice P` and of `λalice. E_{alice} P`, and the nominal of `λi. ◇i`. A constant in quotes is the constant: `λfoo. P('foo')` keeps `Constant("foo")`.
 
-The scope obeys the **innermost-binder rule**: a quantifier removes the quantified name from the lambda-bound set. Inside `λx. ∀x P(x)`, the `x` in `P(x)` is logical (stays `Variable`).
+Three positions take a plain name only: the world of `@i`, the slash set of `∃y/{x}`, and a constant with a sort annotation (`foo:S`). A lambda-bound name there is refused with a `ParsingError` that names it.
+
+The scope obeys the **innermost-binder rule**: every other binder of the name (a quantifier over objects or predicates, a counting quantifier, a cardinality term, `↓`) removes it from the lambda-bound set. Inside `λx. ∀x P(x)`, the `x` in `P(x)` is logical (stays `Variable`), and inside `λP. ∀P P(x)` the `P` is the quantified predicate.
 
 ### Body scope
 
@@ -545,27 +548,27 @@ Parse errors are reported with human-readable messages rather than raw parser in
 ```python
 from unicode_logic_kit import MSFLParser  # these snippets intentionally raise
 
-# FOL mode — hint names ∧, ∨, and ⊕
+# FOL mode — hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser().parse("P(x) ∧ Q(x) ∨ R(x)")    # raises NamingError
 # SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'.
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
-# MSFOL mode — classical same-level group, hint names ∧, ∨, and ⊕
+# MSFOL mode — classical same-level group, hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser(many_sorted=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
 # MSFL / FL mode — hint names all four Łukasiewicz connectives
 MSFLParser(many_sorted=True, fuzzy=True).parse("P(x) ∧ Q(x) ⊗ R(x)")
 #   Hint: Cannot mix weak conjunction (∧), weak disjunction (∨),
 #         strong conjunction (⊗), and strong disjunction (⊕) without parentheses
 
-# Modal mode — classical same-level group, hint names ∧, ∨, and ⊕
+# Modal mode — classical same-level group, hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser(modal=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
 # Second-order mode — same classical hint as FOL
 MSFLParser(second_order=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 ```
 
 The modal and second-order modes share FOL's same-level group because their extra operators (modal/temporal prefixes, `∀P` / `∃P`) bind tighter, at the `¬` level, and so never participate in same-level mixing.

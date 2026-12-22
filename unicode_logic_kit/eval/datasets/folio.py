@@ -56,7 +56,7 @@ import json
 from pathlib import Path
 from typing import FrozenSet, Iterator, Union
 
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, _register_dataset_info, string_list
 
 __all__ = ["load_folio"]
 
@@ -91,8 +91,9 @@ def _resolve_id(record: dict, line_no: int) -> str:
 
 def _example_from_record(record: dict, line_no: int,
                          known_bad_ids: FrozenSet[str]) -> DatasetExample:
-    premises = tuple(record.get("premises") or ())
-    premises_fol = tuple(record.get("premises-FOL") or ())
+    where = f"folio: line {line_no}"
+    premises = string_list(record, "premises", where)
+    premises_fol = string_list(record, "premises-FOL", where)
     conclusion = record.get("conclusion")
     conclusion_fol = record.get("conclusion-FOL")
     label = record.get("label")
@@ -139,14 +140,17 @@ def load_folio(path: Union[str, Path], *,
         non-blank JSONL line, in file order. ``premises``/``premises-FOL``
         (mapped to ``nl_premises``/``fol_premises``) are guaranteed to be the
         same length only insofar as the source file guarantees it — this
-        loader does not enforce or re-check that pairing (a length mismatch
-        would show up as a defect during evaluation, not silently here).
+        loader does not enforce that pairing.
+        :func:`~unicode_logic_kit.eval.datasets.audit_examples` reports a
+        mismatch, as the defect ``"premise_count_mismatch"``.
 
     Raises:
         FileNotFoundError: ``path`` does not exist.
         json.JSONDecodeError: a non-blank line is not valid JSON — this is
             NOT swallowed; a malformed dataset file is a loud failure, not a
             silently-skipped row.
+        ValueError: ``premises`` or ``premises-FOL`` is not a list of strings
+            (premises joined by newlines are ONE string, not a list).
     """
     path = Path(path)
     with path.open("r", encoding="utf-8") as fh:

@@ -211,19 +211,27 @@ def _map_unquoted(text: str, rewrite) -> str:
 # Case 2 — invalid names: raw-text detection
 # ---------------------------------------------------------------------------
 #
-# Mirrors tptp_repair._CANDIDATE_RE (a name-shaped span immediately before an
-# argument list's "(", optionally preceded by one non-nested parenthesised
-# fragment, with a left-boundary lookbehind so scanning is non-overlapping)
-# with one deliberate difference: "_" is a candidate character here, so a
-# name-shaped span that holds an underscore is found whole and not from the
-# underscore on. An underscore is legal inside a predicate of this dialect
-# (`Foo_bar(x)` reads as it is), so it does not by itself make a name a case-2
-# name; a hyphen does (`Foo-bar(x)`).
-_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_,\-)])"
-    r"((?:\([^()\n]{1,40}\))?[A-Za-z0-9][A-Za-z0-9_,\-]*)"
-    r"(?=\s*\()"
-)
+# A name-shaped span immediately before an argument list's "(", optionally
+# preceded by one non-nested parenthesised fragment ("(2S)Flavan4One"). It is
+# whole: what may stand in such a span is one set of characters (_name_in_functor_position),
+# and none of them stands in front of it, so the span is never the tail of a longer name. The
+# set holds the letters and digits of every script, because a name that a person or a model
+# wrote is one name to them whatever the grammar thinks of its letters; the comma, the hyphen and
+# the underscore, which chemical names and legal predicates hold; and the marks the
+# grammar lets a letter carry. An underscore does not by itself make a name a case-2
+# name (`Foo_bar(x)` reads as it is); a hyphen does (`Foo-bar(x)`).
+#
+# The scan that finds the names and the one that replaces them are this one expression, so
+# a rename hits exactly the spans that were found.
+@lru_cache(maxsize=1)
+def _name_in_functor_position():
+    """The compiled expression; group 1 is the name (see the comment above)."""
+    # ``\w`` without λ, which is a binder of this dialect and never part of a name
+    letter = "[^\\Wλ_]"
+    part = f"(?:[^\\Wλ]|[,\\-{_combining_class()}])"
+    return re.compile(
+        rf"(?<!{part})(?<!\))((?:\([^()\n]{{1,40}}\))?{letter}{part}*)(?=\s*\()")
+
 
 # The three symbol-class patterns (and the broader IDENT scan below) are
 # built from fol._identifiers lazily, behind lru_cache, rather than at this
@@ -259,7 +267,7 @@ def _ident_re():
 #: same-level connectives. Matching on the message text is the same small,
 #: documented heuristic ``unicode_logic_kit.mcp.server._SPEC_HINTS`` already
 #: uses to route a diagnosis; the hint itself is built in
-#: ``unicode_logic_kit.fol.naming._MIXING_INFO``.
+#: ``unicode_logic_kit.fol.naming.mixing_info``.
 _MIXING_MARKER = "cannot mix"
 
 
@@ -271,7 +279,7 @@ def _is_legal_name(name: str) -> bool:
     digit-leading forms), or variable — see :mod:`unicode_logic_kit.fol.
     _identifiers` for the exact shapes. The variable class matters even
     though a variable is never a functor: ``∀x (…)`` puts ``x`` immediately
-    before a "(" and so matches :data:`_CANDIDATE_RE` — renaming a bound
+    before a "(" and so matches :func:`_name_in_functor_position` — renaming a bound
     variable to a predicate would destroy the formula, and the one thing
     keeping it out of the candidate list is that ``x`` is legal here.
     """
@@ -287,7 +295,7 @@ def _find_name_candidates(text: str) -> List[str]:
     seen = set()
     out: List[str] = []
     for stretch in _unquoted_stretches(text):
-        for match in _CANDIDATE_RE.finditer(stretch):
+        for match in _name_in_functor_position().finditer(stretch):
             name = match.group(1)
             if _is_legal_name(name) or name in seen:
                 continue
@@ -299,23 +307,18 @@ def _find_name_candidates(text: str) -> List[str]:
 def _apply_renames(text: str, renames: Tuple[Tuple[str, str], ...]) -> str:
     """Replace every functor-position occurrence of each original name.
 
-    By name rather than by span (the same mis-written predicate legitimately
-    occurs more than once, and substituting by name catches every occurrence
-    without tracking shifting offsets), LONGEST FIRST: one invalid name can
-    end with another (``3-oxo-steroid`` and ``oxo-steroid``), and rewriting
-    the shorter one first would eat the tail of the longer one's occurrences
-    and leave a half-renamed name behind.
+    By the expression that found the names (:func:`_name_in_functor_position`), so an occurrence is
+    a whole name: one invalid name can end with another (``3-oxo-steroid`` and
+    ``oxo-steroid``), or a legal name with an invalid one (``C3(x)`` and ``3(x)``), and
+    neither is touched where the other is meant.
 
     Only the text outside single quotes is rewritten: the spelling of a quoted
     constant is the constant, so a quoted span that holds a candidate's
     spelling (``'1,2-diacyl(x)'``) stays as it is.
     """
-    def rewrite(stretch: str) -> str:
-        for name, legal in sorted(renames, key=lambda pair: -len(pair[0])):
-            stretch = re.sub(re.escape(name) + r"(?=\s*\()", legal, stretch)
-        return stretch
-
-    return _map_unquoted(text, rewrite)
+    legal = dict(renames)
+    return _map_unquoted(text, lambda stretch: _name_in_functor_position().sub(
+        lambda match: legal.get(match.group(1), match.group(0)), stretch))
 
 
 def _farthest(errors) -> str:
@@ -471,6 +474,17 @@ def repair_formula(text: str, *, dialect: Optional[str] = None,
         # one more name to keep the renamed predicate away from.
         mapping.used.update(match.group(0) for match in _ident_re().finditer(text))
         renames = tuple((name, mapping.for_predicate(name)) for name in candidates)
+        # A mapping that comes from an earlier formula has given its tokens already, without
+        # knowing the names of this text.
+        taken = {match.group(0) for stretch in _unquoted_stretches(text)
+                 for match in _ident_re().finditer(stretch)} - set(candidates)
+        for name, legal in renames:
+            if legal in taken:
+                return _failed(
+                    text, "invalid_predicate_name",
+                    f"{name!r} is renamed to {legal!r} by the mapping that was passed in, and this "
+                    f"text has a {legal!r} of its own: one name would stand for two predicates. "
+                    f"Rename one of them, or repair this formula with a fresh mapping.")
 
         retried = _apply_renames(text, renames)
         parsed, glyph_text = _parse_reading_glyphs(retried, dialect)

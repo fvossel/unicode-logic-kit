@@ -245,6 +245,21 @@ def _split_field(cell: str) -> List[str]:
     return lines
 
 
+def _check_header(reader, expected: Tuple[str, ...], path: Path, name: str) -> None:
+    """Read the header row off ``reader``; refuse a file that has another one, or none at all."""
+    header = tuple(next(reader, ()))
+    if header != expected:
+        raise ValueError(
+            f"pfolio: {path} has " + (f"header {header!r}" if header else "no header (it is empty)")
+            + f", expected {expected!r} — is this {name}?")
+
+
+def _is_story_id(cell: str) -> bool:
+    """Whether a stripped cell is a non-negative integer in ASCII digits (``str.isdigit`` alone
+    is true of ``²`` too, which ``int`` does not read)."""
+    return cell.isascii() and cell.isdigit()
+
+
 def _read_folio(path: Union[str, Path]) -> Tuple[Dict[int, _FolioStory], Dict[int, str]]:
     """Read ``FOLIO.csv`` into per-story records.
 
@@ -268,11 +283,7 @@ def _read_folio(path: Union[str, Path]) -> Tuple[Dict[int, _FolioStory], Dict[in
     ambiguous: Dict[int, str] = {}
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.reader(fh)
-        header = tuple(next(reader))
-        if header != _FOLIO_HEADER:
-            raise ValueError(
-                f"pfolio: {path} has header {header!r}, expected "
-                f"{_FOLIO_HEADER!r} — is this FOLIO.csv?")
+        _check_header(reader, _FOLIO_HEADER, path, "FOLIO.csv")
 
         seen: Dict[int, int] = {}
         for row_no, row in enumerate(reader):
@@ -282,7 +293,7 @@ def _read_folio(path: Union[str, Path]) -> Tuple[Dict[int, _FolioStory], Dict[in
                     f"expected {len(_FOLIO_HEADER)}")
             row = _lf_cells(row)
             raw_id = row[0].strip()
-            if not raw_id.isdigit():
+            if not _is_story_id(raw_id):
                 raise ValueError(
                     f"pfolio: {path} row {row_no} has story id {row[0]!r}, "
                     "not a non-negative integer — is this FOLIO.csv?")
@@ -370,11 +381,7 @@ def _iter_pfolio_blocks(path: Union[str, Path]) -> Iterator[_RawBlock]:
     current: Optional[dict] = None
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.reader(fh)
-        header = tuple(next(reader))
-        if header != _PFOLIO_HEADER:
-            raise ValueError(
-                f"pfolio: {path} has header {header!r}, expected "
-                f"{_PFOLIO_HEADER!r} — is this P-FOLIO.csv?")
+        _check_header(reader, _PFOLIO_HEADER, path, "P-FOLIO.csv")
 
         for row_no, row in enumerate(reader):
             if len(row) != len(_PFOLIO_HEADER):
@@ -383,7 +390,7 @@ def _iter_pfolio_blocks(path: Union[str, Path]) -> Iterator[_RawBlock]:
                     f"expected {len(_PFOLIO_HEADER)}")
             row = _lf_cells(row)
             story_id_raw = row[0].strip()
-            if story_id_raw.isdigit():
+            if _is_story_id(story_id_raw):
                 if current is not None:
                     yield _RawBlock(current["story_id"], current["truth_raw"],
                                     tuple(current["steps"]), current["header_row_no"])

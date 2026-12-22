@@ -17,8 +17,8 @@ and copy the scalar ``type``/``predicate``/``arity`` fields verbatim. The Unicod
 and LaTeX renderers live in _msfl_nodes.py and dispatch by class name;
 serialisation, the tree label, and export-rejection live here.
 
-The bound predicate's ``arity`` is INFERRED from its applications in the body at
-parse time (see ``_second_order_quantifier_transform`` / ``_infer_so_arity`` below);
+The bound predicate's ``arity`` is INFERRED from its applications at
+parse time (see ``settle_predicate_arities`` in ``_ho_nodes.py``);
 it is recorded on the node for the semantics phase but is NOT printed by the
 renderers, because it is
 re-inferred on re-parse — keeping the parse → to_unicode_str → parse round-trip
@@ -27,7 +27,9 @@ stable.
 
 from dataclasses import dataclass
 
-from ._fol_nodes import Node, Z3Env, NODE_CLASSES, Atom, register_parser_op
+from ._fol_nodes import (
+    Node, Z3Env, NODE_CLASSES, Atom, _normalise_quantifier_type, register_parser_op,
+)
 from .naming import ParsingError
 
 
@@ -44,7 +46,8 @@ _NO_EXPORT = (
 class SecondOrderQuantifier(Node):
     """A second-order quantifier ∀P / ∃P binding a predicate variable.
 
-    type is "∀" (universal) or "∃" (existential). predicate is the bound
+    type is "∀" (universal) or "∃" (existential); "forall" and "exists" are stored as
+    the glyph, and any other type is a ValueError, as in Quantifier. predicate is the bound
     predicate-variable NAME (uppercase, as it appears applied in the body).
     arity is that predicate variable's arity, inferred from its applications in
     the body (0 for a never-applied / propositional predicate variable).
@@ -55,10 +58,16 @@ class SecondOrderQuantifier(Node):
     Evaluation is a later (finite-model) phase.
     """
 
+    _BINDS = ("predicate", "predicate", "formula")
+
     type: str
     predicate: str
     arity: int
     formula: Node
+
+    def __post_init__(self):
+        """Store the one spelling of the quantifier type; refuse an unknown one."""
+        _normalise_quantifier_type(self)
 
     def _tree_parts(self):
         """Return the ``∀ P/2`` style label and the single subformula child."""
@@ -138,56 +147,18 @@ class ConflictingArityError(ParsingError):
         return self.args[0]
 
 
-def _infer_so_arity(body: Node, predname: str) -> int:
-    """Infer the arity of a second-order-bound predicate from its uses in body.
-
-    Scans ``body`` for ``Atom(predname, args)`` occurrences and returns the
-    common application arity (``len(args)``). All applications of ``predname``
-    must share the same arity, else a ConflictingArityError is raised. A predicate
-    that is never applied has arity 0 (a propositional / Boolean predicate
-    variable).
-
-    Shadowing: an inner ``SecondOrderQuantifier`` that rebinds the SAME predicate
-    name introduces a fresh binding, so its body is NOT scanned for the outer
-    binder's arity — the descent stops at such a rebinder. (An inner binder over a
-    DIFFERENT name is descended into normally.)
-    """
-    arities: set = set()
-
-    def visit(node: Node) -> None:
-        if isinstance(node, SecondOrderQuantifier) and node.predicate == predname:
-            return  # inner binder shadows predname; do not descend into its scope
-        if isinstance(node, Atom) and node.predicate == predname:
-            arities.add(len(node.args))
-        for child in node._child_nodes():
-            visit(child)
-
-    visit(body)
-
-    if len(arities) > 1:
-        raise ConflictingArityError(predname, sorted(arities))
-    return arities.pop() if arities else 0
-
-
 def _second_order_quantifier_transform(items):
     """Build a SecondOrderQuantifier from [FORALL/EXISTS, PREDICATE, body].
 
-    The PREDICATE token has no terminal handler (raw Token), the body is already a
-    built AST node (Lark transforms bottom-up), and the bound predicate's arity is
-    inferred from its applications in the body.
+    The PREDICATE token has no terminal handler (raw Token), and the body is already a
+    built AST node (Lark transforms bottom-up). The arity is 0 until the whole formula is
+    built: the parser then sets it (``_ho_nodes.settle_predicate_arities``), when a
+    parameter of an enclosing ``λ`` has been told from a predicate of its name and the
+    evidence outside the body can be read.
     """
     quant = str(items[0])
     predname = str(items[1])
-    body = items[2]
-    # Imported at call time, not at module scope: _ho_nodes is defined ON TOP of
-    # this module (it imports SecondOrderQuantifier and _infer_so_arity), so the
-    # dependency only closes once both are loaded — which, by the time any
-    # formula is parsed, they are. In a second-order body infer_bound_arity IS
-    # _infer_so_arity; it differs only where a property actually stands in an
-    # argument slot, which the second-order grammar cannot even express.
-    from ._ho_nodes import infer_bound_arity
-    arity = infer_bound_arity(body, predname)
-    return SecondOrderQuantifier(quant, predname, arity, body)
+    return SecondOrderQuantifier(quant, predname, 0, items[2])
 
 
 # ∀P / ∃P over a PREDICATE variable, at the quantifier level. The classical

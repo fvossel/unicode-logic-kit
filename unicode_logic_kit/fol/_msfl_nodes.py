@@ -2,7 +2,7 @@
 
 import contextvars
 import logging
-from dataclasses import dataclass, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import List, Optional, Tuple, TYPE_CHECKING
 
 from ._fol_nodes import (
@@ -10,12 +10,14 @@ from ._fol_nodes import (
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Count, Cardinality, Contrast, _COUNT_OPS, _COUNT_TOKEN_TO_OP, _count_bound,
     NODE_CLASSES, OPERATORS, register_operator,
-    register_parser_op, _fold_binary, _number_text, _prover9_outermost,
+    register_parser_op, _fold_binary, _normalise_quantifier_type, _number_text, _prover9_outermost,
+    _QuotedConstant,
 )
 from ._identifiers import (
-    constant_text, fresh_like, fresh_variable_like, fresh_variables, symbol_names,
-    variable_names,
+    constant_text, fresh_like, fresh_variable_like, fresh_variables, is_bare_constant,
+    symbol_names,
 )
+from .naming import ParsingError
 from ._team_nodes import SlashedExists
 # PredicateTerm is a term-level leaf like Variable/Constant, so the shared
 # renderers and the lambda-scope resolver here have to know it by name.
@@ -66,16 +68,23 @@ _LUK_NO_TWO_VALUED_ROUTE = (
 class SortedQuantifier(Node):
     """A sort-restricted quantifier binding a variable to a named sort.
 
-    type is "∀" (universal) or "∃" (existential).
+    type is "∀" (universal) or "∃" (existential); "forall" and "exists" are stored as
+    the glyph, and any other type is a ValueError, as in Quantifier.
     Semantics: ∀x:S φ asserts φ holds for all elements of sort S;
     ∃x:S φ asserts φ holds for some element of sort S.
     Reduction to plain FOL is a later step.
     """
 
+    _BINDS = ("individual", "variable", "formula")
+
     type: str
     variable: Variable
     sort: str
     formula: Node
+
+    def __post_init__(self):
+        """Store the one spelling of the quantifier type; refuse an unknown one."""
+        _normalise_quantifier_type(self)
 
     def _tree_parts(self):
         return f"{self.type} {self.variable.name}:{self.sort}", [self.formula]
@@ -106,9 +115,7 @@ class SortedQuantifier(Node):
         sort_atom = Atom(self.sort, (self.variable,))
         if self.type == "∀":
             return Quantifier("∀", self.variable, Implies(sort_atom, body))
-        elif self.type == "∃":
-            return Quantifier("∃", self.variable, And(sort_atom, body))
-        raise ValueError(f"Unknown quantifier type: {self.type}")
+        return Quantifier("∃", self.variable, And(sort_atom, body))
 
     def to_z3(self, env: Optional[Z3Env] = None):
         _logger.info("Auto-reducing %s to FOL for Z3 export.", type(self).__name__)
@@ -131,6 +138,9 @@ class SortedConstant(Node):
     Semantics: a ground term that belongs to the named sort.
     Reduction to plain FOL is a later step.
     """
+
+    _IS_TERM = True
+    _NAMES = ("constant", "name")
 
     name: str
     sort: str
@@ -169,6 +179,11 @@ class SortedConstant(Node):
         return Constant(self.name)._tptp_symbol()
 
 
+class _QuotedSortedConstant(SortedConstant):
+    """A sorted constant the text wrote in quotes (``'foo':Human``), between the parse and the
+    scope pass: the sorted counterpart of ``_QuotedConstant``."""
+
+
 @dataclass(frozen=True)
 class SortedCount(Node):
     """A sort-restricted counting quantifier ∃≥n / ∃≤n / ∃=n x:S over one sorted variable.
@@ -181,6 +196,8 @@ class SortedCount(Node):
     matrix with the sort guard and reuses the distinct-witnesses encoding of :class:`Count`
     (see :meth:`_relativize`); :meth:`to_z3` / :meth:`to_prover9` / :meth:`to_tptp` auto-reduce.
     """
+
+    _BINDS = ("individual", "variable", "formula")
 
     op: str
     n: Number
@@ -265,6 +282,9 @@ class SortedCardinality(Node):
     ``sort``) over the matrix ``formula``. Set cardinality is genuinely second-order, so it
     has no first-order export: :meth:`to_z3` / :meth:`to_prover9` / :meth:`to_tptp` reject.
     """
+
+    _IS_TERM = True
+    _BINDS = ("individual", "variable", "formula")
 
     variable: Variable
     sort: str
@@ -623,7 +643,8 @@ def _sorted_const_transform(items):
     first, sort_tok = items
     name = first.name if isinstance(first, Constant) else str(first)
     sort = str(sort_tok)[1:]  # strip leading ':'
-    return SortedConstant(name, sort)
+    kind = _QuotedSortedConstant if isinstance(first, _QuotedConstant) else SortedConstant
+    return kind(name, sort)
 
 
 def _luk_quantifier_transform(items):
@@ -720,6 +741,9 @@ class LambdaVar(Node):
     Kept separate so lambda binding and logical binding never get confused.
     """
 
+    _IS_TERM = True
+    _NAMES = ("lambda", "name")
+
     name: str
 
     def _tree_parts(self):
@@ -754,6 +778,8 @@ class Lambda(Node):
 
     param is a LambdaVar object, mirroring how Quantifier holds a Variable object.
     """
+
+    _BINDS = ("lambda", "param", "body")
 
     param: LambdaVar
     body: Node
@@ -824,8 +850,9 @@ class Application(Node):
 def free_variables(node: Node) -> set:
     """Return the set of free Variable and LambdaVar occurrences in node.
 
-    The returned set is mixed: it may contain Variable objects (bound by
-    Quantifier / SortedQuantifier) and LambdaVar objects (bound by Lambda).
+    The returned set is mixed: it may contain Variable objects (bound by the
+    quantifiers, the counting quantifiers and the cardinality terms) and LambdaVar
+    objects (bound by Lambda).
     The two kinds are kept distinct so that a lambda binder over LambdaVar("x")
     never accidentally removes a logical Variable("x") from the free set.
     """
@@ -833,8 +860,6 @@ def free_variables(node: Node) -> set:
         return {node}
     if isinstance(node, (Constant, Number, SortedConstant)):
         return set()
-    if isinstance(node, Lambda):
-        return free_variables(node.body) - {node.param}
     if isinstance(node, SlashedExists):
         # The slash set is not decoration: each name is a free OCCURRENCE of the
         # variable it references (the team column the witness must be independent
@@ -846,14 +871,13 @@ def free_variables(node: Node) -> set:
         # equal to a free slash name and silently capture it.
         slashed = {Variable(n) for n in node.slashed}
         return (free_variables(node.formula) | slashed) - {node.variable}
-    if isinstance(node, (Quantifier, SortedQuantifier, Count, Cardinality,
-                         SortedCount, SortedCardinality)):
-        # Count / Cardinality (and their sorted variants) also bind their variable
-        # over the matrix; Count's n is a Number (no free variables) and the sort is
-        # a plain string, so the binder rule is the same.
-        return free_variables(node.formula) - {node.variable}
     if not is_dataclass(node):
         raise TypeError(f"free_variables: unknown node type {type(node).__name__}")
+    binding = node._binding()
+    if binding is not None and binding.kind in ("individual", "lambda"):
+        # The bound name is a Variable or a LambdaVar node. (A predicate quantifier
+        # and ↓ bind names that are no variables, so they take none away here.)
+        return free_variables(getattr(node, binding.scope_field)) - {getattr(node, node._BINDS[1])}
     # Structural: for any non-binder, non-leaf node the free variables are the
     # union of its children's. Covers Atom, Function, Application, Not, and every
     # binary connective uniformly — and any future structural node type.
@@ -947,32 +971,30 @@ def _fresh_name(base: str, avoid: set) -> str:
     return fresh_variable_like(base, {n.name for n in avoid})
 
 
-def _binder_avoid(binder: Node, body: Node, target: Node, replacement: Node,
-                  fv_repl: set, slashed: Tuple[str, ...] = ()) -> frozenset:
-    """Every name a binder that is renamed during ``body[target := replacement]`` must avoid.
+def _binder_avoid(name: str, scope: Node, target: Node, replacement: Node,
+                  slashed: Tuple[str, ...] = ()) -> frozenset:
+    """Every name a binder that is renamed during ``scope[target := replacement]`` must avoid.
 
-    ``binder`` is the bound variable being given a new name and ``body`` its scope. The new
+    ``name`` is the bound name being replaced and ``scope`` what it is bound in. The new
     name is checked, as a string, against
 
     * every name the scope and the replacement carry, of every kind: a constant, a function,
       a predicate or a sort spelled like the new binder would print as the very same word,
       and a constant of the replacement that ends up inside the scope is one of them;
-    * the free variables of the replacement: the binder is renamed because of them;
     * the TARGET: the renamed scope is substituted next, and a binder renamed onto the
       target's own spelling would have its occurrences replaced by the replacement (``∀x1 P(x1)``
       under ``x0 := x1`` would come out as ``∀x0 P(x1)``, with a free ``x1`` the input
       does not have);
-    * the old binder itself, and the slash names of a slashed existential, which refer to
-      enclosing variables and are plain strings no walk of the scope would find.
+    * the old name itself, and the slash names of a slashed existential, which refer to
+      enclosing variables.
 
     The one place this set is built, so the generic substitution and the proof searches'
     substitution (:func:`unicode_logic_kit.atp.fitch._subst_var`) mint the same name: a checker
     that recomputes an instance compares it with the searched one structurally.
     """
-    names = set(symbol_names(body, replacement))
-    names.update(v.name for v in fv_repl)
+    names = set(symbol_names(scope, replacement))
     names.update(slashed)
-    names.add(binder.name)
+    names.add(name)
     target_name = getattr(target, "name", None)
     if target_name is not None:
         names.add(target_name)
@@ -981,158 +1003,205 @@ def _binder_avoid(binder: Node, body: Node, target: Node, replacement: Node,
 
 def _fresh_binder_name(binder: Node, body: Node, target: Node, replacement: Node,
                        fv_repl: set, slashed: Tuple[str, ...] = ()) -> str:
-    """A name for the renamed object variable ``binder`` (see :func:`_binder_avoid`)."""
-    return fresh_variable_like(
-        binder.name, _binder_avoid(binder, body, target, replacement, fv_repl, slashed))
+    """A name for the renamed object variable ``binder`` (see :func:`_binder_avoid`).
 
-
-def _spelled_like_a_free_variable(binder: Node, fv_repl: set) -> bool:
-    """True iff ``binder`` has the name of a free variable of the replacement, of either kind.
-
-    A :class:`Variable` and a :class:`LambdaVar` of one name are two nodes, but one name in
-    every text the kit writes: under ``λy.`` the text ``R(y, y)`` cannot say that its first
-    ``y`` is the free variable that was substituted in and its second the parameter, and it
-    reads back with both bound. So a binder is renamed whenever the NAME meets, whichever
-    kind of variable it binds.
+    ``fv_repl``, the free variables of ``replacement``, are names the replacement carries and are
+    avoided with them.
     """
-    return any(free.name == binder.name for free in fv_repl)
+    return fresh_variable_like(
+        binder.name, _binder_avoid(binder.name, body, target, replacement, slashed)
+        | {v.name for v in fv_repl})
+
+
+def _fresh_bound_name(kind: str, name: str, avoid: frozenset) -> str:
+    """A new name for a binder that binds ``name`` as a ``kind``, of the shape its position reads.
+
+    An object variable is one letter and digits (``x`` becomes ``x0``). A lambda parameter and a
+    nominal may be a variable or a longer name, and a parameter a predicate, so the new name keeps
+    the shape of the old one: ``foo`` becomes ``foo_0``, ``P`` becomes ``P_0`` (see
+    :func:`~unicode_logic_kit.fol._identifiers.fresh_like`). A bound predicate is upper-case
+    whatever its old name was.
+    """
+    if kind == "individual":
+        return fresh_variable_like(name, avoid)
+    if kind == "predicate" and not name[:1].isupper():
+        name = "P"
+    return fresh_like(name, avoid)
+
+
+def _agent_terms(node: Node) -> tuple:
+    """The agent terms ``node`` itself carries: the subscript of ``K_a``, the group of ``E_{a,b}``."""
+    agent = getattr(node, "agent", None)
+    agents = getattr(node, "group", ()) if agent is None else (agent,)
+    return tuple(a for a in agents if isinstance(a, Node))
+
+
+def free_symbols(node: Node) -> frozenset:
+    """The names that occur free in ``node``, of every kind, as ``(kind, name)`` pairs.
+
+    The kinds are those of :class:`~unicode_logic_kit.fol.nodes.Node` (``"individual"``,
+    ``"lambda"``, ``"predicate"``, ``"nominal"``, ``"function"``, ``"constant"``) and two for a name
+    that a text can only write bare: ``"agent"`` for a constant in the subscript of an agent
+    operator (``K_a`` has no quoted form) and ``"sort"``. A name in a slash set is an occurrence
+    of the variable it names. :func:`free_variables` answers the narrower question which
+    variables are free.
+    """
+    found = set()
+    stack: list = [(node, frozenset())]
+    while stack:
+        current, bound = stack.pop()
+        if current._NAMES is not None:
+            kind, name_field = current._NAMES
+            symbol = (kind, getattr(current, name_field))
+            if symbol not in bound:
+                found.add(symbol)
+        if isinstance(getattr(current, "sort", None), str):
+            found.add(("sort", current.sort))
+        found.update(("agent", a.name) for a in _agent_terms(current) if isinstance(a, Constant))
+        found.update({("individual", name) for name in getattr(current, "slashed", ())} - bound)
+        binding = current._binding()
+        if binding is None:
+            stack.extend((child, bound) for child in current._child_nodes())
+        else:
+            stack.append((getattr(current, binding.scope_field),
+                          bound | {(binding.kind, binding.name)}))
+    return frozenset(found)
+
+
+#: For each kind of binder, the kinds of free name that a formula put into its scope may not
+#: carry under the bound name. The first is what the binder binds: ``∀x`` a variable, ``∀P`` a
+#: predicate, ``↓i`` a nominal, ``λx`` a parameter. The others would be bound by the TEXT only,
+#: which knows a name and not its kind: under ``λy.`` the text ``R(y, y)`` cannot say that its
+#: first ``y`` is the free variable that was substituted in, ``K_a`` under ``∀a`` reads as the
+#: bound agent, and the innermost binder of a name takes a parameter of that name from ``λ``. A
+#: name of the sort ``S`` meets ``∀S`` because the sort and the predicate ``S`` are one symbol. A
+#: constant in term position is not in the table: it is written in quotes where its bare name would
+#: be read as something else.
+_CAPTURED_KINDS = {
+    "individual": ("individual", "lambda", "agent"),
+    "predicate": ("predicate", "lambda", "sort"),
+    "nominal": ("nominal", "lambda"),
+    "lambda": ("lambda", "individual", "predicate", "function", "nominal", "agent"),
+}
+
+
+def _would_capture(node: Node, target: Node, replacement: Node, free: frozenset) -> bool:
+    """Whether the binder ``node`` has to be renamed before ``replacement`` enters its scope.
+
+    ``free`` is :func:`free_symbols` of the replacement, which may be of any kind
+    (:data:`_CAPTURED_KINDS`). Two cases need more than the table. A constant that has a bare text
+    meets a ``λ`` of its name: the text of the constant would be the parameter (the constant could
+    be quoted instead, a renamed parameter reads better). And a constant ``a`` that replaces a
+    variable is a plain constant by itself, but an unquotable ``K_a`` where the variable is an agent.
+    """
+    binding = node._binding()
+    if any((kind, binding.name) in free for kind in _CAPTURED_KINDS[binding.kind]):
+        return True
+    if ("constant", binding.name) not in free:
+        return False
+    if binding.kind == "lambda" and is_bare_constant(binding.name):
+        return True
+    return (binding.kind in ("individual", "lambda") and isinstance(replacement, Constant)
+            and any(target in _agent_terms(inner)
+                    for inner in getattr(node, binding.scope_field).walk()))
+
+
+def _with_bound_name(node: Node, new_name: str, scope: Node) -> Node:
+    """The binder ``node`` binding ``new_name`` over ``scope`` instead; every other field is kept."""
+    _, name_field, scope_field = node._BINDS
+    bound = getattr(node, name_field)
+    return replace(node, **{name_field: new_name if isinstance(bound, str) else type(bound)(new_name),
+                            scope_field: scope})
+
+
+def _rename_symbol(term: Node, symbol: Tuple[str, str], new_name: str) -> Node:
+    """Give the free occurrences of ``symbol``, a ``(kind, name)`` pair, the name ``new_name``.
+
+    Stops at a binder of the same kind and name. The caller guarantees that ``new_name`` does not
+    occur anywhere in ``term``, so no capture check is needed here.
+    """
+    if term._NAMES is not None:
+        kind, name_field = term._NAMES
+        if (kind, getattr(term, name_field)) == symbol:
+            term = replace(term, **{name_field: new_name})
+    if isinstance(term, SlashedExists) and symbol[0] == "individual":
+        # The slash set refers to ENCLOSING binders by name, so a mention of the
+        # renamed variable is updated even when the matrix is shadowed.
+        term = replace(term, slashed=tuple(new_name if n == symbol[1] else n for n in term.slashed))
+    binding = term._binding()
+    if binding is None:
+        return term.map_children(lambda c: _rename_symbol(c, symbol, new_name))
+    if (binding.kind, binding.name) == symbol:
+        return term  # shadowed
+    scope = _rename_symbol(getattr(term, binding.scope_field), symbol, new_name)
+    return replace(term, **{binding.scope_field: scope})
 
 
 def _rename(term: Node, old_var, new_var) -> Node:
-    """Replace all free occurrences of old_var with new_var, stopping at shadowing binders.
+    """Replace all free occurrences of ``old_var`` with ``new_var``, stopping at shadowing binders.
 
-    Caller guarantees new_var.name does not appear anywhere in term,
-    so no capture check is needed here.
+    The two are nodes of one class (``Variable``, ``LambdaVar`` or ``Nominal``). Caller guarantees
+    new_var.name does not appear anywhere in term, so no capture check is needed here.
     """
-    if term == old_var:
-        return new_var
-    if isinstance(term, (Variable, LambdaVar, Constant, Number, SortedConstant)):
-        return term  # leaf that does not match old_var
-    if isinstance(term, Lambda):
-        if term.param == old_var:
-            return term  # shadowed
-        return Lambda(term.param, _rename(term.body, old_var, new_var))
-    if isinstance(term, Quantifier):
-        if term.variable == old_var:
-            return term  # shadowed
-        return Quantifier(term.type, term.variable, _rename(term.formula, old_var, new_var))
-    if isinstance(term, SortedQuantifier):
-        if term.variable == old_var:
-            return term  # shadowed
-        return SortedQuantifier(term.type, term.variable, term.sort,
-                                _rename(term.formula, old_var, new_var))
-    if isinstance(term, (Count, Cardinality, SortedCount, SortedCardinality)):
-        if term.variable == old_var:
-            return term  # shadowed by the counting/cardinality binder
-        return replace(term, formula=_rename(term.formula, old_var, new_var))
-    if isinstance(term, SlashedExists):
-        # The slash set refers to ENCLOSING binders by name, so a mention of the
-        # renamed variable is updated even when the matrix is shadowed.
-        slashed = tuple(new_var.name if n == old_var.name else n
-                        for n in term.slashed)
-        if term.variable == old_var:
-            return replace(term, slashed=slashed)  # matrix shadowed
-        return replace(term, slashed=slashed,
-                       formula=_rename(term.formula, old_var, new_var))
-    # Structural: Atom, Function, Application, Not, and the binary connectives —
-    # none are binders, so recurse uniformly into every child.
-    return term.map_children(lambda c: _rename(c, old_var, new_var))
+    return _rename_symbol(term, (old_var._NAMES[0], old_var.name), new_var.name)
 
 
-def _subst(term: Node, target: LambdaVar, replacement: Node, fv_repl: set) -> Node:
+def _subst(term: Node, target: Node, replacement: Node, free: frozenset) -> Node:
     """Capture-avoiding substitution of target with replacement in term.
 
-    fv_repl = free_variables(replacement), precomputed by the caller.
+    ``free`` = ``free_symbols(replacement)``, precomputed by the caller.
     target is a LambdaVar (beta-reduction) or a Variable (grounding a quantified
     object variable); replacement may be any Node. Substitution stops at a binder that
-    rebinds the target (Lambda/Quantifier/SortedQuantifier) and alpha-renames any binder
-    that would otherwise capture a free variable of replacement.
+    rebinds the target and alpha-renames any binder, of every kind, that would otherwise
+    capture a free name of the replacement (:func:`_would_capture`).
     """
     if term == target:
         return replacement
     if isinstance(term, (Variable, LambdaVar, Constant, Number, SortedConstant)):
         return term
-    if isinstance(term, Lambda):
-        if term.param == target:
-            return term  # target rebound here — substitution stops
-        if _spelled_like_a_free_variable(term.param, fv_repl):
-            # The binder is spelled like a free variable of the replacement (a LambdaVar it
-            # would capture, or a Variable its text could not tell from itself); alpha-convert.
-            # A parameter may be a variable (``λx.``), a NAME (``λfoo.``) or a predicate
-            # (``λP.``), and the body uses it in that position, so the new name keeps the
-            # kind: ``x`` becomes ``x0``, ``foo`` becomes ``foo_0`` and ``P`` becomes
-            # ``P_0`` (see :func:`~unicode_logic_kit.fol._identifiers.fresh_like`). It avoids
-            # the target as well as the scope and the replacement: the renamed body is
-            # substituted next.
-            fresh_param = LambdaVar(fresh_like(
-                term.param.name,
-                _binder_avoid(term.param, term.body, target, replacement, fv_repl)))
-            new_body = _rename(term.body, term.param, fresh_param)
-            return Lambda(fresh_param, _subst(new_body, target, replacement, fv_repl))
-        return Lambda(term.param, _subst(term.body, target, replacement, fv_repl))
-    if isinstance(term, Quantifier):
-        # If the quantifier rebinds the target, the body is shadowed and substitution
-        # stops here. This matters when target is a Variable (e.g. satisfies_modal
-        # grounding an object quantifier); for a LambdaVar target the equality is always
-        # False (distinct classes), so this is a no-op on the beta-reduction path.
-        if term.variable == target:
-            return term
-        # Otherwise the quantifier variable may capture a free Variable from replacement.
-        if _spelled_like_a_free_variable(term.variable, fv_repl):
-            fresh = Variable(_fresh_binder_name(
-                term.variable, term.formula, target, replacement, fv_repl))
-            new_formula = _rename(term.formula, term.variable, fresh)
-            return Quantifier(term.type, fresh,
-                              _subst(new_formula, target, replacement, fv_repl))
-        return Quantifier(term.type, term.variable,
-                          _subst(term.formula, target, replacement, fv_repl))
-    if isinstance(term, SortedQuantifier):
-        if term.variable == target:
-            return term  # target rebound here — substitution stops
-        if _spelled_like_a_free_variable(term.variable, fv_repl):
-            fresh = Variable(_fresh_binder_name(
-                term.variable, term.formula, target, replacement, fv_repl))
-            new_formula = _rename(term.formula, term.variable, fresh)
-            return SortedQuantifier(term.type, fresh, term.sort,
-                                    _subst(new_formula, target, replacement, fv_repl))
-        return SortedQuantifier(term.type, term.variable, term.sort,
-                                _subst(term.formula, target, replacement, fv_repl))
     if isinstance(term, SlashedExists):
         rewritten = subst_slash_set(term, target, replacement)
         if not isinstance(rewritten, SlashedExists):
             # The slash set was emptied and degraded to a plain ∃; substitute there.
-            return _subst(rewritten, target, replacement, fv_repl)
+            return _subst(rewritten, target, replacement, free)
         term = rewritten
-        if term.variable == target:
-            return term  # target rebound here — substitution stops
-        if _spelled_like_a_free_variable(term.variable, fv_repl):
-            # The slash set names variables too (plain strings, so no walk of the
-            # matrix can see them): a fresh binder called like one of them would
-            # silently rewire the independence set.
-            fresh = Variable(_fresh_binder_name(
-                term.variable, term.formula, target, replacement, fv_repl,
-                slashed=term.slashed))
-            new_formula = _rename(term.formula, term.variable, fresh)
-            return replace(term, variable=fresh,
-                           formula=_subst(new_formula, target, replacement, fv_repl))
-        return replace(term, formula=_subst(term.formula, target, replacement, fv_repl))
-    if isinstance(term, (Count, Cardinality, SortedCount, SortedCardinality)):
-        # Count / Cardinality (and sorted variants) bind their variable over the
-        # matrix — same shadowing / capture-avoidance rules as Quantifier (replace()
-        # preserves Count's op/n and the sorted variants' sort).
-        if term.variable == target:
-            return term  # target rebound here — substitution stops
-        if _spelled_like_a_free_variable(term.variable, fv_repl):
-            fresh = Variable(_fresh_binder_name(
-                term.variable, term.formula, target, replacement, fv_repl))
-            new_formula = _rename(term.formula, term.variable, fresh)
-            return replace(term, variable=fresh,
-                           formula=_subst(new_formula, target, replacement, fv_repl))
-        return replace(term, formula=_subst(term.formula, target, replacement, fv_repl))
-    # Structural: Atom, Function, Application, Not, and the binary connectives.
-    # The binders above handle capture avoidance; these are not binders, so just
-    # substitute into every child.
-    return term.map_children(lambda c: _subst(c, target, replacement, fv_repl))
+    binding = term._binding()
+    if binding is None:
+        # Structural: Atom, Function, Application, Not, the binary connectives, the modal
+        # operators. These are not binders, so just substitute into every child.
+        return term.map_children(lambda c: _subst(c, target, replacement, free))
+    if target._NAMES is not None and (binding.kind, binding.name) == (target._NAMES[0], target.name):
+        return term  # target rebound here — substitution stops
+    scope = getattr(term, binding.scope_field)
+    if not _would_capture(term, target, replacement, free):
+        return replace(term, **{binding.scope_field: _subst(scope, target, replacement, free)})
+    # The new name avoids the target as well as the scope and the replacement: the renamed scope
+    # is substituted next. The slash set of an IF-logic binder names variables too.
+    fresh = _fresh_bound_name(binding.kind, binding.name, _binder_avoid(
+        binding.name, scope, target, replacement, getattr(term, "slashed", ())))
+    renamed = _rename_symbol(scope, (binding.kind, binding.name), fresh)
+    return _with_bound_name(term, fresh, _subst(renamed, target, replacement, free))
+
+
+#: Fields that hold a Node which is no formula, in a node that is a formula.
+_NO_FORMULA_FIELDS = frozenset({"variable", "param", "agent", "group", "nominal", "n", "args",
+                                "func", "arg", "body"})
+
+
+def _name_worlds(node: Node) -> Node:
+    """Read a variable or constant that stands where a formula has to as the nominal of its name.
+
+    ``λi. ◇i`` binds the nominal ``i``. Its argument is parsed as a term, because the text does not
+    say which it is, so contracting ``(λi. ◇i)(j)`` puts the term ``j`` under ``◇``. A term has no
+    truth value; the bare name in formula position is the nominal, as it is when it is parsed there.
+    """
+    from ._hybrid_nodes import Nominal
+    if not node._IS_TERM:
+        for field in fields(node):
+            child = getattr(node, field.name)
+            if field.name not in _NO_FORMULA_FIELDS and isinstance(child, (Variable, Constant)):
+                node = replace(node, **{field.name: Nominal(child.name)})
+    return node.map_children(_name_worlds)
 
 
 def substitute(term: Node, target, replacement: Node) -> Node:
@@ -1140,42 +1209,70 @@ def substitute(term: Node, target, replacement: Node) -> Node:
 
     ``target`` is a LambdaVar (beta-reduction) or a Variable (grounding a quantified
     object variable into a Constant). Returns a new Node; the input is never mutated.
+
+    No free name of the replacement is bound by the result, whatever kind of name it is: a
+    variable or parameter, a predicate under ``∀P`` / ``∃P``, a nominal under ``↓i``. The binder is
+    renamed first. It is renamed too where only the TEXT of the result would bind the name: an agent
+    ``K_a`` under ``∀a``, a predicate ``P`` under ``λP``.
     """
-    return _subst(term, target, replacement, free_variables(replacement))
+    result = _subst(term, target, replacement, free_symbols(replacement))
+    if isinstance(target, LambdaVar) and isinstance(replacement, (Variable, Constant)):
+        return _name_worlds(result)
+    return result
+
+
+def _weak_head(node: Node, steps: list) -> Node:
+    """Contract the redex at the head of ``node`` until there is none: only the function part of an
+    application is reduced, nothing under a ``λ`` and nothing in an argument."""
+    # Iterative in the contractions, so that a divergent term (e.g. Omega) hits the step counter
+    # before Python's recursion limit.
+    while isinstance(node, Application):
+        func = _weak_head(node.func, steps)
+        if not isinstance(func, Lambda):
+            return Application(func, node.arg)
+        steps[0] += 1
+        if steps[0] > BETA_REDUCTION_LIMIT:
+            raise ReductionLimitError(
+                f"beta-reduction exceeded {BETA_REDUCTION_LIMIT} steps; "
+                "term may not be strongly normalizing."
+            )
+        node = substitute(func.body, func.param, node.arg)
+    return node
 
 
 def _beta_reduce(node: Node, steps: list) -> Node:
-    # The Application case is iterative so that divergent terms (e.g. Omega) hit the step
-    # counter before Python's recursion limit.  All other cases recurse normally.
-    while True:
-        if isinstance(node, Application):
-            func = _beta_reduce(node.func, steps)
-            if isinstance(func, Lambda):
-                steps[0] += 1
-                if steps[0] > BETA_REDUCTION_LIMIT:
-                    raise ReductionLimitError(
-                        f"beta-reduction exceeded {BETA_REDUCTION_LIMIT} steps; "
-                        "term may not be strongly normalizing."
-                    )
-                node = substitute(func.body, func.param, node.arg)
-                continue  # reduce the substituted result in the same frame
-            return Application(func, _beta_reduce(node.arg, steps))
-        if isinstance(node, (Variable, LambdaVar, Constant, Number, SortedConstant)):
-            return node  # leaves
-        # Structural (Lambda, Quantifier, SortedQuantifier, Atom, Function, Not,
-        # and the binary connectives): reduce inside every child. Bound-variable
-        # fields are leaves, so they pass through unchanged.
-        return node.map_children(lambda c: _beta_reduce(c, steps))
+    # Normal order: a redex is contracted before anything inside its ``λ`` or its argument is
+    # reduced. A redex in there may have no normal form and still not matter, because the
+    # contraction drops it, so this order alone reaches the normal form of every term that has one.
+    node = _weak_head(node, steps)
+    if isinstance(node, (Variable, LambdaVar, Constant, Number, SortedConstant)):
+        return node  # leaves
+    # Structural (an Application without a redex at its head, Lambda, Quantifier,
+    # SortedQuantifier, Atom, Function, Not, and the binary connectives): reduce inside
+    # every child. Bound-variable fields are leaves, so they pass through unchanged.
+    return node.map_children(lambda c: _beta_reduce(c, steps))
 
 
 def beta_reduce(node: Node) -> Node:
     """Reduce node to beta-normal form using normal-order strategy.
 
-    Raises ReductionLimitError if more than BETA_REDUCTION_LIMIT steps are taken.
+    The leftmost of the outermost redexes is contracted first, so a term that has a normal form
+    reaches it, also where a part of it has none: ``(λf. f(Ω))(λz. Q)`` is ``Q``.
+
+    Raises ReductionLimitError if more than BETA_REDUCTION_LIMIT steps are taken, or if the
+    contractions nest the result deeper than the interpreter can recurse, which is how a term
+    whose every contraction leaves another redex further inside ends (``(λx. ¬x(x))(λx. ¬x(x))``).
     Returns a new Node; the input is never mutated.
     """
     steps = [0]
-    return _beta_reduce(node, steps)
+    try:
+        return _beta_reduce(node, steps)
+    except RecursionError:
+        if not steps[0]:
+            raise           # nothing was contracted: the formula itself is nested that deep
+        raise ReductionLimitError(
+            f"beta-reduction nested the term deeper than the recursion limit after {steps[0]} "
+            "steps; term may not be strongly normalizing.") from None
 
 
 # =========================
@@ -1250,77 +1347,112 @@ def beta_eta_normalize(node: Node) -> Node:
 # Lambda scope resolution
 # =========================
 
+class LambdaParameterError(ParsingError):
+    """Raised when a lambda parameter's name stands where no parameter can.
+
+    A lambda binds every occurrence of its name in its scope. In three places the syntax has room
+    for a plain name only: the world of ``@i``, the slash set of ``∃y/{x}``, and a constant with a
+    sort annotation (``foo:Human``). A parameter cannot be put there, and leaving the name as it is
+    would bind it in one part of the body and not in another, so the formula is refused. A
+    ParsingError, so a caller that catches the parser's error type catches this one.
+    """
+
+    def __init__(self, name: str, where: str):
+        self.args = (
+            f"SCOPE_ERROR: the lambda parameter {name!r} occurs {where}, where the syntax takes a "
+            f"plain name and no parameter. Rename the parameter, or the name that is meant there.",)
+
+    def __str__(self):
+        return self.args[0]
+
+
+def _refuse_parameter(name: str, bound: frozenset, where: str) -> None:
+    """Raise :class:`LambdaParameterError` if ``name`` is lambda-bound."""
+    if name in bound:
+        raise LambdaParameterError(name, where)
+
+
 def _resolve(node: Node, bound: frozenset) -> Node:
     """Top-down resolver threading the frozenset of currently lambda-bound names."""
-    if isinstance(node, Variable):
-        return LambdaVar(node.name) if node.name in bound else node
-    if isinstance(node, PredicateTerm):
-        # A predicate name in ARGUMENT position, under a lambda binder of
-        # the same name: the binder captures it exactly as it captures an
-        # individual variable.
-        return LambdaVar(node.name) if node.name in bound else node
-    if isinstance(node, (LambdaVar, Constant, Number, SortedConstant)):
+    if isinstance(node, _QuotedConstant):
+        return Constant(node.name)      # quoted: the constant of that name, never a parameter
+    if isinstance(node, _QuotedSortedConstant):
+        return SortedConstant(node.name, node.sort)
+    if isinstance(node, (LambdaVar, Number)):
         return node
-    if isinstance(node, Lambda):
-        return Lambda(node.param, _resolve(node.body, bound | {node.param.name}))
-    if isinstance(node, Quantifier):
-        # quantifier shadows any outer lambda of the same name — remove from bound set
-        return Quantifier(node.type, node.variable,
-                          _resolve(node.formula, bound - {node.variable.name}))
-    if isinstance(node, SortedQuantifier):
-        return SortedQuantifier(node.type, node.variable, node.sort,
-                                _resolve(node.formula, bound - {node.variable.name}))
-    if isinstance(node, (Count, Cardinality, SortedCount, SortedCardinality,
-                         SlashedExists)):
-        # Counting / cardinality / slashed binders shadow an outer lambda of the
-        # same name, exactly like a quantifier (replace() keeps op/n/sort/slash).
-        return replace(node, formula=_resolve(node.formula, bound - {node.variable.name}))
-    if isinstance(node, Atom):
+    if isinstance(node, Constant):
+        # A bare NAME is the parameter of that name. A constant whose name is no bare word
+        # ('x', 'Alice') has a quoted text only, so it was never one.
+        return LambdaVar(node.name) if node.name in bound and is_bare_constant(node.name) else node
+    if isinstance(node, SortedConstant):
+        if is_bare_constant(node.name):
+            _refuse_parameter(node.name, bound, f"with a sort annotation ({node.name}:{node.sort})")
+        return node
+    if isinstance(node, (Atom, Function)):
+        # The head of an application can be the parameter: λP. P(x), λfoo. P(foo(x)).
+        name = node.predicate if isinstance(node, Atom) else node.name
         resolved_args = tuple(_resolve(a, bound) for a in node.args)
-        if node.predicate in bound:
-            result: Node = LambdaVar(node.predicate)
+        if name in bound:
+            result: Node = LambdaVar(name)
             for arg in resolved_args:
                 result = Application(result, arg)
             return result  # zero-arg → bare LambdaVar; n-arg → left-nested Application
-        return Atom(node.predicate, resolved_args)
-    if isinstance(node, Function):
-        # Function names can be lambda-bound (e.g. λfoo. P(foo(x)) parses body as
-        # Atom("P", [Function("foo", ...)]) because NAME "(" termlist ")" → function_).
-        resolved_args = tuple(_resolve(a, bound) for a in node.args)
-        if node.name in bound:
-            result = LambdaVar(node.name)
-            for arg in resolved_args:
-                result = Application(result, arg)
-            return result
-        return Function(node.name, resolved_args)
+        return type(node)(name, resolved_args)
     if not is_dataclass(node):
         raise TypeError(f"resolve_lambda_scope: unknown node type {type(node).__name__}")
-    # Structural: Not, the binary connectives, and Application introduce no
-    # binders — recurse into every child with the same bound set.
-    return node.map_children(lambda c: _resolve(c, bound))
+    if node._NAMES is not None:
+        # The other occurrences of a name: a variable, a predicate name in argument
+        # position, a nominal.
+        return LambdaVar(node.name) if node.name in bound else node
+    nominal = getattr(node, "nominal", None)
+    if nominal is not None:
+        _refuse_parameter(nominal.name, bound, f"as the world of @{nominal.name}")
+    for name in getattr(node, "slashed", ()):
+        _refuse_parameter(name, bound, f"in the slash set of ∃{node.variable.name}/{{…}}")
+    binding = node._binding()
+    if binding is None:
+        # Structural: the connectives, the modal operators and Application introduce no
+        # binders — recurse into every child with the same bound set.
+        return node.map_children(lambda c: _resolve(c, bound))
+    # The innermost binder of a name wins, whatever kind of binder it is: λ adds the name to the
+    # bound set, and any other (a quantifier over objects or predicates, a counting or cardinality
+    # binder, ↓) shadows an outer λ of the same name.
+    inner = bound | {binding.name} if binding.kind == "lambda" else bound - {binding.name}
+    return replace(node, **{binding.scope_field: _resolve(getattr(node, binding.scope_field), inner)})
 
 
 def resolve_lambda_scope(node: Node) -> Node:
     """Rewrite body occurrences of lambda-bound names using lexical scope.
 
     After parsing, lambda parameters are LambdaVar but body occurrences keep
-    their default parse types (Variable for single-letter params, Atom for
-    predicate-class params). This pass performs two rewrites driven by the
-    current lambda-bound set:
+    their default parse types (Variable for single-letter params, Constant for a
+    name, Atom for predicate-class params). This pass rewrites every occurrence of
+    a lambda-bound name, whatever type the lexer gave it:
 
-    1. Variable(name) whose name is lambda-bound → LambdaVar(name).
+    1. Variable(name), Constant(name), Nominal(name) or PredicateTerm(name) whose name
+       is lambda-bound → LambdaVar(name). The agents of ``K_a`` and ``E_{a,b}`` are such
+       terms and are rewritten too.
     2. Atom(pred, args) or Function(name, args) whose pred/name is lambda-bound
        → left-nested curried Application over LambdaVar(pred/name) and the
        recursively resolved args. Zero args → bare LambdaVar.
 
+    A constant the text wrote in quotes is the constant and is left alone: ``λfoo. P('foo')``
+    applies ``P`` to the constant ``foo``. The parser runs this pass once, on the tree that
+    still knows which constants were quoted; on a finished formula, a second run would take
+    such a constant for the parameter.
+
     Scope rules — innermost binder wins:
 
     - Lambda(p, body): p.name is ADDED to the bound set for body.
-    - Quantifier / SortedQuantifier(_, v, _, body): v.name is REMOVED from the
-      bound set for body. The quantifier shadows any outer lambda of the same
-      name; inside the quantifier, the name is logical (Variable), not lambda-bound.
+    - Every other binder (``∀x``, ``∃≥n x``, ``|{x : …}|``, ``∃x/{y}``, ``∀P``, ``↓i``): the
+      bound name is REMOVED from the bound set for its scope. It shadows any outer
+      lambda of the same name; inside it, the name is the quantifier's own.
 
     Returns a new Node; the input is never mutated.
+
+    Raises:
+        LambdaParameterError: a lambda-bound name stands in a position that takes no parameter
+            (the world of ``@i``, a slash set, a constant with a sort annotation).
     """
     return _resolve(node, frozenset())
 
@@ -1390,6 +1522,72 @@ def _uni_prec(node) -> float:
     return _UNI_BASE_PREC.get(cls, 5)
 
 
+#: The binders that enclose what is being rendered: ``(name -> kind of its innermost binder,
+#: names some binder of object variables binds)``. A context variable for the reason
+#: :data:`_BARE_CONSTANTS` is one.
+_ENCLOSING_BINDERS: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
+    "unicode_logic_kit_enclosing_binders", default=({}, frozenset()))
+
+
+def _uni_scope(node, min_prec: float) -> str:
+    """Render the scope of the binder ``node``, parenthesised like :func:`_uni_wrap` does."""
+    binding = node._binding()
+    scope = getattr(node, binding.scope_field)
+    innermost, objects = _ENCLOSING_BINDERS.get()
+    if binding.kind == "individual":
+        objects = objects | {binding.name}
+    token = _ENCLOSING_BINDERS.set(({**innermost, binding.name: binding.kind}, objects))
+    try:
+        s = _uni(scope)
+    finally:
+        _ENCLOSING_BINDERS.reset(token)
+    return f"({s})" if _uni_prec(scope) < min_prec else s
+
+
+def _uni_name(name: str, kind: str) -> str:
+    """The bare text of a name of the given kind, refused where the text would say another thing.
+
+    The parser gives a bare name to the innermost binder of that name, whatever kind of name the
+    node holds: under ``λP.`` the predicate ``P`` reads as the parameter, and under an inner
+    ``∀x`` the parameter ``x`` of an outer ``λ`` reads as the quantified variable. Such a name has
+    no quoted form (only a constant has), so a node that holds one there has no text. A
+    substitution of the kit renames the binder and never builds one. A key (:func:`key_text`) is no
+    formula text and is never refused.
+
+    Raises:
+        ValueError: the text would bind the name, or bind it otherwise than the node does.
+    """
+    innermost, objects = _ENCLOSING_BINDERS.get()
+    if name not in innermost or _BARE_CONSTANTS.get():
+        return name
+    if ((innermost[name] == "lambda") != (kind == "lambda")
+            or (kind == "agent" and name in objects)):
+        what = {"individual": "variable", "lambda": "lambda parameter",
+                "agent": "constant agent"}.get(kind, kind)
+        raise ValueError(
+            f"to_unicode_str: the {what} {name!r} stands in the scope of a binder of the same name "
+            f"that does not bind it, and the text of the formula would say that it does. Rename the "
+            f"binder or the {what}; substitute() and beta_reduce() rename a binder themselves.")
+    return name
+
+
+def _uni_agent(agent) -> Optional[str]:
+    """The name an agent term is written by in a subscript, or ``None`` for a term that is no name.
+
+    ``K_a`` carries the name of a variable, a parameter or a constant. Any other term (a function
+    application that a beta-reduction put there, a constant with its sort) is written whole, in
+    braces, never by its head symbol: ``K_{father(alice)}``. The grammar has no such subscript, so
+    the text does not read back as another formula.
+    """
+    if isinstance(agent, str):
+        return agent
+    if type(agent) is Constant:
+        return _uni_name(agent.name, "agent")
+    if agent._NAMES is not None and not agent._child_nodes() and not hasattr(agent, "sort"):
+        return _uni_name(agent.name, agent._NAMES[0])
+    return None
+
+
 def _uni_wrap(node, min_prec: float) -> str:
     """Render node, parenthesising it when it binds looser than the slot allows."""
     s = _uni(node)
@@ -1419,9 +1617,10 @@ def _uni_atom(node) -> str:
     if not node.args and node.predicate in _TRUTH_GLYPH:
         # The truth constants, which every unicode grammar mode reads back.
         return _TRUTH_GLYPH[node.predicate][0]
+    name = _uni_name(node.predicate, "predicate")
     if not node.args:
-        return node.predicate
-    return f"{node.predicate}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
+        return name
+    return f"{name}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
 
 
 def _uni_term_prec(node) -> int:
@@ -1490,8 +1689,17 @@ def key_text(node) -> str:
 
 
 def _constant_name_text(name) -> str:
-    """The text of the name of a constant in the rendering that is running."""
-    return name if _BARE_CONSTANTS.get() else constant_text(name)
+    """The text of the name of a constant in the rendering that is running.
+
+    Under a ``λ`` of its name a constant is quoted although its bare name is a word: ``λfoo. P(foo)``
+    applies ``P`` to the parameter and ``λfoo. P('foo')`` to the constant.
+    """
+    if _BARE_CONSTANTS.get():
+        return name
+    text = constant_text(name)
+    if text == name and _ENCLOSING_BINDERS.get()[0].get(name) == "lambda":
+        return f"'{name}'"
+    return text
 
 
 def _uni_term(node) -> str:
@@ -1513,7 +1721,7 @@ def _uni_term(node) -> str:
     if cls == "Constant":
         return _constant_name_text(node.name)
     if cls in ("Variable", "LambdaVar", "PredicateTerm"):
-        return node.name
+        return _uni_name(node.name, node._NAMES[0])
     if cls == "Number":
         return _number_text(node.value)
     if cls == "SortedConstant":
@@ -1523,22 +1731,24 @@ def _uni_term(node) -> str:
         return f"μ({_uni_term(node.entity)}, {_uni_term(node.dimension)})"
     if cls == "Cardinality":
         # |{v : φ}| — a set-cardinality term; φ renders at the full formula level.
-        return "|{" + node.variable.name + " : " + _uni(node.formula) + "}|"
+        return "|{" + node.variable.name + " : " + _uni_scope(node, 0) + "}|"
     if cls == "SortedCardinality":
         # |{v:S : φ}| — a sort-restricted set-cardinality term.
         return ("|{" + node.variable.name + ":" + node.sort + " : "
-                + _uni(node.formula) + "}|")
+                + _uni_scope(node, 0) + "}|")
     if cls == "Function":
         if node.name in _UNI_ARITH_OPS and len(node.args) == 2:
             p = _uni_term_prec(node)
             left = _uni_term_wrap(node.args[0], p, is_right=False)
             right = _uni_term_wrap(node.args[1], p, is_right=True)
             return f"{left} {node.name} {right}"
-        return f"{node.name}(" + ", ".join(_uni_term(a) for a in node.args) + ")"
+        return (f"{_uni_name(node.name, 'function')}("
+                + ", ".join(_uni_term(a) for a in node.args) + ")")
     if cls == "Application":
         head, args = _uni_spine(node)
         if isinstance(head, (LambdaVar, Variable, Constant)) and args:
-            return f"{head.name}(" + ", ".join(_uni_term(a) for a in args) + ")"
+            return (f"{_uni_name(head.name, head._NAMES[0])}("
+                    + ", ".join(_uni_term(a) for a in args) + ")")
         return f"({_uni(node.func)})({_uni(node.arg)})"
     # Atoms / other formula nodes are not valid terms; best-effort fall-through.
     return _uni(node)
@@ -1565,10 +1775,11 @@ def _uni(node) -> str:
             # wrapped at the prefix level.
             return spec.unicode + _uni_wrap(node.formula, 4)
         if fix == "agent_prefix":
-            # K_<agent> / B_<agent>: glyph, agent's name, space, then wrapped operand.
+            # K_<agent> / B_<agent>: glyph, the agent, space, then wrapped operand.
             # The agent is a term (Variable/Constant); a bare string is also accepted.
-            agent = node.agent
-            agent = agent if isinstance(agent, str) else getattr(agent, "name", None) or agent.to_unicode_str()
+            agent = _uni_agent(node.agent)
+            if agent is None:
+                agent = "{" + _uni_term(node.agent) + "}"
             return f"{spec.unicode}{agent} " + _uni_wrap(node.formula, 4)
         if fix == "binary_until":
             # Ⓤ right-assoc: left slot same_level_ops (≥3), right slot until (≥2.5).
@@ -1585,26 +1796,26 @@ def _uni(node) -> str:
             return f"{left} {spec.unicode} {right}"
 
     if cls == "Quantifier":
-        return f"{node.type}{node.variable.name} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.variable.name} " + _uni_scope(node, 4)
     if cls == "Count":
         # ∃≥n / ∃≤n / ∃=n x  body  (binds as tightly as a quantifier).
         return (f"{_COUNT_OPS[node.op]}{node.n.value} {node.variable.name} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "SortedCount":
         # ∃≥n / ∃≤n / ∃=n x:S  body  (sorted counting quantifier).
         return (f"{_COUNT_OPS[node.op]}{node.n.value} {node.variable.name}:{node.sort} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "SlashedExists":
         # ∃x/{y, z}  body  (IF-logic slashed existential; binds like a quantifier).
         return (f"∃{node.variable.name}/{{{', '.join(node.slashed)}}} "
-                + _uni_wrap(node.formula, 4))
+                + _uni_scope(node, 4))
     if cls == "Nominal":
         # A hybrid nominal renders as its bare (NAME-legal) name.
-        return node.name
+        return _uni_name(node.name, "nominal")
     if cls == "Down":
         # ↓x.body  (binds as tightly as a quantifier — see _UNI_BASE_PREC; the
         # "." separator mirrors the grammar and Lambda's own "λx. body").
-        return f"↓{node.variable.name}." + _uni_wrap(node.formula, 4)
+        return f"↓{node.variable.name}." + _uni_scope(node, 4)
     if cls == "One":
         # The multiplicative unit of the linear mode.
         return "𝟙"
@@ -1624,15 +1835,15 @@ def _uni(node) -> str:
         # The dependence atom =(t1, …, tn); terms render at the term level.
         return "=(" + ", ".join(_uni_term(a) for a in node.args) + ")"
     if cls == "SortedQuantifier":
-        return f"{node.type}{node.variable.name}:{node.sort} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.variable.name}:{node.sort} " + _uni_scope(node, 4)
     if cls == "SecondOrderQuantifier":
         # Arity is NOT printed: it is re-inferred from the body on re-parse, so
         # printing it would break the round-trip. e.g. ∀P P(x, y).
-        return f"{node.type}{node.predicate} " + _uni_wrap(node.formula, 4)
+        return f"{node.type}{node.predicate} " + _uni_scope(node, 4)
 
     if cls == "Lambda":
         # Body extends rightward through the whole formula; never wrapped here.
-        return f"λ{node.param.name}. " + _uni(node.body)
+        return f"λ{node.param.name}. " + _uni_scope(node, 0)
     if cls == "Application":
         # (func)(arg): both sides are delimited by parens in the grammar.
         return f"({_uni(node.func)})({_uni(node.arg)})"
@@ -1661,18 +1872,32 @@ _LATEX_COMPARE = {
 
 _LATEX_ARITH = {"+": "+", "-": "-", "*": "\\cdot", "/": "/"}
 
-_LATEX_QUANT = {"∀": "\\forall", "forall": "\\forall", "∃": "\\exists", "exists": "\\exists"}
+_LATEX_QUANT = {"∀": "\\forall", "∃": "\\exists"}
+
+
+#: The ten characters LaTeX does not read as themselves, and what writes each in math mode.
+_LATEX_SPECIALS = str.maketrans({
+    "\\": "\\backslash ", "{": "\\{", "}": "\\}", "$": "\\$", "&": "\\&", "#": "\\#",
+    "%": "\\%", "_": "\\_", "^": "\\hat{\\ }", "~": "\\tilde{\\ }",
+})
 
 
 def _latex_escape(name: str) -> str:
-    """Escape LaTeX math-mode specials in a verbatim symbol name.
+    """A symbol name as LaTeX math-mode text, with every LaTeX special escaped.
 
-    Only the underscore can occur in a grammar-produced name (a c_-prefixed
-    constant such as ``c_zero``); left bare it would be read as the subscript
-    operator, so it is backslash-escaped. Other name classes (variables,
-    predicates, functions, sorts) cannot contain LaTeX specials.
+    Every place that writes a name of the formula writes it through this function: a constant (in
+    quotes it may hold any character, ``'50% off'``), and also a variable, a predicate
+    (``Has_bond_to``), a function, a sort, an agent and a nominal. Left bare, ``%`` would
+    turn the rest of the formula into a comment and ``_`` would be the subscript operator.
     """
-    return name.replace("_", "\\_")
+    return name.translate(_LATEX_SPECIALS)
+
+
+def _latex_agent(agent) -> str:
+    """An agent term as the text of a subscript: its name, or the whole term when it is no name."""
+    if isinstance(agent, str):
+        return _latex_escape(agent)
+    return _latex_term(agent)
 
 
 def _latex_wrap(node, min_prec: float) -> str:
@@ -1697,7 +1922,7 @@ def _latex_term(node) -> str:
     if cls == "Number":
         return _number_text(node.value)
     if cls == "SortedConstant":
-        return f"{_latex_escape(node.name)}{{:}}\\mathrm{{{node.sort}}}"
+        return f"{_latex_escape(node.name)}{{:}}\\mathrm{{{_latex_escape(node.sort)}}}"
     if cls == "Measure":
         return f"\\mu({_latex_term(node.entity)}, {_latex_term(node.dimension)})"
     if cls == "Cardinality":
@@ -1705,7 +1930,7 @@ def _latex_term(node) -> str:
                 + _latex(node.formula) + "\\}\\rvert")
     if cls == "SortedCardinality":
         return ("\\lvert\\{" + _latex_escape(node.variable.name)
-                + "{:}\\mathrm{" + node.sort + "} : "
+                + "{:}\\mathrm{" + _latex_escape(node.sort) + "} : "
                 + _latex(node.formula) + "\\}\\rvert")
     if cls == "Function":
         if node.name in _UNI_ARITH_OPS and len(node.args) == 2:
@@ -1719,11 +1944,11 @@ def _latex_term(node) -> str:
             if _uni_term_prec(right) < p or (_uni_term_prec(right) == p):
                 rs = f"({rs})"
             return f"{ls} {_LATEX_ARITH[node.name]} {rs}"
-        return f"{node.name}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
+        return f"{_latex_escape(node.name)}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
     if cls == "Application":
         head, args = _uni_spine(node)
         if isinstance(head, (LambdaVar, Variable, Constant)) and args:
-            return f"{head.name}(" + ", ".join(_latex_term(a) for a in args) + ")"
+            return f"{_latex_escape(head.name)}(" + ", ".join(_latex_term(a) for a in args) + ")"
         return f"({_latex(node.func)})({_latex(node.arg)})"
     return _latex(node)
 
@@ -1733,9 +1958,10 @@ def _latex_atom(node) -> str:
         return f"{_latex_term(node.args[0])} {_LATEX_COMPARE[node.predicate]} {_latex_term(node.args[1])}"
     if not node.args and node.predicate in _TRUTH_GLYPH:
         return _TRUTH_GLYPH[node.predicate][1]
+    name = _latex_escape(node.predicate)
     if not node.args:
-        return node.predicate
-    return f"{node.predicate}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
+        return name
+    return f"{name}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
 
 
 def _latex(node) -> str:
@@ -1758,9 +1984,8 @@ def _latex(node) -> str:
         if fix == "prefix":
             return spec.latex + _latex_wrap(node.formula, 4)
         if fix == "agent_prefix":
-            agent = node.agent
-            agent = agent if isinstance(agent, str) else getattr(agent, "name", None) or agent.to_unicode_str()
-            return f"{spec.latex}_{{{agent}}} " + _latex_wrap(node.formula, 4)
+            agent = node.agent.name if type(node.agent).__name__ == "Nominal" else node.agent
+            return f"{spec.latex}_{{{_latex_agent(agent)}}} " + _latex_wrap(node.formula, 4)
         if fix == "binary_until":
             return f"{_latex_wrap(node.left, 3)} {spec.latex} {_latex_wrap(node.right, 2.5)}"
         if fix == "binary_iff":
@@ -1773,18 +1998,20 @@ def _latex(node) -> str:
             return f"{left} {spec.latex} {right}"
 
     if cls == "Quantifier":
-        return f"{_LATEX_QUANT[node.type]} {node.variable.name}\\, " + _latex_wrap(node.formula, 4)
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.variable.name)}\\, "
+                + _latex_wrap(node.formula, 4))
     if cls == "Count":
         rel = {"ge": "\\geq", "le": "\\leq", "eq": "="}[node.op]
-        return (f"\\exists^{{{rel} {node.n.value}}} {node.variable.name}\\, "
+        return (f"\\exists^{{{rel} {node.n.value}}} {_latex_escape(node.variable.name)}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SortedCount":
         rel = {"ge": "\\geq", "le": "\\leq", "eq": "="}[node.op]
-        return (f"\\exists^{{{rel} {node.n.value}}} {node.variable.name}{{:}}\\mathrm{{{node.sort}}}\\, "
+        return (f"\\exists^{{{rel} {node.n.value}}} {_latex_escape(node.variable.name)}"
+                f"{{:}}\\mathrm{{{_latex_escape(node.sort)}}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SlashedExists":
         slashed = ", ".join(_latex_escape(n) for n in node.slashed)
-        return (f"\\exists {node.variable.name} / \\{{{slashed}\\}}\\, "
+        return (f"\\exists {_latex_escape(node.variable.name)} / \\{{{slashed}\\}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "Nominal":
         return f"\\mathsf{{{_latex_escape(node.name)}}}"
@@ -1805,14 +2032,16 @@ def _latex(node) -> str:
     if cls == "Dependence":
         return "{=}(" + ", ".join(_latex_term(a) for a in node.args) + ")"
     if cls == "SortedQuantifier":
-        return (f"{_LATEX_QUANT[node.type]} {node.variable.name}{{:}}\\mathrm{{{node.sort}}}\\, "
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.variable.name)}"
+                f"{{:}}\\mathrm{{{_latex_escape(node.sort)}}}\\, "
                 + _latex_wrap(node.formula, 4))
     if cls == "SecondOrderQuantifier":
         # Arity is not rendered (mirrors the Unicode renderer). e.g. \forall P\, P(x).
-        return f"{_LATEX_QUANT[node.type]} {node.predicate}\\, " + _latex_wrap(node.formula, 4)
+        return (f"{_LATEX_QUANT[node.type]} {_latex_escape(node.predicate)}\\, "
+                + _latex_wrap(node.formula, 4))
 
     if cls == "Lambda":
-        return f"\\lambda {node.param.name}.\\, " + _latex(node.body)
+        return f"\\lambda {_latex_escape(node.param.name)}.\\, " + _latex(node.body)
     if cls == "Application":
         return f"({_latex(node.func)})({_latex(node.arg)})"
 
@@ -1844,6 +2073,32 @@ NODE_CLASSES.update({
 # =========================
 # MSFL Reductions
 # =========================
+
+def _keep_sort_guards_free(node: Node) -> Node:
+    """``node`` with every predicate quantifier renamed that would capture the guard of a sort.
+
+    A reduction of sorted nodes writes the sort ``S`` as the unary predicate ``S``: ``∀x:S φ``
+    becomes ``∀x (S(x) → φ)``. Inside the scope of ``∀S`` that guard would be the bound predicate and
+    not the sort, and the reduced formula would have another truth value. The bound name is the
+    quantifier's own, so it is renamed (``∀S_0``), and only where a sort of its name stands in its
+    scope. Every reduction that writes a guard starts here: :func:`to_fol` and
+    :func:`lower_counting`.
+    """
+    taken = set(symbol_names(node))
+
+    def rec(current: Node) -> Node:
+        binding = current._binding()
+        if binding is not None and binding.kind == "predicate":
+            scope = getattr(current, binding.scope_field)
+            if any(getattr(inner, "sort", None) == binding.name for inner in scope.walk()):
+                fresh = _fresh_bound_name("predicate", binding.name, frozenset(taken))
+                taken.add(fresh)
+                current = _with_bound_name(
+                    current, fresh, _rename_symbol(scope, ("predicate", binding.name), fresh))
+        return current.map_children(rec)
+
+    return rec(node) if any(isinstance(n, _SORTED_NODE_TYPES) for n in node.walk()) else node
+
 
 def _reduce_nl_nodes(n: Node) -> Node:
     """Reduce the natural-language nodes with a classical reading to plain FOL.
@@ -1992,7 +2247,9 @@ def to_fol(node: Node, include_sort_facts: bool = False) -> Node:
        counterparts (And/Or/Not/Implies/Iff); sort annotations are preserved.
     2. _relativize() — replaces SortedQuantifier with a guarded plain
        Quantifier; replaces SortedConstant with a plain Constant and collects
-       sort-membership atoms as a side-effect.
+       sort-membership atoms as a side-effect. A predicate quantifier with the
+       name of a sort (``∀S … ∀x:S φ``) is renamed first, because it would bind
+       the guard ``S(x)`` (``∀S_0 … ∀x (S(x) → φ)``).
     3. _reduce_nl_nodes() — collapses ``Contrast`` to ``And`` and expands
        ``Count`` (including a relativized ``SortedCount``) via the
        distinct-witnesses encoding, so the returned node honours the
@@ -2012,7 +2269,7 @@ def to_fol(node: Node, include_sort_facts: bool = False) -> Node:
     Returns:
         A Node built from classical FOL constructs only.
     """
-    msfol = node.to_msfol()
+    msfol = _keep_sort_guards_free(node.to_msfol())
     facts: list = []
     fol = _reduce_nl_nodes(msfol._relativize(facts))
     if include_sort_facts and facts:
@@ -2193,12 +2450,19 @@ def lower_counting(node: Node, avoid_names=None) -> Node:
     ``avoid_names`` is the set of every name of the whole problem (see
     :func:`~unicode_logic_kit.fol._identifiers.symbol_names`); the witnesses are fresh
     against it and are added to it, so that the expansions of one problem mint distinct
-    names. ``None`` avoids only the names of ``node`` itself.
+    names. ``None`` avoids only the names of ``node`` itself. A predicate quantifier that
+    has the name of a sort in its scope is renamed, as :func:`to_fol` does, so that it does
+    not bind the guard.
 
     Raises:
         NotImplementedError: a bound beyond what :meth:`Count._expand` materialises.
     """
-    node = node.map_children(lambda child: lower_counting(child, avoid_names))
+    return _lower_counting(_keep_sort_guards_free(node), avoid_names)
+
+
+def _lower_counting(node: Node, avoid_names) -> Node:
+    """The recursion of :func:`lower_counting`."""
+    node = node.map_children(lambda child: _lower_counting(child, avoid_names))
     if isinstance(node, SortedCount):
         node = Count(node.op, node.n, node.variable,
                      And(Atom(node.sort, (node.variable,)), node.formula))

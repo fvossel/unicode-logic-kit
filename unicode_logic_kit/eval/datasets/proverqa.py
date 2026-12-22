@@ -84,8 +84,8 @@ FOL uses lower-case ``snake_case`` predicate identifiers with underscores
 (e.g. ``has_experienced_heartbreak``) and Capitalized proper-noun constants
 (e.g. ``Brecken``) — the OPPOSITE convention from this kit's own grammar
 (``unicode_logic_kit/fol/grammars/terminals.lark``: ``PREDICATE`` must start
-uppercase with no underscore, e.g. ``Cat``; the constant/function ``NAME``
-terminal must start lowercase with no underscore, e.g. ``tom`` — the
+uppercase, e.g. ``Cat``; the constant/function ``NAME`` terminal must start
+lowercase, e.g. ``tom``, and both may hold underscores — the
 convention FOLIO's and MALLS's gold data already happen to follow, which is
 WHY those two adapters' fixtures mostly parse and this one's does not).
 ProverQA's own README states its FOL was "validated through automated
@@ -114,11 +114,11 @@ uses the predicate ``resolves_conflict_peacefully`` (singular "conflict") in
 one ``nl2fol`` rule but ``resolves_conflicts_peacefully`` (plural
 "conflicts") in ``conclusion_fol`` — an internal predicate-name
 inconsistency verified present in the raw upstream file itself, not
-introduced by this adapter. It is exactly the kind of defect
-:func:`~unicode_logic_kit.eval.datasets.audit_examples` exists to surface (as
-an ``arity_conflict``/mismatched-signature symptom) IF the formulas parsed
-at all — here it is masked by the notation mismatch above, since neither
-formula parses in the first place.
+introduced by this adapter. No check finds it:
+:func:`~unicode_logic_kit.eval.datasets.audit_examples` compares the arities of
+one name across the formulas of an example, and these are two names of one
+arity each, which is a well-formed vocabulary. It shows in the answer only: the
+rule does not reach the conclusion.
 
 Upstream distribution format and this loader
 -----------------------------------------------
@@ -203,11 +203,12 @@ from typing import Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple, U
 from lark import Lark, Transformer
 from lark.exceptions import LarkError, VisitError
 
+from ...fol._identifiers import is_bare_constant, is_predicate_name, is_variable_name
 from ...fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Variable, Constant, free_variables,
 )
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, NameTable, _register_dataset_info, not_first_order
 
 __all__ = [
     "load_proverqa",
@@ -250,8 +251,10 @@ _register_dataset_info(
 #   * predicate ``has_experienced_heartbreak`` → ``HasExperiencedHeartbreak``
 #     (underscore parts joined, each part's FIRST letter upcased, interior
 #     capitalisation preserved — minimal change, not a re-styling),
-#   * constant ``Brecken`` → ``brecken`` (first letter downcased; snake_case
-#     constants fold the same way with camelCase joints),
+#   * constant ``Brecken`` → ``brecken`` (first letter downcased; ``New_York`` folds
+#     the same way with a camelCase joint, ``newYork``),
+#   * a name the kit's grammar reads in its place (``fol._identifiers`` is asked) is kept:
+#     the constant ``new_york``, the predicate ``Is_a``,
 #   * a term that lexes as a kit VARIABLE (``[a-z][0-9]*``) stays a variable.
 #
 # Two hard refusals keep the conversion honest: a constant whose converted
@@ -283,73 +286,53 @@ IDENT: /[A-Za-z][A-Za-z0-9_]*/
 %ignore WS
 """
 
-_KIT_PREDICATE_RE = re.compile(r"[A-Z][a-zA-Z0-9]*\Z")
-_KIT_CONSTANT_RE = re.compile(r"[a-z][a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*\Z")
-_KIT_VARIABLE_RE = re.compile(r"[a-z][0-9]*\Z")
-
-
 class _NameConverter:
     """Kit-convention renaming with a per-namespace injectivity guarantee.
 
     One instance spans ONE example (all premises + the conclusion), so a
     predicate keeps the same converted name everywhere it occurs and two
-    distinct source names can never collapse onto one target. ``pred_map`` /
-    ``const_map`` hold only the names that actually changed — exactly what
-    the loader records in ``meta["fol_name_mapping"]``.
+    distinct source names can never collapse onto one target. A name the kit's grammar reads
+    in its place is kept as it is.
     """
 
     def __init__(self) -> None:
-        self.pred_map: Dict[str, str] = {}
-        self.const_map: Dict[str, str] = {}
-        self._final: Dict[str, Dict[str, str]] = {"predicate": {}, "constant": {}}
-
-    def _claim(self, namespace: str, source: str, target: str) -> str:
-        owner = self._final[namespace].setdefault(target, source)
-        if owner != source:
-            raise ValueError(
-                f"proverqa: {namespace} names {owner!r} and {source!r} would "
-                f"both convert to {target!r} — the renaming must stay "
-                "injective, so this example cannot be converted.")
-        return target
+        self._names = NameTable("proverqa")
 
     def predicate(self, name: str) -> str:
-        if _KIT_PREDICATE_RE.match(name):
-            return self._claim("predicate", name, name)
+        if is_predicate_name(name):
+            return self._names.claim("predicate", name, name)
         parts = [p for p in name.split("_") if p]
         if not parts:
             raise ValueError(f"proverqa: predicate {name!r} is underscores only.")
         target = "".join(p[0].upper() + p[1:] for p in parts)
-        if not _KIT_PREDICATE_RE.match(target):
+        if not is_predicate_name(target):
             raise ValueError(
                 f"proverqa: predicate {name!r} does not convert to a legal "
                 f"kit predicate (got {target!r}).")
-        self._claim("predicate", name, target)
-        self.pred_map[name] = target
-        return target
+        return self._names.claim("predicate", name, target)
 
     def constant(self, name: str) -> str:
-        if _KIT_CONSTANT_RE.match(name):
-            return self._claim("constant", name, name)
+        if is_bare_constant(name):
+            return self._names.claim("constant", name, name)
         parts = [p for p in name.split("_") if p]
         if not parts:
             raise ValueError(f"proverqa: constant {name!r} is underscores only.")
         head = parts[0][0].lower() + parts[0][1:]
         target = head + "".join(p[0].upper() + p[1:] for p in parts[1:])
-        if _KIT_VARIABLE_RE.match(target):
+        if is_variable_name(target):
             raise ValueError(
                 f"proverqa: constant {name!r} would convert to {target!r}, "
                 "which this kit lexes as a VARIABLE — refusing the silent "
                 "semantics change.")
-        if not _KIT_CONSTANT_RE.match(target):
+        if not is_bare_constant(target):
             raise ValueError(
                 f"proverqa: constant {name!r} does not convert to a legal "
                 f"kit constant (got {target!r}).")
-        self._claim("constant", name, target)
-        self.const_map[name] = target
-        return target
+        return self._names.claim("constant", name, target)
 
     def mapping(self) -> Dict[str, Dict[str, str]]:
-        return {"predicates": dict(self.pred_map), "constants": dict(self.const_map)}
+        return {"predicates": self._names.changed("predicate"),
+                "constants": self._names.changed("constant")}
 
 
 class _ProverQATransformer(Transformer):
@@ -361,16 +344,16 @@ class _ProverQATransformer(Transformer):
 
     def _term(self, token) -> Node:
         name = str(token)
-        if _KIT_VARIABLE_RE.match(name):
+        if is_variable_name(name):
             return Variable(name)
         return Constant(self._conv.constant(name))
 
     def _binder(self, token) -> Variable:
         name = str(token)
-        if not _KIT_VARIABLE_RE.match(name):
+        if not is_variable_name(name):
             raise ValueError(
                 f"proverqa: quantified variable {name!r} is not a kit "
-                "variable token ([a-z][0-9]*) — refusing to guess a rename "
+                "variable token (one letter, then digits) — refusing to guess a rename "
                 "for a BOUND name.")
         return Variable(name)
 
@@ -509,11 +492,16 @@ def solve_example(example: DatasetExample, *, on_indefinite: str = "label",
 
     def _parse(text: str) -> Node:
         parsed = api.parse_any(text)
-        if not parsed.ok:
+        if parsed.formula is None:
             raise ValueError(
                 f"proverqa: example {example.id}: {text!r} does not parse "
                 "under the kit grammar — was the example loaded with "
                 "convert_fol=False?")
+        misread = not_first_order(parsed.formula)
+        if misread is not None:
+            raise ValueError(
+                f"proverqa: example {example.id}: {text!r} is not read as a first-order "
+                f"formula: {misread}. Was the example loaded with convert_fol=False?")
         return parsed.formula
 
     premises = [_parse(p) for p in example.fol_premises]

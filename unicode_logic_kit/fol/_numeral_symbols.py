@@ -53,10 +53,8 @@ _COMPARISONS = frozenset({"=", "≠", "<", ">", "≤", "≥"})
 
 
 def _plain(value: Union[int, float]) -> Union[int, float]:
-    """``value`` as the ``int`` or ``float`` it is; a ``bool`` is the integer it equals."""
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, (int, float)):
+    """``value`` as the ``int`` or ``float`` it is; a ``bool`` is neither."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     raise NotImplementedError(
         f"Number({value!r}) holds a {type(value).__name__}, and only an int or a float is a "
