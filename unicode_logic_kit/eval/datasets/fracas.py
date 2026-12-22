@@ -326,7 +326,7 @@ def solve_example(example: DatasetExample, *,
                 f"returned {type(produced).__name__}, expected a formula "
                 "string or a kit node")
         parsed = api.parse_any(produced)
-        if not parsed.ok:
+        if parsed.formula is None:
             raise ValueError(
                 f"fracas: example {example.id}: the translation "
                 f"{produced!r} of {sentence!r} does not parse")

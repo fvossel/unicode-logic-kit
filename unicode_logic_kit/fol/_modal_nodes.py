@@ -18,7 +18,7 @@ tree labels, and export-rejection live here.
 """
 
 from dataclasses import dataclass, replace
-from typing import Tuple
+from typing import Any, Tuple, cast
 
 from ._fol_nodes import (
     Node, Variable, Constant, Z3Env, NODE_CLASSES,
@@ -82,7 +82,7 @@ def resolve_agent_variables(node: Node, bound: frozenset = frozenset()) -> Node:
     if binding is not None:
         inner = bound | {binding.name} if binding.kind == "individual" else bound
         scope = resolve_agent_variables(getattr(node, binding.scope_field), inner)
-        return replace(node, **{binding.scope_field: scope})
+        return cast(Node, replace(cast(Any, node), **{binding.scope_field: scope}))
     if isinstance(node, (Knows, Believes, Says, Wants)):
         agent = node.agent
         if isinstance(agent, Variable) and agent.name not in bound:

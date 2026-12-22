@@ -1,6 +1,6 @@
 import weakref
 from copy import copy
-from typing import FrozenSet, Optional, Tuple
+from typing import FrozenSet, Optional, Tuple, cast
 
 from lark import Lark, UnexpectedCharacters, UnexpectedToken, UnexpectedEOF
 from lark.exceptions import LarkError, ParseError
@@ -237,7 +237,7 @@ def mixing_info(mode: str) -> Tuple[FrozenSet[str], str]:
     names = {**_CONNECTIVE_NAMES, **(_TEAM_CONNECTIVE_NAMES if mode == "dependence" else {})}
     glyphs, labels = [], []
     for op in ops:
-        kind = op.node_class.__name__
+        kind = cast(type, op.node_class).__name__
         glyphs.append(OPERATORS[kind].unicode)
         labels.append(f"{names.get(kind, kind)} ({glyphs[-1]})")
     if len(labels) == 1:

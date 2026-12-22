@@ -397,7 +397,7 @@ def _example_from_record(record: dict, line_no: int,
         parsed = api.parse_any(fol)
         # The gold is first-order. ``Likes(x, John)`` parses as a third-order formula about
         # a predicate John, so what was read counts, not that something was.
-        if not parsed.ok or not_first_order(parsed.formula) is not None:
+        if parsed.formula is None or not_first_order(parsed.formula) is not None:
             try:
                 node, mapping = repair_willow_formula(fol)
             except (LarkError, ValueError) as exc:

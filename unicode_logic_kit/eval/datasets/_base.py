@@ -390,12 +390,13 @@ def audit_examples(examples: Iterable[DatasetExample], *,
         all_checked = True
         formulas: List["Node"] = []
 
-        results = [("premises", idx, pr) for idx, pr in enumerate(example.parse_premises())]
+        results: List[Tuple[str, Optional[int], "ParseResult"]] = [
+            ("premises", idx, pr) for idx, pr in enumerate(example.parse_premises())]
         conclusion_result = example.parse_conclusion()
         if conclusion_result is not None:
             results.append(("conclusion", None, conclusion_result))
         for field_name, index, parsed in results:
-            if not parsed.ok:
+            if parsed.formula is None:
                 all_parsed = False
                 message = parsed.errors[-1]["message"] if parsed.errors else "unparseable"
                 defects.append({"kind": "unparseable", "field": field_name,

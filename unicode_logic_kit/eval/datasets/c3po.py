@@ -142,7 +142,7 @@ import json
 from pathlib import Path
 from typing import (
     FrozenSet, Iterable, Iterator, List, MutableMapping, Optional,
-    Tuple, Union,
+    Tuple, Union, cast,
 )
 
 from dataclasses import dataclass
@@ -150,6 +150,7 @@ from dataclasses import dataclass
 from ...fol.nodes import Node
 from ...fol.tptp_input import TptpParsingError
 from ...chem import mol_to_structure, parse_chemlog_tptp, to_chemlog_names
+from ...chem._naming import SCHEMES
 from ...chem.cache import StructureBuildError
 from ...semantics.model_eval import (
     evaluate_detailed, UninterpretedSymbol, UnsupportedNode,
@@ -393,11 +394,16 @@ def _structure_for(
     installed) and :class:`TypeError` (a caller passing something that is
     not even a string) are environment/caller bugs, not a per-molecule data
     problem, and are left to propagate immediately rather than being
-    reported as one identical "error" per molecule in the corpus.
+    reported as one identical "error" per molecule in the corpus. An unknown
+    ``naming`` is the caller's as well, so it is refused with a plain
+    :class:`ValueError` before the molecule or the cache is looked at.
     """
+    if naming not in SCHEMES:
+        raise ValueError(
+            f"c3po: unknown naming={naming!r}, expected one of {sorted(SCHEMES)}")
     key: _CacheKey = (smiles, naming, aromatic, computed)
     if key in cache:
-        return cache[key]
+        return cast(Union[FiniteStructure, _StructureBuildError], cache[key])
     try:
         structure = mol_to_structure(
             smiles, naming=naming, aromatic=aromatic, computed=computed)
@@ -474,7 +480,7 @@ def _resolve_formula(formula: Union[Node, str], dialect: str) -> Node:
         from ... import api                          # lazy: avoid import cycle
 
         parsed = api.parse_any(formula)
-        if not parsed.ok:
+        if parsed.formula is None:
             detail = parsed.errors[-1]["message"] if parsed.errors else "unparseable"
             raise ValueError(
                 "c3po.score_definition: formula did not parse under "

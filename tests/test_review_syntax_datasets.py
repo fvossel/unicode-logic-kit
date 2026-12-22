@@ -385,3 +385,30 @@ def test_the_documented_cache_key_is_the_one_that_is_read():
     cache = {key: mol_to_structure("CCO")}
     score_definition("?[X]: o(X)", ["CCO"], [], structure_cache=cache)
     assert list(cache) == [key]
+
+
+# --- an option no molecule can answer for ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("naming", ["papr", "ChemLog", "", None])
+@pytest.mark.parametrize("smiles", ["CCO", "no molecule"])
+def test_an_unknown_naming_is_the_callers_error_and_no_property_of_a_molecule(naming, smiles):
+    # Two schemes exist, "chemlog" and "paper". The option is refused before the molecule is looked
+    # at, so a wrong one is no cached build error, whatever the text of the molecule.
+    pytest.importorskip("rdkit")
+    from unicode_logic_kit.eval.datasets.c3po import _structure_for
+    cache = {}
+    with pytest.raises(ValueError, match="naming"):
+        _structure_for(smiles, cache, naming=naming, aromatic=True, computed=True)
+    assert cache == {}
+
+
+def test_a_molecule_that_cannot_be_built_is_still_an_error_of_that_molecule():
+    pytest.importorskip("rdkit")
+    from unicode_logic_kit.chem.cache import StructureBuildError
+    from unicode_logic_kit.eval.datasets.c3po import _structure_for
+    cache = {}
+    for naming in ("chemlog", "paper"):
+        built = _structure_for("no molecule", cache, naming=naming, aromatic=True, computed=True)
+        assert isinstance(built, StructureBuildError)
+    assert len(cache) == 2

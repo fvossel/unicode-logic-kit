@@ -492,7 +492,7 @@ def solve_example(example: DatasetExample, *, on_indefinite: str = "label",
 
     def _parse(text: str) -> Node:
         parsed = api.parse_any(text)
-        if not parsed.ok:
+        if parsed.formula is None:
             raise ValueError(
                 f"proverqa: example {example.id}: {text!r} does not parse "
                 "under the kit grammar — was the example loaded with "
