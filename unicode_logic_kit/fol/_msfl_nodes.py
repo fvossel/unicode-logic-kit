@@ -10,7 +10,7 @@ from ._fol_nodes import (
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Count, Cardinality, Contrast, _COUNT_OPS, _COUNT_TOKEN_TO_OP, _count_bound,
     NODE_CLASSES, OPERATORS, register_operator,
-    register_parser_op, _fold_binary, _number_text, _prover9_outermost,
+    register_parser_op, _fold_binary, _normalise_quantifier_type, _number_text, _prover9_outermost,
 )
 from ._identifiers import (
     constant_text, fresh_like, fresh_variable_like, fresh_variables, symbol_names,
@@ -66,7 +66,8 @@ _LUK_NO_TWO_VALUED_ROUTE = (
 class SortedQuantifier(Node):
     """A sort-restricted quantifier binding a variable to a named sort.
 
-    type is "∀" (universal) or "∃" (existential).
+    type is "∀" (universal) or "∃" (existential); "forall" and "exists" are stored as
+    the glyph, and any other type is a ValueError, as in Quantifier.
     Semantics: ∀x:S φ asserts φ holds for all elements of sort S;
     ∃x:S φ asserts φ holds for some element of sort S.
     Reduction to plain FOL is a later step.
@@ -76,6 +77,10 @@ class SortedQuantifier(Node):
     variable: Variable
     sort: str
     formula: Node
+
+    def __post_init__(self):
+        """Store the one spelling of the quantifier type; refuse an unknown one."""
+        _normalise_quantifier_type(self)
 
     def _tree_parts(self):
         return f"{self.type} {self.variable.name}:{self.sort}", [self.formula]
@@ -106,9 +111,7 @@ class SortedQuantifier(Node):
         sort_atom = Atom(self.sort, (self.variable,))
         if self.type == "∀":
             return Quantifier("∀", self.variable, Implies(sort_atom, body))
-        elif self.type == "∃":
-            return Quantifier("∃", self.variable, And(sort_atom, body))
-        raise ValueError(f"Unknown quantifier type: {self.type}")
+        return Quantifier("∃", self.variable, And(sort_atom, body))
 
     def to_z3(self, env: Optional[Z3Env] = None):
         _logger.info("Auto-reducing %s to FOL for Z3 export.", type(self).__name__)
@@ -1661,7 +1664,7 @@ _LATEX_COMPARE = {
 
 _LATEX_ARITH = {"+": "+", "-": "-", "*": "\\cdot", "/": "/"}
 
-_LATEX_QUANT = {"∀": "\\forall", "forall": "\\forall", "∃": "\\exists", "exists": "\\exists"}
+_LATEX_QUANT = {"∀": "\\forall", "∃": "\\exists"}
 
 
 def _latex_escape(name: str) -> str:

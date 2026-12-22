@@ -2242,13 +2242,46 @@ class Iff(Node):
         return f"({self.left.to_tptp()} <=> {self.right.to_tptp()})"
 
 
+#: Every accepted spelling of a quantifier's type -> the one it is stored under.
+_QUANTIFIER_TYPES = {"∀": "∀", "forall": "∀", "∃": "∃", "exists": "∃"}
+
+
+def _normalise_quantifier_type(node: Node) -> None:
+    """Store the ``type`` of the quantifier ``node`` as ``"∀"`` or ``"∃"``; refuse any other word.
+
+    A quantifier may be built with the word (``"forall"``, ``"exists"``) or the glyph, and is one
+    node either way: the glyph is what is stored, compared, printed and serialised. Called by the
+    ``__post_init__`` of every quantifier class (plain, sorted, second-order), so no consumer has to
+    know two spellings, and none can take an unknown one for the other quantifier.
+
+    Raises:
+        ValueError: the type is neither of the two quantifiers.
+    """
+    kind = getattr(node, "type")
+    glyph = _QUANTIFIER_TYPES.get(kind) if isinstance(kind, str) else None
+    if glyph is None:
+        raise ValueError(
+            f"{type(node).__name__}: unknown quantifier type {kind!r}; expected '∀' (or 'forall') "
+            f"or '∃' (or 'exists').")
+    if glyph != kind:
+        object.__setattr__(node, "type", glyph)
+
+
 @dataclass(frozen=True)
 class Quantifier(Node):
-    """A universally or existentially quantified formula over a single variable."""
+    """A universally or existentially quantified formula over a single variable.
+
+    ``type`` is ``"∀"`` or ``"∃"``; the words ``"forall"`` and ``"exists"`` are accepted and stored
+    as the glyph, so the two spellings are one node. Any other type is a ``ValueError``.
+    """
 
     type: str
     variable: Variable
     formula: Node
+
+    def __post_init__(self):
+        """Store the one spelling of the quantifier type; refuse an unknown one."""
+        _normalise_quantifier_type(self)
 
     def to_dict(self):
         """Serialise to dict with type tag, quantifier type, variable, and recursively serialised body."""
@@ -2270,11 +2303,9 @@ class Quantifier(Node):
         z3_var = self.variable.to_z3(env)
         body = self.formula.to_z3(env)
 
-        if self.type in ("forall", "∀"):
+        if self.type == "∀":
             return z3.ForAll([z3_var], body)
-        elif self.type in ("exists", "∃"):
-            return z3.Exists([z3_var], body)
-        raise ValueError(f"Unknown quantifier: {self.type}")
+        return z3.Exists([z3_var], body)
 
     @_prover9_outermost
     def to_prover9(self) -> str:
@@ -2286,11 +2317,7 @@ class Quantifier(Node):
         var = self.variable.to_prover9()
         body = self.formula.to_prover9()
 
-        if self.type in ("forall", "∀"):
-            return f"(all {var} {body})"
-        elif self.type in ("exists", "∃"):
-            return f"(exists {var} {body})"
-        raise ValueError(f"Unknown quantifier: {self.type}")
+        return f"(all {var} {body})" if self.type == "∀" else f"(exists {var} {body})"
 
     def to_tptp(self) -> str:
         """Render a quantified formula in TPTP syntax.
@@ -2301,11 +2328,7 @@ class Quantifier(Node):
         var = self.variable.to_tptp()
         body = self.formula.to_tptp()
 
-        if self.type in ("forall", "∀"):
-            return f"(![{var}]: {body})"
-        elif self.type in ("exists", "∃"):
-            return f"(?[{var}]: {body})"
-        raise ValueError(f"Unknown quantifier: {self.type}")
+        return f"(![{var}]: {body})" if self.type == "∀" else f"(?[{var}]: {body})"
 
 
 # =========================

@@ -448,9 +448,9 @@ class TestFragmentGate:
             asp_holds_so(f, Structure((0, 1)))
 
     def test_unknown_quantifier_spelling_rejected(self):
-        f = SecondOrderQuantifier("bogus", "P", 0, Atom("P", ()))
+        # The node itself refuses the word, so no evaluator is ever handed one.
         with pytest.raises(ValueError, match="unknown"):
-            asp_holds_so(f, Structure((0,)))
+            SecondOrderQuantifier("bogus", "P", 0, Atom("P", ()))
 
     def test_no_second_order_quantifier_is_accepted_as_plain_classical(self):
         f = Atom("Q", (A,))

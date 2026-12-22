@@ -27,7 +27,9 @@ stable.
 
 from dataclasses import dataclass
 
-from ._fol_nodes import Node, Z3Env, NODE_CLASSES, Atom, register_parser_op
+from ._fol_nodes import (
+    Node, Z3Env, NODE_CLASSES, Atom, _normalise_quantifier_type, register_parser_op,
+)
 from .naming import ParsingError
 
 
@@ -44,7 +46,8 @@ _NO_EXPORT = (
 class SecondOrderQuantifier(Node):
     """A second-order quantifier ∀P / ∃P binding a predicate variable.
 
-    type is "∀" (universal) or "∃" (existential). predicate is the bound
+    type is "∀" (universal) or "∃" (existential); "forall" and "exists" are stored as
+    the glyph, and any other type is a ValueError, as in Quantifier. predicate is the bound
     predicate-variable NAME (uppercase, as it appears applied in the body).
     arity is that predicate variable's arity, inferred from its applications in
     the body (0 for a never-applied / propositional predicate variable).
@@ -59,6 +62,10 @@ class SecondOrderQuantifier(Node):
     predicate: str
     arity: int
     formula: Node
+
+    def __post_init__(self):
+        """Store the one spelling of the quantifier type; refuse an unknown one."""
+        _normalise_quantifier_type(self)
 
     def _tree_parts(self):
         """Return the ``∀ P/2`` style label and the single subformula child."""

@@ -490,7 +490,7 @@ def test_the_render_state_is_clean_after_every_kind_of_exit():
         And(Atom("P", ()), Box(Atom("Q", ()))).to_tptp()       # raised from deep inside
     assert symbols._RENDERING.get() is None
     with pytest.raises(ValueError):
-        Quantifier("bogus", X, Atom("P", (X,))).to_tptp()      # an unrelated error type
+        Atom("P", (Number(float("inf")),)).to_tptp()           # an unrelated error type
     assert symbols._RENDERING.get() is None
 
 
