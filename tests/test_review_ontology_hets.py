@@ -133,10 +133,16 @@ def _is_command(command, program):
 
 
 class Docker:
-    """``subprocess.run`` with a container that has HETS in it."""
+    """``subprocess.run`` with a container that has HETS in it. ``{stem}`` in the name of a file
+    is the stem of the ontology file, which HETS repeats in what it writes."""
 
     def __init__(self, files):
-        self.files, self.lines, self.copied_to = files, [], None
+        self.written, self.lines, self.copied_to = files, [], None
+
+    @property
+    def files(self):
+        stem = (self.copied_to or "").rpartition("/")[2].rpartition(".")[0]
+        return {name.replace("{stem}", stem): text for name, text in self.written.items()}
 
     def __call__(self, argv, **_options):
         out = ""
@@ -156,13 +162,18 @@ class Docker:
 
 
 NAMES = ["onto.owl", "my_ontology.owl", "chebi_lite_v2.owl", "my onto.owl", "onto (v2).owl",
-         "a;echo INJECTED.owl", "it's.owl", "$HOME.owl", "a&b.owl", "`id`.owl", "Straße.owl", "v1.2_x.owl"]
+         "a;echo INJECTED.owl", "it's.owl", "$HOME.owl", "a&b.owl", "`id`.owl", "Straße.owl", "v1.2_x.owl",
+         "noext", "onto.OWL", "onto.xml", "onto.ofn"]
+
+# Measured on HETS 0.108.0: it reads "a&b.owl" as "a", and a file without one of its OWL extensions
+# with the reader of another language. Such a file is given a name it can read.
+HETS_READS = {**{name: "ontology.owl" for name in NAMES if set(name) & set(" ();'$&`ß")},
+              "noext": "noext.owl", "onto.OWL": "onto.owl", "onto.xml": "onto.owl"}
 
 
 @pytest.mark.parametrize("name", NAMES)
 def test_an_ontology_file_of_any_name_is_one_argument(name, monkeypatch, tmp_path):
-    stem = name[:-len(".owl")]
-    fake = Docker({f"{stem}_{ENCODED}.tptp": "fof(a, axiom, p).\n"})
+    fake = Docker({f"{{stem}}_{ENCODED}.tptp": "fof(a, axiom, p).\n"})
     monkeypatch.setattr(owl_cli.subprocess, "run", fake)
     monkeypatch.setattr(owl_cli.shutil, "which", lambda _: "docker")
     result = owl_to_tptp(str(tmp_path / name), container="hets")
@@ -172,7 +183,7 @@ def test_an_ontology_file_of_any_name_is_one_argument(name, monkeypatch, tmp_pat
                         posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     words = list(lexer)
-    assert words[-1] == fake.copied_to and fake.copied_to.endswith("/" + name)
+    assert words[-1] == fake.copied_to and fake.copied_to.endswith("/" + HETS_READS.get(name, name))
     assert [w for w in words if w in ("&&", ";", "&", "(", ")", "|")] == ["&&", "&&"]
     assert words[words.index("hets-server"):][:4] == ["hets-server", "-v2", "-a", "none"]
     # and the node is what follows the file's own name, underscores and all

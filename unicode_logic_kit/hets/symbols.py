@@ -374,7 +374,8 @@ def _expand(printed: str, prefixes: Mapping[str, str]):
 
     A full IRI is recognised by its scheme separator ``://``, so
     ``https://example.org/x`` is never mistaken for the CURIE prefix
-    ``https``.
+    ``https``. A name without a colon is one of the empty prefix, which ``/dg``
+    leaves out of a declaration (``:Cat`` is declared as ``Cat``).
 
     Returns:
         ``(iri, unexpanded_prefix)``. The second element is the CURIE prefix
@@ -383,7 +384,9 @@ def _expand(printed: str, prefixes: Mapping[str, str]):
         the table.
     """
     head, sep, tail = printed.partition(":")
-    if not sep or tail.startswith("//"):
+    if not sep:
+        head, tail = "", printed
+    elif tail.startswith("//"):
         return printed, None
     namespace = prefixes.get(head)
     if namespace is None:
@@ -425,15 +428,24 @@ def _pick_node(dg: Mapping, node: Optional[str]) -> Mapping:
     return nodes[0]
 
 
+def _declared(name: str) -> str:
+    """``name`` without the colon of the empty prefix."""
+    return name[1:] if name.startswith(":") else name
+
+
 def _labels_by_subject(axioms) -> Dict[str, Tuple[Tuple[str, str], ...]]:
-    """Collect ``rdfs:label`` assertions, keyed by HETS' printed subject name."""
+    """Collect ``rdfs:label`` assertions, keyed by the name their subject is declared under.
+
+    An axiom writes a name of the empty prefix with its colon (``:Cat``), the declaration
+    without (``Cat``).
+    """
     found = collections.defaultdict(list)
     for axiom in axioms:
         match = _LABEL_AXIOM.match(axiom.get("Axiom", "").strip())
         if match:
             subject, label, lang = match.groups()
             # The label is the text the literal denotes, not its spelling.
-            found[subject].append((_unescape_string(label), lang or ""))
+            found[_declared(subject)].append((_unescape_string(label), lang or ""))
     return {subject: tuple(pairs) for subject, pairs in found.items()}
 
 
@@ -486,7 +498,7 @@ def hets_symbol_table(dg: Mapping, tptp: str, *,
             tptp_name=tptp_name,
             kit_name=_cap(tptp_name),
             in_tptp=tptp_name in present,
-            labels=labels.get(printed, ()),
+            labels=labels.get(_declared(printed), ()),
         )
         symbols.append(symbol)
         by_tptp_name[tptp_name].append(symbol)

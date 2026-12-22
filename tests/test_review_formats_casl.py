@@ -9,7 +9,7 @@ the spec can lie outside it.
 import pytest
 
 from unicode_logic_kit import is_valid
-from unicode_logic_kit.fol.casl_export import to_casl_spec
+from unicode_logic_kit.fol.casl_export import CASL_KEYWORDS, HETS_KEYWORDS, to_casl_spec
 from unicode_logic_kit.fol.casl_import import CaslImportError, parse_casl_spec
 from unicode_logic_kit.fol.nodes import (
     And, Atom, Constant, Function, Implies, Quantifier, SortedQuantifier, Variable,
@@ -29,6 +29,40 @@ def every(body, variable=X):
 # ---------------------------------------------------------------------------
 # Names
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("word", sorted(HETS_KEYWORDS - CASL_KEYWORDS))
+def test_a_word_only_hets_reserves_is_a_name_for_the_reader_and_none_for_the_writer(word):
+    a = Constant("a")
+    for formula in (Atom("P", [Constant(word)]), Atom(word, [a]), Atom("P", [Function(word, [a])]),
+                    over(word, Atom("P", [X]))):
+        with pytest.raises(ValueError, match="reserved"):
+            to_casl_spec([formula])
+    text = f"spec T =\n  sort s\n  op {word} : s\n  pred P : s\n  . P({word})\nend\n"
+    assert parse_casl_spec(text).axioms == (Atom("P", [Constant(word)]),)
+
+
+def test_a_name_the_dol_writer_mints_is_no_reserved_word():
+    # _of is no CASL word; its groups give "of", which HETS reserves.
+    from unicode_logic_kit.hets.dol import sanitize_modal_identifiers
+    assert sanitize_modal_identifiers(Atom("P", [Constant("_of")])) == Atom("P", [Constant("of_2")])
+
+
+@pytest.mark.hets_live
+def test_hets_reads_none_of_the_reserved_words_as_a_name():
+    from unicode_logic_kit.hets import HetsClient, discover_hets_url, hets_available
+    if not hets_available():
+        pytest.skip("no reachable HETS server")
+    client = HetsClient(discover_hets_url(start_container=False)[0])
+
+    def reads(word):
+        try:
+            client.dg(client.upload(f"spec T =\n  sort s\n  op {word} : s\nend\n", "w.casl"))
+            return True
+        except RuntimeError:
+            return False
+    assert reads("cat")
+    assert [w for w in sorted(HETS_KEYWORDS - CASL_KEYWORDS) if reads(w)] == []
+
 
 @pytest.mark.parametrize("name", ["a__b", "Part_", "Http___ex_org_Thing", "x_"])
 def test_a_name_that_is_no_casl_word_is_refused(name):

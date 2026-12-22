@@ -455,3 +455,27 @@ def test_owl_to_tptp_reports_the_loss_on_a_real_hets(tmp_path):
     assert result.sublogic_mismatch is not None
     assert "Literal" in result.sublogic_mismatch.found
     assert parse_tptp(result.tptp)
+
+
+@pytest.mark.hets_live
+@pytest.mark.skipif(not hets_available(), reason="no reachable HETS server (see above)")
+@pytest.mark.parametrize("name", ["plain.ofn", "a&b.ofn", "my onto (v2).ofn", "größe.txt", "no_extension"])
+def test_a_real_hets_reads_an_ontology_file_of_any_name(tmp_path, name):
+    import os
+
+    from unicode_logic_kit.hets import HetsClient, discover_hets_url
+
+    if not os.environ.get("UFK_HETS_CONTAINER"):
+        pytest.skip("set $UFK_HETS_CONTAINER to the running container's name")
+    path = tmp_path / name
+    path.write_text(
+        'Prefix(:=<http://ex.org/o#>)\n'
+        'Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\n'
+        'Ontology(<http://ex.org/my_onto>\n'
+        'AnnotationAssertion(rdfs:label :Cat "Kätzchen"@de)\n'
+        'SubClassOf(:Cat :Animal)\n)\n', encoding="utf-8")
+    url, _container = discover_hets_url(start_container=False)
+    result = owl_to_tptp(str(path), client=HetsClient(url))
+    assert result.node == "http://ex.org/my_onto" and result.omitted_axioms == ()
+    cat = next(s for s in result.symbols.symbols if s.tptp_name == "pred_Cat")
+    assert (cat.iri, cat.labels, cat.in_tptp) == ("http://ex.org/o#Cat", (("Kätzchen", "de"),), True)

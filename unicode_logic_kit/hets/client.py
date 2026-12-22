@@ -451,7 +451,12 @@ class HetsClient:
         (:func:`_encode_iri`), so callers never have to think about encoding,
         and a caller that wants to log/join/inspect the path is not fighting
         a pre-escaped string.
+
+        An ``&`` in ``filename`` is stored as ``_``: HETS writes the name of an
+        ontology file unescaped into the XML it reads next, and every later
+        question about the file would be answered with HTTP 500.
         """
+        filename = filename.replace("&", "_")
         folder = self._get("/folder").strip()
         folder_basename = folder.rsplit("/", 1)[-1]
         # Both path segments are percent-encoded like every IRI is: an

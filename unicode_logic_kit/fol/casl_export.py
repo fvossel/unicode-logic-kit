@@ -179,9 +179,10 @@ without declaring them.
 
 Reserved words and identifier hygiene
 ----------------------------------------
-CASL keywords (``sort``, ``pred``, ``forall``, ``not``, …; the exact list is
-:data:`_CASL_KEYWORDS`, taken from the CASL Reference Manual's lexical
-grammar) may not be used as ordinary identifiers. This module checks every
+CASL keywords (``sort``, ``pred``, ``forall``, ``not``, …; :data:`CASL_KEYWORDS`,
+taken from the CASL Reference Manual's lexical grammar) and the words HETS
+reserves beside them (``ontology``, ``refined``, ``of``, …; :data:`HETS_KEYWORDS`
+is the two together) may not be used as ordinary identifiers. This module checks every
 CONSTANT, FUNCTION, and VARIABLE name it emits against that list (variables
 are checked too, even though the kit's grammar restricts a variable to a
 single lowercase letter optionally followed by digits — ``[a-z][0-9]*`` — so
@@ -334,10 +335,10 @@ def _check_fragment(formula: Node) -> None:
 # CASL reserved words and identifier validation
 # =============================================================================
 
-# The CASL lexical keyword set (case-sensitive; all lowercase), per the CASL
-# Reference Manual. None of these may be used as an ordinary sort/op/pred/
-# variable identifier.
-_CASL_KEYWORDS = frozenset({
+#: The CASL lexical keyword set (case-sensitive; all lowercase), per the CASL
+#: Reference Manual. None of these may be used as an ordinary sort/op/pred/
+#: variable identifier.
+CASL_KEYWORDS = frozenset({
     "and", "arch", "as", "assoc", "axiom", "axioms", "closed", "comm", "def",
     "else", "end", "exists", "false", "fit", "forall", "free", "from",
     "generated", "get", "given", "hide", "idem", "if", "in", "lambda",
@@ -346,6 +347,18 @@ _CASL_KEYWORDS = frozenset({
     "type", "types", "unit", "units", "var", "vars", "version", "view",
     "when", "with", "within",
 })
+
+#: The words a CASL text for HETS cannot use as a name: CASL's own, and the words HETS adds for
+#: its other languages (DOL, HasCASL, CoCASL, refinements), which its CASL reader reserves too.
+#: Measured on HETS 0.108.0: of the 8964 words its binary holds, and their plurals, these are the
+#: ones it does not read as the name of a predicate, constant, function or sort.
+HETS_KEYWORDS = CASL_KEYWORDS | {
+    "alignment", "behaviourally", "cofree", "cogenerated", "combine", "cotype", "cotypes",
+    "entailment", "entails", "equivalence", "esort", "esorts", "etype", "etypes", "excluding",
+    "extract", "for", "forget", "interpretation", "intersect", "keep", "network",
+    "newcomorphism", "newlogic", "of", "ontology", "refined", "refinement", "reject", "remove",
+    "select",
+}
 
 #: One word of CASL: what an ordinary identifier is. ``__`` is a token of its own (the place
 #: of an argument in a mixfix symbol), and no word ends in an underscore.
@@ -372,7 +385,7 @@ def _check_reserved(name: str, kind: str) -> None:
     "Reserved words" section for why the 'variable' case is checked even
     though it can never fire under the kit's own variable grammar.
     """
-    if name in _CASL_KEYWORDS:
+    if name in HETS_KEYWORDS:
         raise ValueError(
             f"CASL export: {kind} name '{name}' collides with the reserved "
             f"CASL keyword '{name}' and cannot be emitted as an identifier."
@@ -386,7 +399,7 @@ def _validate_spec_name(name: str) -> None:
     is itself a CASL keyword."""
     if not _SIMPLE_ID_RE.fullmatch(name):
         raise ValueError(f"CASL export: spec_name {name!r} {_NOT_A_WORD}.")
-    if name in _CASL_KEYWORDS:
+    if name in HETS_KEYWORDS:
         raise ValueError(
             f"CASL export: spec_name {name!r} collides with the reserved "
             f"CASL keyword '{name}'."

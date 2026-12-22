@@ -91,12 +91,8 @@ What is NOT re-checked here
 Name validation
 ----------------
 The library name and every ``DolSpec.extends`` target name are checked
-against the same simple-CASL-identifier pattern and reserved-keyword list
-:mod:`~unicode_logic_kit.fol.casl_export` checks ``spec_name`` against (a
-small, independent literal copy of that list — the same "duplicate by
-content, not by importing a private name" reasoning
-:mod:`unicode_logic_kit.fol.signature` and
-:mod:`unicode_logic_kit.fol.casl_import` give for their own copies). Each
+against the same simple-CASL-identifier pattern and reserved words
+:mod:`~unicode_logic_kit.fol.casl_export` checks ``spec_name`` against. Each
 :class:`DolSpec`'s own key in ``specs`` is NOT separately checked here — it
 is passed straight through as ``spec_name`` to
 :func:`~unicode_logic_kit.fol.casl_export.to_casl_spec`, which already
@@ -110,7 +106,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 import re
 
-from ..fol.casl_export import CASL_WORD, to_casl_spec
+from ..fol.casl_export import CASL_WORD, HETS_KEYWORDS, to_casl_spec
 from ..fol.nodes import Atom, Constant, Function, Node, SortedConstant, Variable
 from ..fol._symbol_names import dedupe
 from ..fol.qml import qml_validity_formula
@@ -120,20 +116,6 @@ __all__ = [
     "to_dol_library_from_modal", "sanitize_modal_identifiers",
 ]
 
-
-# Mirrors unicode_logic_kit.fol.casl_export._CASL_KEYWORDS /
-# unicode_logic_kit.fol.casl_import._CASL_KEYWORDS — a small, independent
-# literal copy (see the module docstring's "Name validation" section for why
-# this is not an import of another module's private name).
-_CASL_KEYWORDS = frozenset({
-    "and", "arch", "as", "assoc", "axiom", "axioms", "closed", "comm", "def",
-    "else", "end", "exists", "false", "fit", "forall", "free", "from",
-    "generated", "get", "given", "hide", "idem", "if", "in", "lambda",
-    "library", "local", "logic", "not", "op", "ops", "pred", "preds",
-    "result", "reveal", "sort", "sorts", "spec", "then", "to", "true",
-    "type", "types", "unit", "units", "var", "vars", "version", "view",
-    "when", "with", "within",
-})
 
 #: One word of CASL: groups of letters, digits and primes joined by SINGLE underscores.
 #: ``__`` is a token of its own (the place of an argument in a mixfix symbol), and no word
@@ -151,7 +133,7 @@ def _check_casl_word(name: str, kind: str) -> None:
             "letters, digits and primes joined by single underscores, starting with a "
             "letter)."
         )
-    if name in _CASL_KEYWORDS:
+    if name in HETS_KEYWORDS:
         raise ValueError(
             f"hets.dol: {kind} name '{name}' collides with the reserved "
             f"CASL keyword '{name}'."
@@ -452,7 +434,8 @@ class _CaslIdentifierShim:
         # identifier, so the three kinds draw the names they mint from ONE set of taken
         # spellings: a minted name is fresh against every symbol of the formula, not
         # only against the other symbols of its own kind.
-        taken: set = set()
+        # A minted name is no reserved word either.
+        taken: set = set(HETS_KEYWORDS)
         self._var_used = self._term_used = self._pred_used = taken
         for n in formula.walk():
             if isinstance(n, Variable):

@@ -177,15 +177,11 @@ written out, which is what their CASL text says.
 Reserved words
 ---------------
 Every identifier this parser reads into a declaration OR a reference
-(sort/predicate/operation/variable/spec name) is checked against the same
-CASL keyword list :mod:`~unicode_logic_kit.fol.casl_export` refuses on export
-(``_CASL_KEYWORDS`` there). This is an intentional small independent literal
-copy, not an import of that module's private name — the same reasoning
-:mod:`unicode_logic_kit.fol.signature`'s own docstring gives for its identical
-choice about ``_BUILTIN_PREDS``/``_BUILTIN_FUNCS``: importing a leading-
-underscore name across modules would make this parser depend on
-``casl_export``'s internals staying stable, when the two lists just happen
-to need to agree by CONTENT, not by object identity.
+(sort/predicate/operation/variable/spec name) is checked against the keywords
+of the CASL Reference Manual
+(:data:`~unicode_logic_kit.fol.casl_export.CASL_KEYWORDS`). A word that only HETS
+reserves (``ontology``, ``of``, …) is a name in CASL and is read as one; the
+exporter, which writes for HETS, refuses it.
 
 The two keywords ``true`` and ``false`` are not refused where a formula is expected:
 they are CASL's own atomic formulas and read as the truth constants, the nullary atoms
@@ -205,7 +201,7 @@ from .nodes import (
     Atom, Not, And, Or, Implies, Iff,
     Quantifier, SortedQuantifier,
 )
-from .casl_export import CASL_WORD
+from .casl_export import CASL_KEYWORDS, CASL_WORD
 from .signature import Signature, PredicateDecl, FunctionDecl, ConstantDecl
 from ._truth_constants import is_truth_constant
 
@@ -262,15 +258,6 @@ class CaslSpec:
 # Reserved words (see module docstring's "Reserved words" section)
 # =============================================================================
 
-_CASL_KEYWORDS = frozenset({
-    "and", "arch", "as", "assoc", "axiom", "axioms", "closed", "comm", "def",
-    "else", "end", "exists", "false", "fit", "forall", "free", "from",
-    "generated", "get", "given", "hide", "idem", "if", "in", "lambda",
-    "library", "local", "logic", "not", "op", "ops", "pred", "preds",
-    "result", "reveal", "sort", "sorts", "spec", "then", "to", "true",
-    "type", "types", "unit", "units", "var", "vars", "version", "view",
-    "when", "with", "within",
-})
 
 #: Item-position keywords naming a refused structuring construct: any of
 #: these appearing where a sort/op/pred declaration or an axiom is expected
@@ -461,7 +448,7 @@ class _Parser:
         raise CaslImportError(f"line {self._cur().line}: {msg}")
 
     def _check_reserved(self, name: str, kind: str, line: int) -> None:
-        if name in _CASL_KEYWORDS:
+        if name in CASL_KEYWORDS:
             raise CaslImportError(
                 f"line {line}: {kind} name '{name}' collides with the "
                 f"reserved CASL keyword '{name}'"

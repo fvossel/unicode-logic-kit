@@ -385,3 +385,20 @@ def test_a_repeated_prefix_keeps_the_last_binding():
     """What a reader of the document would see."""
     assert hets_prefixes(
         "Prefix: p: <http://a/>\nPrefix: p: <http://b/>") == {"p": "http://b/"}
+
+
+def test_a_name_of_the_empty_prefix_keeps_its_iri_and_its_labels():
+    # As HETS 0.108.0 answers: the declaration leaves the colon of ``:Cat`` out, the axiom writes it.
+    dg = {"DGraph": {"DGNode": [{
+        "name": "http://ex.org/onto",
+        "Declarations": [{"kind": "Class", "name": "Cat", "iri": "Cat"},
+                         {"kind": "Class", "name": "http://other.org/Dog", "iri": "http://other.org/Dog"}],
+        "Axioms": [{"name": "Ax1", "Axiom": 'AnnotationAssertion( rdfs:label :Cat "Katze"@de )'},
+                   {"name": "Ax2", "Axiom": 'AnnotationAssertion( rdfs:label http://other.org/Dog "Hund"@de )'}],
+    }]}}
+    tptp = "fof(ax_ax3, axiom, ! [X]: (pred_Cat(X) => pred_http_u_u_uother_uorg_uDog(X)))."
+    cat, dog = hets_symbol_table(dg, tptp, prefixes={"": "http://ex.org/onto#"}).symbols
+    assert (cat.iri, cat.labels, cat.in_tptp) == ("http://ex.org/onto#Cat", (("Katze", "de"),), True)
+    assert (dog.iri, dog.labels, dog.in_tptp) == ("http://other.org/Dog", (("Hund", "de"),), True)
+    # Without the prefix map the table says that the empty prefix is missing.
+    assert hets_symbol_table(dg, tptp).unexpanded_prefixes == ("",)

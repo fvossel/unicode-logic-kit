@@ -33,7 +33,7 @@ def _expected(first, second):
     return first[2] if first[0] == second[0] else None
 
 
-@pytest.mark.parametrize("dialect, first, second", _pairs())
+@pytest.mark.parametrize("dialect, first, second", list(_pairs()))
 def test_two_operators_group_as_the_served_levels_say(dialect, first, second):
     a, b, c = ("a", "b", "c") if dialect == "tptp" else ("A", "B", "C")
     read = api.parse_any(f"{a} {first[0]} {b} {second[0]} {c}", hint=HINT[dialect])

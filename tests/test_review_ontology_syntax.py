@@ -386,7 +386,7 @@ def _empty_data_property_refusals():
     yield lambda: TBox().add_data_property_inclusion("P", "owl:bottomDataProperty")
 
 
-@pytest.mark.parametrize("refused", _empty_data_property_refusals(),
+@pytest.mark.parametrize("refused", list(_empty_data_property_refusals()),
                          ids=["functional-style", "manchester", "builder"])
 def test_the_remedy_for_an_empty_data_property_says_that_it_is_empty(refused):
     with pytest.raises(ValueError) as refusal:

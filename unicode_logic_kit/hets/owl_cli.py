@@ -347,8 +347,7 @@ def _hets_command(remote_in: str, remote_out: str, comorphism: str,
     ``hets-server`` run — verified live; adding ``pp.dol`` costs no extra
     invocation.
 
-    Each argument is quoted for the shell the line is run by: the file has the name the
-    caller gave it, which may hold a space, a parenthesis or a ``;``.
+    Each argument is quoted for the shell the line is run by.
     """
     parts = ["hets-server", "-v2", "-a", "none"]
     if lossy:
@@ -443,6 +442,25 @@ def _pick_output(run: _Run, suffix: str) -> Tuple[str, str]:
         "yourself.")
 
 
+#: The extensions by which HETS takes a file for an OWL ontology (measured on 0.108.0; the
+#: OWL API then finds the syntax by itself). Another one goes to a different reader.
+_OWL_EXTENSIONS = frozenset({".owl", ".ofn", ".omn", ".rdf", ".ttl", ".obo"})
+
+_PLAIN_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _name_for_hets(path: str) -> str:
+    """The name the ontology file gets inside the container: its own where HETS can read that.
+
+    HETS chooses the reader by the extension and writes the name into its own files
+    unescaped (``&`` ends it), so a name of other characters is replaced, never handed on.
+    """
+    stem, extension = os.path.splitext(os.path.basename(path))
+    if not _PLAIN_STEM.fullmatch(stem):
+        stem = "ontology"
+    return stem + (extension if extension in _OWL_EXTENSIONS else ".owl")
+
+
 def _node_from_filename(basename: str, suffix: str, source: str) -> str:
     """Recover the development-graph node IRI from HETS' output file name.
 
@@ -503,8 +521,8 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
 
     Args:
         path: a local OWL file (RDF/XML or functional syntax — whatever HETS
-            reads), of any name. It is copied into the container under that name
-            and removed again.
+            reads), of any name. It is copied into the container and removed again;
+            a name or an extension that HETS cannot read is replaced there.
         lossy: ``True`` (the default) runs the NON-LOSSY translation first as
             a probe and only falls back to ``-Y`` when HETS complains about
             the sublogic, so a loss is always REPORTED on
@@ -547,7 +565,7 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
     docker = _docker_bin()
     container_name, owned = _resolve_container(container, start_container)
     remote_dir = posixpath.join("/tmp", f"ufk_owl_to_tptp_{uuid.uuid4().hex[:12]}")
-    local_name = os.path.basename(path) or "ontology.owl"
+    local_name = _name_for_hets(path)
     remote_in = posixpath.join(remote_dir, local_name)
     try:
         _exec(docker, container_name, f"mkdir -p {shlex.quote(remote_dir)}", timeout)
