@@ -110,7 +110,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 import re
 
-from ..fol.casl_export import to_casl_spec
+from ..fol.casl_export import CASL_WORD, to_casl_spec
 from ..fol.nodes import Atom, Constant, Function, Node, SortedConstant, Variable
 from ..fol._symbol_names import dedupe
 from ..fol.qml import qml_validity_formula
@@ -138,7 +138,7 @@ _CASL_KEYWORDS = frozenset({
 #: One word of CASL: groups of letters, digits and primes joined by SINGLE underscores.
 #: ``__`` is a token of its own (the place of an argument in a mixfix symbol), and no word
 #: ends in an underscore.
-_SIMPLE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9']*(?:_[A-Za-z0-9']+)*")
+_SIMPLE_ID_RE = re.compile(CASL_WORD)
 
 
 def _check_casl_word(name: str, kind: str) -> None:
