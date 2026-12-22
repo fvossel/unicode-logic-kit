@@ -5,7 +5,7 @@ import functools
 import re
 import types
 from decimal import Decimal
-from typing import Any, Callable, List, Optional, Tuple, TypeVar, Union, Dict, cast
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple, TypeVar, Union, Dict, cast
 from lark import Transformer
 from dataclasses import dataclass, fields
 
@@ -253,8 +253,49 @@ class Z3Env:
 # Base Node
 # =========================
 
+class Binding(NamedTuple):
+    """What a binder node binds: see :meth:`Node._binding`."""
+
+    kind: str
+    name: str
+    scope_field: str
+
+
 class Node:
-    """Base class for all AST nodes."""
+    """Base class for all AST nodes.
+
+    Three class attributes say, once and next to the class, what a node of the class is
+    for a pass that follows names. A pass over scopes, a substitution, a renderer and a
+    vocabulary walk read them here instead of keeping a list of node classes, which a
+    class added later would be missing from:
+
+    * ``_IS_TERM``: a node of the class denotes an element of the domain (or, for a
+      predicate in argument position, a property), it is no formula;
+    * ``_NAMES``: ``(kind, field)`` for a class whose node is an occurrence of a symbol;
+    * ``_BINDS``: ``(kind, field of the bound name, field of the scope)`` for a class
+      whose node binds a name.
+
+    The kinds of name are ``"individual"`` (an object variable), ``"lambda"`` (a lambda
+    parameter), ``"predicate"``, ``"nominal"``, ``"function"`` and ``"constant"``; the first
+    four can be bound.
+    """
+
+    _IS_TERM = False
+    _NAMES: Any = None
+    _BINDS: Any = None
+
+    def _binding(self) -> Optional[Binding]:
+        """What this node binds, or ``None``.
+
+        Every binder of the kit answers: the object binders (the quantifiers, plain, sorted
+        and slashed, the counting quantifiers, the cardinality terms), ``λ``, the predicate
+        quantifiers and ``↓``.
+        """
+        if self._BINDS is None:
+            return None
+        kind, name_field, scope_field = self._BINDS
+        bound = getattr(self, name_field)
+        return Binding(kind, bound if isinstance(bound, str) else bound.name, scope_field)
 
     def __init_subclass__(cls, **kwargs):
         """Guard the new class's ``to_tptp`` (see :meth:`to_tptp`).
@@ -657,10 +698,13 @@ class Node:
     def subformulas(self):
         """Yield every sub-node that is a formula (i.e. not an atomic term).
 
-        Terms (Variable, Constant, Number, Function, SortedConstant, LambdaVar)
-        are excluded; everything else reachable is returned in pre-order.
+        Terms (``Node._IS_TERM``: a variable, a constant, a numeral, a function
+        application, a measure or a cardinality term, plain or sorted, a predicate in
+        argument position) are excluded; everything else reachable is returned in
+        pre-order. A formula inside a term, the matrix of a cardinality term, is
+        reachable and is returned.
         """
-        return [n for n in self.walk() if type(n).__name__ not in _TERM_NAMES]
+        return [n for n in self.walk() if not n._IS_TERM]
 
     def atoms(self):
         """Return all Atom nodes in pre-order (duplicates kept; comparisons included)."""
@@ -859,16 +903,6 @@ def replace_at(root: "Node", path: Tuple[int, ...], new_node: "Node") -> "Node":
     return rec(root, 0)
 
 
-# Term node class names — used by Node.subformulas to exclude atomic terms.
-# Measure and Cardinality are term-valued (they occur in argument position and
-# are compared with </>); Cardinality additionally carries a formula child, which
-# Node.walk still descends into, so its φ is still reported among subformulas.
-_TERM_NAMES = frozenset({
-    "Variable", "Constant", "Number", "Function", "SortedConstant", "LambdaVar",
-    "Measure", "Cardinality",
-})
-
-
 # =========================
 # Term Nodes
 # =========================
@@ -876,6 +910,9 @@ _TERM_NAMES = frozenset({
 @dataclass(frozen=True)
 class Variable(Node):
     """A logical variable, represented by a single lowercase letter in the grammar."""
+
+    _IS_TERM = True
+    _NAMES = ("individual", "name")
 
     name: str
 
@@ -1442,6 +1479,9 @@ class Constant(Node):
     as it always did. In the text of a formula the constant ``'a'`` and the
     variable ``a`` are therefore told apart."""
 
+    _IS_TERM = True
+    _NAMES = ("constant", "name")
+
     name: str
 
     def to_dict(self):
@@ -1518,6 +1558,17 @@ class Constant(Node):
     def _tptp_symbol(self):
         """The constant word :meth:`to_tptp` writes (shares the term namespace with functions)."""
         return (_constant_symbol, self.name)
+
+
+class _QuotedConstant(Constant):
+    """A constant the text wrote in quotes, between the parse and the scope pass.
+
+    ``'foo'`` is the constant ``foo`` whatever encloses it, while a bare ``foo`` under ``λfoo.``
+    is the parameter. The two are one node, ``Constant("foo")``, so the token handler marks the
+    quoted one and :func:`~unicode_logic_kit.fol._msfl_nodes.resolve_lambda_scope`, which has to
+    tell them apart, turns it into the plain :class:`Constant`. No formula the parser returns
+    holds a node of this class.
+    """
 
 
 def _number_text(value) -> str:
@@ -1673,6 +1724,8 @@ class Number(Node):
       non-finite float is stored as it is; no syntax of the kit has a literal for it).
     """
 
+    _IS_TERM = True
+
     value: Union[int, float]
 
     def __post_init__(self):
@@ -1748,6 +1801,9 @@ class Number(Node):
 @dataclass(frozen=True)
 class Function(Node):
     """A function application node, covering both named functions and arithmetic operators."""
+
+    _IS_TERM = True
+    _NAMES = ("function", "name")
 
     name: str
     args: Tuple[Node, ...]
@@ -1866,6 +1922,8 @@ class Function(Node):
 @dataclass(frozen=True)
 class Atom(Node):
     """An atomic formula: either a named predicate application or an infix comparison."""
+
+    _NAMES = ("predicate", "predicate")
 
     predicate: str
     args: Tuple[Node, ...]
@@ -2275,6 +2333,8 @@ class Quantifier(Node):
     as the glyph, so the two spellings are one node. Any other type is a ``ValueError``.
     """
 
+    _BINDS = ("individual", "variable", "formula")
+
     type: str
     variable: Variable
     formula: Node
@@ -2354,10 +2414,10 @@ class Quantifier(Node):
 #                   truth-functionally ∧, but kept as a distinct node so the
 #                   concession survives translation instead of flattening to ∧.
 #
-# Count and Cardinality BIND their variable, so the binder-aware passes in
-# _msfl_nodes.py (free_variables / substitute / resolve_lambda_scope) special-case
-# them alongside Quantifier, and the renderers special-case Count / Measure /
-# Cardinality (binders/terms are not regular operators). Contrast IS a regular
+# Count and Cardinality BIND their variable, which they say themselves (Node._BINDS),
+# so the binder-aware passes in _msfl_nodes.py (free_variables / substitute /
+# resolve_lambda_scope) treat them like Quantifier; the renderers special-case Count /
+# Measure / Cardinality (binders/terms are not regular operators). Contrast IS a regular
 # level2 operator and is driven entirely by the operator registry — it needs no
 # renderer branch and no binder handling.
 
@@ -2409,6 +2469,8 @@ class Count(Node):
     / :meth:`to_tptp` lower it to the standard distinct-witnesses encoding (see
     :meth:`_expand`).
     """
+
+    _BINDS = ("individual", "variable", "formula")
 
     op: str
     n: Number
@@ -2553,6 +2615,8 @@ class Measure(Node):
     over the resulting degrees use the back-end's ordering.
     """
 
+    _IS_TERM = True
+
     entity: Node
     dimension: Node
 
@@ -2607,6 +2671,9 @@ class Cardinality(Node):
     over the matrix ``formula``. Set cardinality is genuinely second-order, so it has
     no first-order export: :meth:`to_z3` / :meth:`to_prover9` / :meth:`to_tptp` reject.
     """
+
+    _IS_TERM = True
+    _BINDS = ("individual", "variable", "formula")
 
     variable: Variable
     formula: Node
@@ -3289,9 +3356,10 @@ class FOLTransformer(Transformer):
 
         A token handler, like :meth:`NAME`, so the source span of the constant
         is the token's own (quotes included) and ``_sorted_const_transform``
-        takes the name of the Constant here exactly as it does for a NAME.
+        takes the name of the Constant here exactly as it does for a NAME. The node
+        is marked as quoted for the scope pass (see :class:`_QuotedConstant`).
         """
-        return Constant(_identifiers._unquote_constant(str(items)))
+        return _QuotedConstant(_identifiers._unquote_constant(str(items)))
 
     def number_(self, items):
         """Transform numeric literal token into Number node."""

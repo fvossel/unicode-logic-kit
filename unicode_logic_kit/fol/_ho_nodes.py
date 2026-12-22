@@ -88,6 +88,9 @@ class PredicateTerm(Node):
     :func:`analyse_signatures`.
     """
 
+    _IS_TERM = True
+    _NAMES = ("predicate", "name")
+
     name: str
 
     def _tree_parts(self):

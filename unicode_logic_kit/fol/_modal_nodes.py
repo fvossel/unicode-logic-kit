@@ -17,7 +17,7 @@ LaTeX renderers live in _msfl_nodes.py and dispatch by class name; serialisation
 tree labels, and export-rejection live here.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Tuple
 
 from ._fol_nodes import (
@@ -64,15 +64,17 @@ def resolve_agent_variables(node: Node, bound: frozenset = frozenset()) -> Node:
     """Demote a FREE epistemic/doxastic agent variable to a Constant (a named agent).
 
     An agent that lexes as a variable (``K_x``) is genuinely a bound variable only when
-    an enclosing object quantifier binds its name — ``∀x (Student(x) → K_x φ)`` quantifies
-    over agents. A bare ``K_a`` with no binder denotes the specific named agent ``a``, so
+    an enclosing binder of object variables binds its name — ``∀x (Student(x) → K_x φ)``
+    quantifies over agents, and so do ``∃≥2 x K_x φ`` and ``|{x : K_x φ}|``: every binder
+    that says so of itself (``Node._BINDS``) counts, not a list of quantifier classes.
+    A bare ``K_a`` with no binder denotes the specific named agent ``a``, so
     its free agent variable is demoted to ``Constant("a")``. Applied as a parser post-pass.
     """
-    from dataclasses import replace
-    from .nodes import Quantifier, SortedQuantifier
-    if isinstance(node, (Quantifier, SortedQuantifier)):
-        inner = bound | {node.variable.name}
-        return replace(node, formula=resolve_agent_variables(node.formula, inner))
+    binding = node._binding()
+    if binding is not None:
+        inner = bound | {binding.name} if binding.kind == "individual" else bound
+        scope = resolve_agent_variables(getattr(node, binding.scope_field), inner)
+        return replace(node, **{binding.scope_field: scope})
     if isinstance(node, (Knows, Believes, Says, Wants)):
         agent = node.agent
         if isinstance(agent, Variable) and agent.name not in bound:

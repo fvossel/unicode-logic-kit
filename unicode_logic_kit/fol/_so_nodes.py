@@ -58,6 +58,8 @@ class SecondOrderQuantifier(Node):
     Evaluation is a later (finite-model) phase.
     """
 
+    _BINDS = ("predicate", "predicate", "formula")
+
     type: str
     predicate: str
     arity: int

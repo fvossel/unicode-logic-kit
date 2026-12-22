@@ -339,7 +339,7 @@ def test_subst_var_rewrites_slashed_existential_like_the_core():
     # Regression: the IF-logic ∃x/{y} binds x AND carries a slash set naming ENCLOSING
     # binders. The core substitution in fol._msfl_nodes already specifies the three
     # cases; it is the oracle here, so the two implementations cannot drift apart.
-    from unicode_logic_kit.fol._msfl_nodes import _subst
+    from unicode_logic_kit.fol.nodes import substitute
     f = MSFLParser(dependence=True).parse("∃x/{y} (R(x, y, z))")
     cases = [
         (Variable("y"), Variable("w")),      # slash name → variable: entry renamed
@@ -348,8 +348,7 @@ def test_subst_var_rewrites_slashed_existential_like_the_core():
                                              # would capture: binder α-renamed
     ]
     for target, repl in cases:
-        fv = {repl} if isinstance(repl, Variable) else set()
-        assert _subst_var(f, target, repl) == _subst(f, target, repl, fv)
+        assert _subst_var(f, target, repl) == substitute(f, target, repl)
 
 
 def test_subst_var_slash_set_survives_shadowing_and_degrades_when_emptied():

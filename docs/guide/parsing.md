@@ -528,6 +528,9 @@ parser.parse("λx. P(x)")
 # → Lambda(param=LambdaVar(name='x'), body=Atom(predicate='P', args=(LambdaVar(name='x'),)))
 
 parser.parse("λfoo. P(foo)")
+# → Lambda(param=LambdaVar(name='foo'), body=Atom(predicate='P', args=(LambdaVar(name='foo'),)))
+
+parser.parse("λfoo. P('foo')")   # in quotes: the constant foo, not the parameter
 # → Lambda(param=LambdaVar(name='foo'), body=Atom(predicate='P', args=(Constant(name='foo'),)))
 
 parser.parse("λP. P(x)")   # P used in predicate position

@@ -363,7 +363,7 @@ A lambda abstraction is written `λ` followed by a parameter name, a literal `.`
 | Parameter form | Example | Typical use |
 |---|---|---|
 | Single term-valued letter | `λx. P(x)` | value variable |
-| Multi-letter term-valued name | `λfoo. P(foo(x))` | named-constant parameter |
+| Multi-letter term-valued name | `λfoo. P(foo, foo(x))` | value or function variable with a longer name |
 | Uppercase predicate symbol | `λP. P(x)` | predicate / higher-order parameter |
 
 All three token classes become a `LambdaVar` in the AST. Scope resolution (applied automatically by `parse()`) then rewrites body occurrences of the lambda-bound name:
@@ -371,8 +371,11 @@ All three token classes become a `LambdaVar` in the AST. Scope resolution (appli
 - **Variable occurrence** — `λx. P(x)`: the `x` in `P(x)` becomes `LambdaVar("x")`.
 - **Predicate-application occurrence** — `λP. P(x)`: the `P(x)` in the body becomes `Application(LambdaVar("P"), Variable("x"))`. Multi-argument atoms curry left: `P(x, y)` → `Application(Application(LambdaVar("P"), x), y)`.
 - **Named-function occurrence** — `λfoo. P(foo(x))`: the `foo(x)` in `P`'s argument list (a term-level function call) becomes `Application(LambdaVar("foo"), Variable("x"))`.
+- **Bare-name occurrence** — `λfoo. P(foo)`: the `foo` becomes `LambdaVar("foo")`. So does the agent of `λalice. K_alice P` and of `λalice. E_{alice} P`, and the nominal of `λi. ◇i`. A constant in quotes is the constant: `λfoo. P('foo')` keeps `Constant("foo")`.
 
-The scope obeys the **innermost-binder rule**: a quantifier removes the quantified name from the lambda-bound set. Inside `λx. ∀x P(x)`, the `x` in `P(x)` is logical (stays `Variable`).
+Three positions take a plain name only: the world of `@i`, the slash set of `∃y/{x}`, and a constant with a sort annotation (`foo:S`). A lambda-bound name there is refused with a `ParsingError` that names it.
+
+The scope obeys the **innermost-binder rule**: every other binder of the name (a quantifier over objects or predicates, a counting quantifier, a cardinality term, `↓`) removes it from the lambda-bound set. Inside `λx. ∀x P(x)`, the `x` in `P(x)` is logical (stays `Variable`), and inside `λP. ∀P P(x)` the `P` is the quantified predicate.
 
 ### Body scope
 
