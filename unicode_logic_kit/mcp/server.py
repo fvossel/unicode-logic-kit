@@ -42,7 +42,7 @@ readable diff on any surface drift.
 import functools
 import inspect
 import json
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from .. import api
 from .._deadline import SearchTimeout, _check_timeout
@@ -1314,17 +1314,16 @@ def drs_to_fol(text: str, format: str = "box",
     """
     from .. import drt
 
-    names = None
-    if format == "box":
-        read, error_type = (lambda: (drt.parse_drs(text), None)), drt.DRSSyntaxError
-    elif format == "sbn":
-        read, error_type = (lambda: drt.parse_sbn(text)), drt.SBNSyntaxError
-    else:
+    if format not in ("box", "sbn"):
         return _error(ValueError(
             f"drs_to_fol: unknown format {format!r} (one of ['box', 'sbn'])"))
+    names = None
     try:
-        box, names = read()
-    except (error_type, ValueError) as exc:
+        if format == "box":
+            box = drt.parse_drs(text)
+        else:
+            box, names = drt.parse_sbn(text)
+    except (drt.DRSSyntaxError, drt.SBNSyntaxError, ValueError) as exc:
         return {"ok": False, "argument": "text",
                 "errors": [{"dialect": f"drs_{format}", "message": str(exc)}]}
 
@@ -1658,6 +1657,7 @@ def _dl_name(text: str, syntax: str, kind: str, argument: str) -> str:
     """
     from .. import dl
 
+    read: Any
     try:
         if kind == "datatype":
             read = dl.parse_manchester_data_range(text)

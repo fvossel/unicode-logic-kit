@@ -100,7 +100,7 @@ def _distinct(terms) -> Tuple[Any, ...]:
     return tuple(kept)
 
 
-def _parts(joined: Any, join: type) -> Tuple[Any, ...]:
+def _parts(joined: Any, join: Any) -> Tuple[Any, ...]:
     """The terms of ``reduce(join, terms)``, when the first of them is no ``join`` itself."""
     parts: List[Any] = []
     while isinstance(joined, join):
