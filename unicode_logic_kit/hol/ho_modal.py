@@ -155,11 +155,12 @@ from ..fol.nodes import (
 from ..fol._hybrid_nodes import Down
 from ..fol._ho_nodes import INDIVIDUAL
 from ..fol._truth_constants import truth_value
-from ..fol.frames import FRAMES, resolve_frame, UnsupportedFrameCondition
+from ..fol.frames import UnsupportedFrameCondition, parse_geach, resolve_frame
 from ._ho_common import (
     UnsupportedHigherOrderNode, ORDERING, FREE_VARIABLE, CONSTANT, NOMINAL, ISABELLE_BUILT_IN,
-    peel_lambdas, rename_apart, bound_pred_names, atom_predicates, checked_systems,
-    existing_parameters, function_kind, function_symbols, individual_symbols, is_universal,
+    peel_lambdas, rename_apart, bound_pred_names, atom_predicates, checked_frame,
+    checked_systems, existing_parameters, function_kind, function_symbols, geach_unit,
+    individual_symbols, is_universal, isabelle_geach, thf_geach,
     ThfNames, IsabelleNames, BOUND_INDIVIDUAL, BOUND_PREDICATE, bound_token,
     sorted_reading, with_arities,
 )
@@ -379,9 +380,11 @@ def _agent_system_axioms(family: str, system: str) -> List[str]:
     makes.
     """
     conditions = resolve_frame(system)
-    unsupported = [c for c in conditions if c not in _ISA_AGENT_CONDS]
+    specs = [parse_geach(c) for c in conditions]
+    unsupported = [c for c, spec in zip(conditions, specs)
+                   if spec is None and c not in _ISA_AGENT_CONDS]
     if unsupported:
-        raise NotImplementedError(
+        raise UnsupportedFrameCondition(
             f"isabelle_ho_modal_theory: system {system!r} for {family} needs "
             f"the frame condition(s) {unsupported}, which have no per-agent "
             f"axiom schema here; use frame= on the alethic relation for those "
@@ -389,9 +392,11 @@ def _agent_system_axioms(family: str, system: str) -> List[str]:
         )
     rel = _isa_family_rel(family)
     return [
-        "axiomatization where " + _ISA_AGENT_CONDS[c].format(
-            rel=rel, tag=rel, _ALL=_ALL, _EX=_EX, _IMP=_IMP)
-        for c in conditions
+        "axiomatization where " + (
+            _ISA_AGENT_CONDS[c].format(rel=rel, tag=rel, _ALL=_ALL, _EX=_EX, _IMP=_IMP)
+            if spec is None else
+            f'{rel}_{geach_unit(spec)}: "{isabelle_geach(spec, rel, "world", agent="i")}"')
+        for c, spec in zip(conditions, specs)
     ]
 
 
@@ -629,6 +634,11 @@ def _frame_axiom_lines(frame: str) -> List[str]:
     conditions = resolve_frame(frame)
     lines = []
     for condition in conditions:
+        spec = parse_geach(condition)
+        if spec is not None:
+            lines.append(f'axiomatization where R_{geach_unit(spec)}: '
+                         f'"{isabelle_geach(spec, "R", "world")}"')
+            continue
         if condition not in _FRAME_AXIOMS:
             raise UnsupportedFrameCondition(
                 f"ho_modal: frame condition {condition!r} (system {frame!r}) has no "
@@ -1148,11 +1158,7 @@ def isabelle_ho_modal_theory(name: str,
     ``ValueError`` and identity between PROPERTIES raises ``NotImplementedError`` — the
     module docstring's "Equality is rigid, or refused" has the reasons.
     """
-    if frame not in FRAMES:
-        raise ValueError(
-            f"isabelle_ho_modal_theory: unknown frame {frame!r}; "
-            f"known systems are {sorted(FRAMES)}."
-        )
+    checked_frame(frame, "isabelle_ho_modal_theory")
     if mode not in _ACTUALIST_MODES and mode not in _CONSTANT_MODES:
         raise ValueError(
             f"isabelle_ho_modal_theory: unknown mode {mode!r} "
@@ -1445,15 +1451,19 @@ _THF_FAMILY_REL = {"epistemic": "rk", "doxastic": "rb",
 def _thf_agent_system_axioms(family: str, system: str) -> List[str]:
     """THF counterpart of :func:`_agent_system_axioms` -- same systems, same refusals."""
     conditions = resolve_frame(system)
-    unsupported = [c for c in conditions if c not in _THF_AGENT_CONDS]
+    specs = [parse_geach(c) for c in conditions]
+    unsupported = [c for c, spec in zip(conditions, specs)
+                   if spec is None and c not in _THF_AGENT_CONDS]
     if unsupported:
-        raise NotImplementedError(
+        raise UnsupportedFrameCondition(
             f"to_thf_ho_modal: system {system!r} for {family} needs the frame "
             f"condition(s) {unsupported}, which have no per-agent axiom schema "
             f"here; use frame= on the alethic relation for those systems."
         )
     rel = _THF_FAMILY_REL[family]
-    return [_THF_AGENT_CONDS[c].format(rel=rel, tag=rel) for c in conditions]
+    return [_THF_AGENT_CONDS[c].format(rel=rel, tag=rel) if spec is None else
+            f"thf({rel}_{geach_unit(spec)}, axiom, {thf_geach(spec, rel, agent=True)})."
+            for c, spec in zip(conditions, specs)]
 
 
 def _thf_family_axiom_lines(usage: "_FamilyUsage", systems: dict,
@@ -1730,8 +1740,7 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
     a non-binary atom raises ``ValueError`` and identity between PROPERTIES raises
     ``NotImplementedError`` — see the module docstring's "Equality is rigid, or refused".
     """
-    if frame not in FRAMES:
-        raise ValueError(f"to_thf_ho_modal: unknown frame {frame!r}.")
+    checked_frame(frame, "to_thf_ho_modal")
     if mode not in _ACTUALIST_MODES and mode not in _CONSTANT_MODES:
         raise ValueError(
             f"to_thf_ho_modal: unknown mode {mode!r} "
@@ -1790,6 +1799,10 @@ def to_thf_ho_modal(formula: Node, frame: str = "K",
         lines.append(f"thf({functor}_type, type, ( {functor} : mu )).")
 
     for condition in resolve_frame(frame):
+        spec = parse_geach(condition)
+        if spec is not None:
+            lines.append(f"thf(frame_{geach_unit(spec)}, axiom, {thf_geach(spec, 'r')}).")
+            continue
         if condition not in _THF_FRAME:
             raise UnsupportedFrameCondition(
                 f"to_thf_ho_modal: frame condition {condition!r} (system "

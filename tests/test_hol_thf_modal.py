@@ -514,6 +514,7 @@ def _thf_countermodel(text, nw=2, no=2):
         if role == "definition":
             assert ast[0] == "eq" and ast[1][0] == "name", ast
             defs[ast[1][1]] = ast[2]
+            types.pop(ast[1][1], None)     # declared like any symbol, but its value is this one
         elif role == "axiom":
             axioms.append(ast)
         elif role == "conjecture":

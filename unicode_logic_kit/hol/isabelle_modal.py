@@ -165,7 +165,8 @@ from unicode_logic_kit.fol._msfl_nodes import (
 from unicode_logic_kit.fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from unicode_logic_kit.fol._symbol_names import SymbolNames, dedupe
 from unicode_logic_kit.hol._ho_common import (
-    checked_systems, existing_parameters, is_universal,
+    checked_frame, checked_systems, existing_parameters, geach_unit, is_universal,
+    isabelle_geach,
 )
 from unicode_logic_kit.hol._names import (
     ISABELLE_RESERVED, is_isabelle_identifier, isabelle_lower_word, isabelle_word,
@@ -177,7 +178,9 @@ from unicode_logic_kit.fol._truth_constants import truth_value
 # report); imported directly from its defining module in the meantime, the
 # same class object either import path would give.
 from unicode_logic_kit.fol._hybrid_nodes import Down
-from unicode_logic_kit.fol.frames import FRAMES as _SHARED_FRAMES
+from unicode_logic_kit.fol.frames import (
+    FRAMES as _SHARED_FRAMES, UnsupportedFrameCondition, parse_geach, resolve_frame,
+)
 # Identity is RIGID here exactly as in the first-order embedding: the lowering rule
 # (``t1 != t2`` -> ``not (t1 = t2)``, binary-only) is qml's own, imported rather than
 # copied so the two routes cannot drift apart on what counts as an identity atom.
@@ -927,9 +930,11 @@ def _quant_block(mode: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 
 def _frame_axioms(frame: str) -> List[str]:
-    """Alethic-frame axioms on r for the chosen frame system."""
-    conds = _FRAMES[frame]
+    """Alethic-frame axioms on r for the chosen frame system, or for a spec ``G(m,n,r,s)``."""
+    conds = checked_frame(frame, "to_isabelle_modal")
     out = []
+    for spec in filter(None, map(parse_geach, conds)):
+        out.append(f'axiomatization where r_{geach_unit(spec)}: "{isabelle_geach(spec, "r", "i")}"')
     if "refl" in conds:
         out.append('axiomatization where r_refl: "r w w"')
     if "trans" in conds:
@@ -1007,20 +1012,23 @@ def _agent_system_axioms(rel: str, system: str, family: str) -> List[str]:
     Each axiom leaves the agent ``a`` schematic, so the property holds for EVERY
     agent — matching the ``∀A``-quantified axioms of ``to_thf_modal_full``'s
     ``systems=`` and the per-agent relations of ``satisfies_modal``. Only systems
-    whose conditions are plain Horn frame properties are accepted; ``GL`` /
+    whose conditions are plain Horn frame properties, and the specs ``G(m,n,r,s)``, are accepted; ``GL`` /
     ``S4.2`` / ``S4.3`` need conditions (Löb / directedness / connectedness) that
     this schema set does not express, and silently dropping one would emit a
     WEAKER logic than requested.
     """
-    conds = _FRAMES[system]
-    unsupported = [c for c in conds if c not in _AGENT_CONDS]
+    conds = resolve_frame(system)
+    specs = [parse_geach(c) for c in conds]
+    unsupported = [c for c, spec in zip(conds, specs) if spec is None and c not in _AGENT_CONDS]
     if unsupported:
-        raise NotImplementedError(
+        raise UnsupportedFrameCondition(
             f"to_isabelle_modal: system {system!r} for {family} needs the frame "
             f"condition(s) {unsupported}, which have no per-agent axiom schema "
             "here; use frame= on the alethic relation for those systems.")
     return ["axiomatization where "
-            + _AGENT_CONDS[c].format(rel=rel, tag=rel) for c in conds]
+            + (_AGENT_CONDS[c].format(rel=rel, tag=rel) if spec is None else
+               f'{rel}_{geach_unit(spec)}: "{isabelle_geach(spec, rel, "i", agent="e")}"')
+            for c, spec in zip(conds, specs)]
 
 
 # --------------------------------------------------------------------------- #
@@ -1530,9 +1538,7 @@ def _signature_decls(names: "_IsaNames") -> List[str]:
 # --------------------------------------------------------------------------- #
 
 def _validate(mode: str, frame: str, tactic: str) -> None:
-    if frame not in _FRAMES:
-        raise ValueError(
-            f"to_isabelle_modal: unknown frame {frame!r} (use one of {sorted(_FRAMES)}).")
+    checked_frame(frame, "to_isabelle_modal")
     if mode not in _ACTUALIST_MODES and mode not in _CONSTANT_MODES:
         raise ValueError(
             f"to_isabelle_modal: unknown mode {mode!r} "

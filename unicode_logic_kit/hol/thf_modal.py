@@ -146,11 +146,12 @@ from ..fol.qml import (
     _thf_name, _thf_term, _thf_signature, _ThfNames, _EQUALITY_PREDICATES,
 )
 from ..fol._free_parameters import free_parameter_names
+from ..fol.frames import UnsupportedFrameCondition, parse_geach, resolve_frame
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
 from ..fol._truth_constants import truth_value
 from ..fol._msfl_nodes import _reduce_nl_nodes, nonempty_sort_axioms, sort_membership_axioms
-from ._ho_common import checked_systems, is_universal
+from ._ho_common import checked_systems, geach_unit, is_universal, thf_geach
 
 # The cross-family bridge REGISTRY is single-sourced from the Isabelle route: the
 # names, the families each bridge needs, and the fact names are shared, so the two
@@ -201,30 +202,56 @@ _THF_RESERVED_FULL = _THF_RESERVED | frozenset({
 #   mobl / mperm       : deontic box / diamond over the serial relation d.
 #   malways / meventually : temporal box / diamond over t (refl-trans).
 #   mnext              : temporal box over the one-step relation tnext.
+# A definition is an equation about a symbol, not its declaration: TH0 wants the type of every
+# symbol stated before the symbol is used, so each macro has its type statement in front.
 _THF_DEFS_FULL = """\
+thf(mnot_decl, type, ( mnot : ( ( mu > $o ) > mu > $o ) )).
 thf(mnot, definition, ( mnot = ( ^ [Phi: mu>$o, W: mu] : ~ ( Phi @ W ) ) )).
+thf(mand_decl, type, ( mand : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mand, definition, ( mand = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) & ( Psi @ W ) ) ) )).
+thf(mor_decl, type, ( mor : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mor, definition, ( mor = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) | ( Psi @ W ) ) ) )).
+thf(mimplies_decl, type, ( mimplies : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mimplies, definition, ( mimplies = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) => ( Psi @ W ) ) ) )).
+thf(mequiv_decl, type, ( mequiv : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mequiv, definition, ( mequiv = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) <=> ( Psi @ W ) ) ) )).
+thf(mbox_decl, type, ( mbox : ( ( mu > $o ) > mu > $o ) )).
 thf(mbox, definition, ( mbox = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( r @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mdia_decl, type, ( mdia : ( ( mu > $o ) > mu > $o ) )).
 thf(mdia, definition, ( mdia = ( ^ [Phi: mu>$o, W: mu] : ? [V: mu] : ( ( r @ W @ V ) & ( Phi @ V ) ) ) )).
+thf(mknows_decl, type, ( mknows : ( $i > ( mu > $o ) > mu > $o ) )).
 thf(mknows, definition, ( mknows = ( ^ [A: $i, Phi: mu>$o, W: mu] : ! [V: mu] : ( ( rk @ A @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mbelieves_decl, type, ( mbelieves : ( $i > ( mu > $o ) > mu > $o ) )).
 thf(mbelieves, definition, ( mbelieves = ( ^ [A: $i, Phi: mu>$o, W: mu] : ! [V: mu] : ( ( rb @ A @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mobl_decl, type, ( mobl : ( ( mu > $o ) > mu > $o ) )).
 thf(mobl, definition, ( mobl = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( d @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mperm_decl, type, ( mperm : ( ( mu > $o ) > mu > $o ) )).
 thf(mperm, definition, ( mperm = ( ^ [Phi: mu>$o, W: mu] : ? [V: mu] : ( ( d @ W @ V ) & ( Phi @ V ) ) ) )).
+thf(malways_decl, type, ( malways : ( ( mu > $o ) > mu > $o ) )).
 thf(malways, definition, ( malways = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( t @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(meventually_decl, type, ( meventually : ( ( mu > $o ) > mu > $o ) )).
 thf(meventually, definition, ( meventually = ( ^ [Phi: mu>$o, W: mu] : ? [V: mu] : ( ( t @ W @ V ) & ( Phi @ V ) ) ) )).
+thf(mnext_decl, type, ( mnext : ( ( mu > $o ) > mu > $o ) )).
 thf(mnext, definition, ( mnext = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( tnext @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(msays_decl, type, ( msays : ( $i > ( mu > $o ) > mu > $o ) )).
 thf(msays, definition, ( msays = ( ^ [A: $i, Phi: mu>$o, W: mu] : ! [V: mu] : ( ( rs @ A @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mwants_decl, type, ( mwants : ( $i > ( mu > $o ) > mu > $o ) )).
 thf(mwants, definition, ( mwants = ( ^ [A: $i, Phi: mu>$o, W: mu] : ! [V: mu] : ( ( rw @ A @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mhistorically_decl, type, ( mhistorically : ( ( mu > $o ) > mu > $o ) )).
 thf(mhistorically, definition, ( mhistorically = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( t @ V @ W ) => ( Phi @ V ) ) ) )).
+thf(monce_decl, type, ( monce : ( ( mu > $o ) > mu > $o ) )).
 thf(monce, definition, ( monce = ( ^ [Phi: mu>$o, W: mu] : ? [V: mu] : ( ( t @ V @ W ) & ( Phi @ V ) ) ) )).
+thf(mprevious_decl, type, ( mprevious : ( ( mu > $o ) > mu > $o ) )).
 thf(mprevious, definition, ( mprevious = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( tnext @ V @ W ) => ( Phi @ V ) ) ) )).
+thf(muntil_decl, type, ( muntil : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(muntil, definition, ( muntil = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ! [S: mu>$o] : ( ( ( ! [V: mu] : ( ( Psi @ V ) => ( S @ V ) ) ) & ( ! [V: mu, U: mu] : ( ( ( Phi @ V ) & ( tnext @ V @ U ) & ( S @ U ) ) => ( S @ V ) ) ) ) => ( S @ W ) ) ) )).
+thf(msince_decl, type, ( msince : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(msince, definition, ( msince = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ! [S: mu>$o] : ( ( ( ! [V: mu] : ( ( Psi @ V ) => ( S @ V ) ) ) & ( ! [V: mu, U: mu] : ( ( ( Phi @ V ) & ( tnext @ U @ V ) & ( S @ U ) ) => ( S @ V ) ) ) ) => ( S @ W ) ) ) )).
+thf(mforall_decl, type, ( mforall : ( ( $i > mu > $o ) > mu > $o ) )).
 thf(mforall, definition, ( mforall = ( ^ [Phi: $i>(mu>$o), W: mu] : ! [X: $i] : ( ( existsAt @ X @ W ) => ( Phi @ X @ W ) ) ) )).
+thf(mexists_decl, type, ( mexists : ( ( $i > mu > $o ) > mu > $o ) )).
 thf(mexists, definition, ( mexists = ( ^ [Phi: $i>(mu>$o), W: mu] : ? [X: $i] : ( ( existsAt @ X @ W ) & ( Phi @ X @ W ) ) ) )).
+thf(mvalid_decl, type, ( mvalid : ( ( mu > $o ) > $o ) )).
 thf(mvalid, definition, ( mvalid = ( ^ [Phi: mu>$o] : ! [W: mu] : ( Phi @ W ) ) )).\
 """
 
@@ -239,6 +266,7 @@ thf(mvalid, definition, ( mvalid = ( ^ [Phi: mu>$o] : ! [W: mu] : ( Phi @ W ) ) 
 # byte-for-byte what it was before; `to_thf_modal` (fol.qml) emits the SAME line, so
 # the two exports stay byte-compatible on the alethic + equality fragment.
 _THF_RIGID_EQ = "meq"
+_THF_RIGID_EQ_TYPE = "thf(meq_decl, type, ( meq : ( $i > $i > mu > $o ) ))."
 _THF_RIGID_EQ_DEF = ("thf(meq, definition, "
                      "( meq = ( ^ [A: $i, B: $i, W: mu] : ( A = B ) ) )).")
 
@@ -318,14 +346,17 @@ def _agent_frame_axioms(rel: str, conds: Sequence[str], tag: str) -> List[str]:
     Raises on a condition with no per-agent schema (Löb / directed / connected):
     silently dropping one would emit a WEAKER logic than the caller requested.
     """
-    unsupported = [c for c in conds
-                   if c not in ("refl", "trans", "sym", "serial", "eucl")]
+    specs = {c: parse_geach(c) for c in conds}
+    unsupported = [c for c in conds if specs[c] is None
+                   and c not in ("refl", "trans", "sym", "serial", "eucl")]
     if unsupported:
-        raise NotImplementedError(
+        raise UnsupportedFrameCondition(
             f"to_thf_modal_full: the requested agent-indexed system needs the frame "
             f"condition(s) {unsupported}, which have no per-agent axiom schema here; "
             "use frame= on the alethic relation for those systems.")
-    out: List[str] = []
+    out: List[str] = [
+        f"thf({tag}_{geach_unit(spec)}, axiom, {thf_geach(spec, rel, agent=True)})."
+        for spec in specs.values() if spec is not None]
     if "refl" in conds:
         out.append(f"thf({tag}_refl, axiom, ( ! [A: $i, W: mu] : ( {rel} @ A @ W @ W ) )).")
     if "trans" in conds:
@@ -700,7 +731,7 @@ def thf_full_frame_axioms(frame: str = "K",
     axioms: List[str] = [_THF_FRAME[c] for c in _FRAMES[frame]]
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:
         if fam in checked:
-            axioms += _agent_frame_axioms(rel, _FRAMES[checked[fam]], tag)
+            axioms += _agent_frame_axioms(rel, resolve_frame(checked[fam]), tag)
     axioms.append(_THF_DEONTIC_AXIOM)
     axioms += (_THF_TEMPORAL_AXIOMS + [_THF_TEMPORAL_CLOSURE_AXIOM] if temporal_closure
                else _THF_TEMPORAL_AXIOMS[-1:])
@@ -858,7 +889,7 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     # --- the lifted-operator definitions (one self-contained block) ---
     lines.append(_THF_DEFS_FULL)
     if _has_identity(formula):
-        lines.append(_THF_RIGID_EQ_DEF)
+        lines += [_THF_RIGID_EQ_TYPE, _THF_RIGID_EQ_DEF]
 
     # --- standing axiom: every world has an existing individual ---
     lines.append(
@@ -899,7 +930,7 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     # --- agent-indexed epistemic/doxastic/assertive/bouletic system axioms ---
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:
         if used[fam] and fam in checked:
-            lines += _agent_frame_axioms(rel, _FRAMES[checked[fam]], tag)
+            lines += _agent_frame_axioms(rel, resolve_frame(checked[fam]), tag)
 
     # --- deontic seriality (Standard Deontic Logic, KD) ---
     if used["deontic"]:

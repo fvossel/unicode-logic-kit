@@ -25,7 +25,7 @@ from ._names import (
     ISABELLE_RESERVED, NamePool, is_isabelle_identifier, isabelle_lower_word, isabelle_word,
 )
 from ..fol._truth_constants import truth_value
-from ..fol.frames import FRAMES
+from ..fol.frames import GeachSpec, resolve_frame
 from ..fol.qml import _ACTUALIST_MODES, _thf_name
 
 #: The two kinds of individual symbol a writer declares. A free variable is a PARAMETER of the
@@ -93,7 +93,7 @@ def checked_systems(systems: Optional[Mapping[str, str]], caller: str) -> Dict[s
 
     Raises:
         ValueError: a key is not in :data:`AGENT_FAMILIES`, or a value is no system of
-            :data:`~unicode_logic_kit.fol.frames.FRAMES`.
+            :data:`~unicode_logic_kit.fol.frames.FRAMES` and no spec ``G(m,n,r,s)``.
     """
     checked = dict(systems or {})
     unknown = sorted(str(family) for family in checked if family not in AGENT_FAMILIES)
@@ -102,10 +102,84 @@ def checked_systems(systems: Optional[Mapping[str, str]], caller: str) -> Dict[s
             f"{caller}: unknown systems= famil{'y' if len(unknown) == 1 else 'ies'} {unknown} "
             f"(use any of {sorted(AGENT_FAMILIES)}).")
     for family, system in checked.items():
-        if system not in FRAMES:
-            raise ValueError(
-                f"{caller}: unknown system {system!r} for {family} (use one of {sorted(FRAMES)}).")
+        try:
+            resolve_frame(system)
+        except ValueError as exc:
+            detail = str(exc).replace(f"unknown frame {system!r}",
+                                      f"unknown system {system!r} for {family}", 1)
+            raise ValueError(f"{caller}: {detail}") from None
     return checked
+
+
+def checked_frame(frame: str, caller: str) -> Tuple[str, ...]:
+    """The conditions of ``frame``, a system name or a Scott–Lemmon spec ``G(m,n,r,s)``.
+
+    Raises:
+        ValueError: ``frame`` is neither; the message starts with ``caller``.
+    """
+    try:
+        return resolve_frame(frame)
+    except ValueError as exc:
+        raise ValueError(f"{caller}: {exc}") from None
+
+
+def geach_unit(spec: GeachSpec) -> str:
+    """The part of a fact name that says which spec it states: ``geach_1_1_1_1``."""
+    return "geach_" + "_".join(map(str, spec))
+
+
+def _geach_parts(spec: GeachSpec, step: Callable[[str, str], str], equal: Callable[[str, str], str],
+                 exists: Callable[[List[str], str], str], conj: str,
+                 names: Tuple[str, str, str, str, str]) -> Tuple[str, str, str]:
+    """The three parts of the condition of ``G(m,n,r,s)``, in the syntax of one target.
+
+    ``∀w u v. w –m→ u ∧ w –r→ v → ∃t. u –n→ t ∧ v –s→ t``, where ``a –k→ b`` is a path of EXACTLY ``k``
+    steps, so ``a = b`` for ``k = 0``: the two premises, and what ``t`` has to satisfy. ``names`` are
+    the tokens of ``w u v t`` and the stem of the worlds between two steps.
+    """
+    w, u, v, t, stem = names
+    minted = 0
+
+    def path(a: str, b: str, length: int) -> str:
+        nonlocal minted
+        if length == 0:
+            return equal(a, b)
+        between = [f"{stem}{minted + k}" for k in range(length - 1)]
+        minted += len(between)
+        chain = [a, *between, b]
+        steps = conj.join(step(x, y) for x, y in zip(chain, chain[1:]))
+        return exists(between, steps) if between else steps
+
+    return (path(w, u, spec.m), path(w, v, spec.r),
+            path(u, t, spec.n) + conj + path(v, t, spec.s))
+
+
+def isabelle_geach(spec: GeachSpec, relation: str, world: str, agent: str = "") -> str:
+    r"""The condition of ``spec`` on ``relation`` as the text of an Isabelle fact.
+
+    Every variable is bound and carries its type (``world``, and ``agent`` for the first argument
+    of an agent-indexed relation): with four zeros the condition is made of equations alone, which fix
+    no type.
+    """
+    index = "a " if agent else ""
+    left, right, join = _geach_parts(
+        spec, lambda a, b: f"{relation} {index}{a} {b}", lambda a, b: f"{a} = {b}",
+        lambda names, body: f"(\\<exists>{' '.join(names)}. {body})", " \\<and> ",
+        ("w", "u", "v", "y", "z"))
+    binders = ([f"(a::{agent})"] if agent else []) + [f"({x}::{world})" for x in "wuv"]
+    return (f"\\<And>{' '.join(binders)}. {left} \\<Longrightarrow> {right} \\<Longrightarrow> "
+            f"\\<exists>y. {join}")
+
+
+def thf_geach(spec: GeachSpec, relation: str, agent: bool = False) -> str:
+    """The condition of ``spec`` on ``relation`` as a THF formula over the worlds ``mu``."""
+    index = "A @ " if agent else ""
+    left, right, join = _geach_parts(
+        spec, lambda a, b: f"( {relation} @ {index}{a} @ {b} )", lambda a, b: f"( {a} = {b} )",
+        lambda names, body: f"( ? [{', '.join(n + ': mu' for n in names)}] : ( {body} ) )", " & ",
+        ("W", "U", "V", "T", "Z"))
+    binders = ("A: $i, " if agent else "") + "W: mu, U: mu, V: mu"
+    return f"( ! [{binders}] : ( ( {left} & {right} ) => ( ? [T: mu] : ( {join} ) ) ) )"
 
 
 _LOWER_WORD = re.compile(r"[a-z][A-Za-z0-9_]*\Z")
