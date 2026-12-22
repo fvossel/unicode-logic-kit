@@ -113,8 +113,9 @@ def test_the_signature_and_the_docstring_show_the_limit():
     assert parameters["timeout"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["timeout"].default is None
     assert "**Time limit.**" in _count.__doc__
-    # the note sits at the indentation of the body, so it ends the Args section
-    assert "\n    **Time limit.**" in _count.__doc__
+    # The note sits at the indentation of the body, so it ends the Args section. Python 3.13 takes
+    # that indentation out of a docstring when it compiles it; cleandoc does so on every version.
+    assert "\nArgs:\n    n: how far.\n\n**Time limit.**" in inspect.cleandoc(_count.__doc__)
     assert _count in TIME_LIMITED
 
 

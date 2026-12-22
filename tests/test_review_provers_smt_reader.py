@@ -254,10 +254,19 @@ def test_a_proposition_named_like_a_truth_constant_is_a_proposition(name, negate
 
 def test_a_declared_symbol_named_like_an_operator_is_not_the_operator():
     # The declared |=| and |<| are arbitrary relations: they need not be reflexive or irreflexive.
-    assert is_satisfiable(conjunction(
-        "(declare-sort S 0)(declare-fun |=| (S S) Bool)(declare-fun a () S)(assert (not (|=| a a)))"))
-    assert is_satisfiable_arith(conjunction(
-        "(declare-fun |<| (Int Int) Bool)(declare-fun n () Int)(assert (|<| n n))(assert (< n 3))"), sort="int")
+    # Z3 5 refuses to declare them; what it reads, it reads so.
+    for text, satisfiable in [
+        ("(declare-sort S 0)(declare-fun |=| (S S) Bool)(declare-fun a () S)(assert (not (|=| a a)))",
+         is_satisfiable),
+        ("(declare-fun |<| (Int Int) Bool)(declare-fun n () Int)(assert (|<| n n))(assert (< n 3))",
+         lambda formula: is_satisfiable_arith(formula, sort="int")),
+    ]:
+        try:
+            formula = conjunction(text)
+        except z3.Z3Exception as refusal:
+            assert z3.get_version()[0] >= 5 and "builtin symbol" in str(refusal)
+        else:
+            assert satisfiable(formula)
 
 
 def test_the_text_of_a_kit_formula_keeps_its_uninterpreted_order():

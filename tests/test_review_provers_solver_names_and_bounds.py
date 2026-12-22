@@ -20,6 +20,10 @@ READER_WORDS = ("let ! as _ forall exists lambda choice match case par root-obj 
                 "skid ex-act lblneg lblpos lbl not is assert declare-fun define-fun BINARY DECIMAL HEXADECIMAL "
                 "NUMERAL STRING").split()
 
+#: Names of Z3's own that Z3 5 does not let a text declare again over the same argument sorts.
+BUILTIN_NAMES = ("case-def char.is_digit char.to_int equals equiv iff linear-order partial-order "
+                 "piecewise-linear-order tree-order set.intersect").split()
+
 
 @pytest.mark.parametrize("word", READER_WORDS)
 def test_a_symbol_named_like_a_word_of_the_reader_reads_back(word):
@@ -33,6 +37,18 @@ def test_a_symbol_named_like_a_word_of_the_reader_reads_back(word):
     # Renamed or not, one symbol: the word occurs twice and both occurrences are the same function.
     first, second = read_back(Atom("R", [Function(word, [A]), Function(word, [Constant("bob")])])).args
     assert first.name == second.name and (first.args, second.args) == ((A,), (Constant("bob"),))
+
+
+@pytest.mark.parametrize("name", BUILTIN_NAMES)
+def test_a_symbol_named_like_one_of_z3s_own_reads_back(name):
+    bob = Constant("bob")
+    for args in ((A,), (A, bob), (A, bob, A)):
+        [back] = parse_smtlib(to_smtlib(Atom("P", [Function(name, list(args))])))
+        assert isinstance(back.args[0], Function) and back.args[0].args == args
+        [back] = parse_smtlib(to_smtlib(Atom(name, list(args))))
+        assert back.args == args
+    [back] = parse_smtlib(to_smtlib(Atom("P", [Constant(name)])))
+    assert isinstance(back.args[0], Constant)
 
 
 def test_a_threshold_is_not_moved():

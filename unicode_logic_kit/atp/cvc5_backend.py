@@ -59,7 +59,7 @@ name that is pure ASCII, made only of ``simple_symbol``-legal characters, but
 starts with a DIGIT (``2008SummerOlympics``) or reads as a numeral (``-1``);
 a name that IS one of the words the readers treat
 specially as syntax (``!``, ``_``, ``as``, ``exists``, ``forall``, ``let``,
-``match``, ``par``, and Z3's own ``lambda`` and ``root-obj``); a name that begins with ``.`` or ``@`` (reserved for
+``match``, ``par``, and Z3's own ``lambda``, ``root-obj`` and ``choice``); a name that begins with ``.`` or ``@`` (reserved for
 the solver) or holds ``|``, ``\\`` or ``'`` (which Z3 prints in a form no
 reader reads back); a name that is one of the names Z3's printer mints for a
 shared sub-term (``$x24``, ``?x10``: :data:`_PRINTER_NAME`), because the
@@ -67,7 +67,7 @@ printer writes ``(let (($x24 ...)) ...)`` without looking at the symbols the
 text declares and shadows a declared symbol of that spelling inside the ``let``
 (the text then says another formula, and cvc5 ends the process on it);
 and a name that is a symbol of an SMT-LIB theory
-(:data:`_SMTLIB_THEORIES`), which cvc5 already knows with a fixed signature
+(:data:`_SMTLIB_THEORIES`), which cvc5 or Z3 already knows with a fixed signature
 under the logic ``ALL``. SMT-LIB2 v2.6's grammar (Sec. 3.1) lists five more
 words as ``<reserved>`` (``BINARY``, ``DECIMAL``, ``HEXADECIMAL``,
 ``NUMERAL``, ``STRING``) but neither Z3's parser nor cvc5 special-cases any
@@ -164,7 +164,8 @@ __all__ = ["Cvc5Backend"]
 #: ``par`` ends the Python process with a native access violation (measured on
 #: cvc5 1.3.4, in a child process). ``lambda`` and ``root-obj`` are no words of
 #: the v2.6 grammar, but Z3's parser reads ``(lambda ...)`` as an array binder and
-#: ``(root-obj ...)`` as an algebraic number, so ``(lambda alice)`` does not parse.
+#: ``(root-obj ...)`` as an algebraic number, so ``(lambda alice)`` does not parse;
+#: Z3 5 reads ``(choice ...)`` as a binder too.
 #: The other five <reserved> words
 #: (``BINARY``, ``DECIMAL``, ``HEXADECIMAL``, ``NUMERAL``, ``STRING``) are
 #: DELIBERATELY excluded: verified live that both Z3's parser and cvc5 accept
@@ -173,7 +174,7 @@ __all__ = ["Cvc5Backend"]
 #: rename of a name this backend already handles correctly, which R1 (see the
 #: module docstring) forbids.
 _SMTLIB_RESERVED_WORDS = frozenset({
-    "!", "_", "as", "exists", "forall", "let", "match", "par", "lambda", "root-obj",
+    "!", "_", "as", "exists", "forall", "let", "match", "par", "lambda", "root-obj", "choice",
 })
 
 #: The function symbols of SMT-LIB's Core theory, which every logic has. This
@@ -240,6 +241,10 @@ _SMTLIB_THEORIES: Dict[str, Tuple[str, ...]] = {
         "re.none", "re.all", "re.allchar", "re.++", "re.union", "re.inter", "re.*", "re.+",
         "re.opt", "re.range", "re.comp", "re.diff", "re.loop", "re.^", "str.in.re", "str.to.re",
         "int.to.str", "str.to.int", "re.nostr", "str.lt", "str.leq"),
+    # Z3 4 lets a text declare one of its own names again, Z3 5 refuses it where the argument sorts
+    # agree. Measured on 5.5.0 with every name its library holds, for every arity up to three.
+    "Z3": ("case-def", "char.is_digit", "char.to_int", "equals", "equiv", "iff", "linear-order",
+           "partial-order", "piecewise-linear-order", "tree-order", "set.intersect"),
     "cvc5 strings": ("str.rev", "str.to_lower", "str.to_upper", "str.update", "str.indexof_re"),
     "cvc5 arithmetic": (
         "sin", "cos", "tan", "csc", "sec", "cot", "arcsin", "arccos", "arctan", "arccsc",
