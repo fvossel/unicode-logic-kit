@@ -261,7 +261,7 @@ def test_isabelle_valid_formula_emits_real_proof():
     assert int_valid(f)
     out = to_isabelle_intuitionistic(f)
     assert "using r_refl r_trans" in out
-    assert "by (metis r_refl r_trans" in out
+    assert "by ((metis r_refl r_trans; fail)" in out
     assert "\n  oops" not in out
 
 
@@ -270,7 +270,7 @@ def test_isabelle_invalid_formula_left_as_oops():
     assert not int_valid(f)
     out = to_isabelle_intuitionistic(f)
     assert "\n  oops" in out
-    assert "by (metis" not in out
+    assert "  by (" not in out
 
 
 def test_isabelle_proof_gating_uses_decidable_oracle_not_bounded_int_valid():
@@ -286,7 +286,7 @@ def test_isabelle_proof_gating_uses_decidable_oracle_not_bounded_int_valid():
     assert gmt_is_s4_valid(f) is False               # decidable oracle agrees
     out = to_isabelle_intuitionistic(f)
     assert "\n  oops" in out
-    assert "by (metis" not in out
+    assert "  by (" not in out
 
 
 # ---------------------------------------------------------------------------
