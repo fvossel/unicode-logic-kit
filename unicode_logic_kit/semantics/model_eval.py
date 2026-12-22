@@ -39,7 +39,10 @@ module's value:
    ``→`` / another quantifier — see the harvesting rule below) and (ii)
    :meth:`FiniteStructure.neighbors` (or its local reverse index, see
    :func:`_reverse_neighbors`) for every binary atom relating it to an
-   ALREADY-BOUND variable or constant. When several existential variables are
+   ALREADY-BOUND variable or constant. (A variable of the chain that still
+   waits for its value is not bound, whatever value an ENCLOSING binder of the
+   same name, or ``assignment=``, gave that name: a binder starts a new
+   binding.) When several existential variables are
    introduced back to back (``∃x∃y: …``, the common ChemLog shape), the search
    in :func:`_search_exists` picks, at every step, the still-unbound variable
    with the SMALLEST current candidate set (a minimum-remaining-values /
@@ -240,23 +243,34 @@ extraction (see below) is a secondary pass that reuses the caller's budget but
 degrades to ``None`` on running out, WITHOUT invalidating the already-decided
 ``holds`` — see :func:`evaluate_detailed`.
 
-**Uninterpreted symbols.** :meth:`FiniteStructure.holds` /
-:meth:`~FiniteStructure.individuals_with` / :meth:`~FiniteStructure.neighbors`
-raise ``KeyError`` for a predicate the structure does not interpret. This
-module catches that and re-raises :class:`UninterpretedSymbol`, a small typed
-exception carrying ``.symbol``/``.arity`` plus a message naming what is
-missing — a vocabulary mismatch between a formula and a structure is a bug in
+**What the formula as a whole is refused for.** A symbol the structure does not
+interpret, a node this evaluator has no reading of and a free variable without
+a value are found by ONE scan of the whole formula before anything is evaluated
+(:func:`_refuse_unreadable`), so whether they are reported does not depend on a
+short-circuit, an empty candidate set or the order of two conjuncts:
+``∃x Cl(x) ∧ ∃x Haloegn(x)`` is refused on a molecule without chlorine as it is on
+any other. The refusal of an uninterpreted symbol is :class:`UninterpretedSymbol`,
+a small typed exception carrying ``.symbol``/``.arity`` plus a message naming what
+is missing — a vocabulary mismatch between a formula and a structure is a bug in
 the caller's pipeline, not a reason to call the definition merely unsatisfied.
+What the formula asks of a structure is computed once per formula and kept, so
+checking one definition against many structures costs a few lookups each.
 
 **``witness`` / ``failing_conjunct`` — best-effort explanations, not a proof
 object.** They recognise exactly the ``∧``/``∃``/``∨`` shape that a class
 definition like ChEBI's typically has:
 
 * ``witness`` (populated only when ``holds`` is ``True``) is built by
-  :func:`_find_witness`: an ``And`` merges the witnesses of both conjuncts: an
+  :func:`_find_witness`: an ``And`` (or a ``Contrast``, which is read as one
+  everywhere) joins the witnesses of both conjuncts; an
   ``∃`` (chain) re-derives, via the SAME candidate search as the main
-  evaluation, ONE variable→individual binding that makes it true, and merges
-  in the witness of its matrix under that binding; an ``Or`` reports the
+  evaluation, ONE variable→individual binding that makes it true, and joins
+  in the witness of its matrix under that binding. Two binders of one name are
+  two variables, so their values are kept apart: the first in the order of the
+  formula is reported under the name itself, the next as ``x_2``, ``x_3``, …
+  (``∃x P(x) ∧ ∃x Q(x)`` has the witness ``{'x': …, 'x_2': …}``, one value for
+  each conjunct). A layer of an ``∃x∃x…`` chain that the next layer re-binds
+  at once is read by nothing and is not reported. An ``Or`` reports the
   witness of whichever disjunct is true (preferring the left, matching
   evaluation order). Everything else (``Not``, ``∀``, ``Count``, ``Implies``,
   ``Iff``, ``Xor``, a bare ``Atom``) contributes no bindings — not every true
@@ -265,8 +279,8 @@ definition like ChEBI's typically has:
   not fit a ``Dict[str, str]``; a disjunction's untaken branch is simply not
   reported).
 * ``failing_conjunct`` (populated only when ``holds`` is ``False``) is built
-  by :func:`_find_blame`: it drills through a chain of nested ``And`` nodes
-  (left-to-right, the same short-circuit order the main evaluation used) to
+  by :func:`_find_blame`: it drills through a chain of nested ``And`` (or
+  ``Contrast``) nodes (left-to-right, the same short-circuit order the main evaluation used) to
   the first conjunct that is actually false, and stops there — an ``Or``, a
   ``Not``, or any other non-``And`` node is reported AS ITSELF (not
   decomposed further: which of two false disjuncts is "the" reason is
@@ -274,6 +288,7 @@ definition like ChEBI's typically has:
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from .structures import FiniteStructure, Individual, Key
@@ -435,27 +450,12 @@ def _term_value(term: Node, structure: FiniteStructure, assignment: Assignment,
     :func:`_numeric_value` for those, and the module docstring's "Two kinds
     of term value, kept apart" for why the two are never merged."""
     if isinstance(term, Variable):
-        if term.name not in assignment:
-            raise ValueError(
-                f"model_eval: variable {term.name!r} is free — it is bound by "
-                "no enclosing quantifier and was not supplied in assignment=."
-            )
         return assignment[term.name]
     if isinstance(term, Constant):
-        if term.name not in structure.constants:
-            raise UninterpretedSymbol(
-                f"model_eval: constant {term.name!r} is not interpreted by this "
-                f"structure (known constants: {sorted(structure.constants)}).",
-                symbol=term.name, arity=None,
-            )
         return structure.constants[term.name]
     if isinstance(term, Function):
         return _function_value(term, structure, assignment, ctx)
-    raise UnsupportedNode(
-        f"model_eval: term node {type(term).__name__} is not supported — only "
-        "Variable, Constant and Function terms are evaluated (no Number/"
-        "Cardinality/Measure terms; see the module docstring)."
-    )
+    raise UnsupportedNode(_unsupported_term(term))      # refused by the scan already
 
 
 def _function_value(term: Function, structure: FiniteStructure, assignment: Assignment,
@@ -500,8 +500,9 @@ def _function_value(term: Function, structure: FiniteStructure, assignment: Assi
     never declares them as user functions, so a structure built via
     :func:`~unicode_logic_kit.atp.finite_domain.structure_from_solution` never
     has an extension for them either — this evaluator needs no special check
-    of its own to keep them refused, see the module docstring) raises
-    :class:`UninterpretedSymbol` exactly like an uninterpreted predicate.
+    of its own to keep them refused, see the module docstring) never reaches
+    this function: :func:`_refuse_unreadable` raised
+    :class:`UninterpretedSymbol`, exactly as for an uninterpreted predicate.
     """
     args = tuple(_term_value(a, structure, assignment, ctx) for a in term.args)
     name = term.name
@@ -536,37 +537,16 @@ def _function_value(term: Function, structure: FiniteStructure, assignment: Assi
             )
         return graph[args]
 
-    if key in structure.computed:
-        decide = structure.computed[key]
-        matches = tuple(y for y in structure.domain if decide(*args, y))
-        if len(matches) != 1:
-            raise ValueError(
-                f"model_eval: function {name!r}/{k} is not a total function "
-                f"in this structure — {name}{args} has {len(matches)} "
-                f"result(s) ({matches!r}) among this structure's computed "
-                f"{name!r}/{key[1]} relation, not exactly one."
-            )
-        return matches[0]
-
-    raise UninterpretedSymbol(
-        f"model_eval: function {name!r}/{k} is not interpreted by this "
-        f"structure (known: {[f'{n}/{a}' for n, a in structure.signature()]}).",
-        symbol=name, arity=k,
-    )
-
-
-def _holds(structure: FiniteStructure, name: str, args: Tuple[Individual, ...]) -> bool:
-    """``structure.holds`` wrapped to turn its bare ``KeyError`` into
-    :class:`UninterpretedSymbol`."""
-    try:
-        return structure.holds(name, args)
-    except KeyError:
-        raise UninterpretedSymbol(
-            f"model_eval: predicate {name!r}/{len(args)} is not interpreted by "
-            "this structure (known: "
-            f"{[f'{n}/{a}' for n, a in structure.signature()]}).",
-            symbol=name, arity=len(args),
-        ) from None
+    decide = structure.computed[key]
+    matches = tuple(y for y in structure.domain if decide(*args, y))
+    if len(matches) != 1:
+        raise ValueError(
+            f"model_eval: function {name!r}/{k} is not a total function "
+            f"in this structure — {name}{args} has {len(matches)} "
+            f"result(s) ({matches!r}) among this structure's computed "
+            f"{name!r}/{key[1]} relation, not exactly one."
+        )
+    return matches[0]
 
 
 #: The comparison predicates, with the integer relation each denotes when its
@@ -609,11 +589,121 @@ def _numeric_value(term: Node, structure: FiniteStructure, assignment: Assignmen
                      bound_existentials, ctx):
                 total += 1
         return total
-    raise UnsupportedNode(
-        f"model_eval: {type(term).__name__} does not denote a number, so it "
-        "cannot be compared with one — a comparison mixing a cardinality with "
-        "a domain individual has no reading here."
-    )
+    raise UnsupportedNode(_no_number(term))             # refused by the scan already
+
+
+def _is_numeric_comparison(atom: Atom) -> bool:
+    """Whether ``atom`` compares numbers: a comparison with a numeric operand."""
+    return (atom.predicate in _ORDER_OPS and len(atom.args) == 2
+            and any(isinstance(a, _NUMERIC_TERMS) for a in atom.args))
+
+
+# ---------------------------------------------------------------------------
+# What a formula asks of a structure
+# ---------------------------------------------------------------------------
+
+def _unsupported_term(term: Node) -> str:
+    return (f"model_eval: term node {type(term).__name__} is not supported — only "
+            "Variable, Constant and Function terms are evaluated (no Number/"
+            "Cardinality/Measure terms; see the module docstring).")
+
+
+def _no_number(term: Node) -> str:
+    return (f"model_eval: {type(term).__name__} does not denote a number, so it "
+            "cannot be compared with one — a comparison mixing a cardinality with "
+            "a domain individual has no reading here.")
+
+
+def _unsupported_node(node: Node) -> str:
+    return (f"model_eval: node type {type(node).__name__} is not supported by direct "
+            "structural evaluation — only Atom/Not/And/Contrast/Or/Xor/Implies/Iff/"
+            "Quantifier/Count are (see the module docstring's 'Supported nodes'). Modal, "
+            "lambda, fuzzy, second-order, sorted, and other MSFL/kit extensions are "
+            "out of scope here; use the dedicated evaluator for that fragment.")
+
+
+@lru_cache(maxsize=1024)
+def _requirements(formula: Node) -> Tuple[Tuple[str, str, int], ...]:
+    """What evaluating ``formula`` needs, each thing once, in the order of the formula.
+
+    ``("predicate", name, arity)``, ``("function", name, arity)`` and ``("constant", name, 0)``
+    name a symbol the structure must interpret, ``("variable", name, 0)`` a free variable the
+    assignment must value, and ``("node", message, 0)`` a node no structure helps with.
+    """
+    found: Dict[Tuple[str, str, int], None] = {}
+
+    def need(kind: str, name: str, arity: int = 0) -> None:
+        found.setdefault((kind, name, arity))
+
+    def term(node: Node, bound: FrozenSet[str]) -> None:
+        if isinstance(node, Variable):
+            if node.name not in bound:
+                need("variable", node.name)
+        elif isinstance(node, Constant):
+            need("constant", node.name)
+        elif isinstance(node, Function):
+            for argument in node.args:
+                term(argument, bound)
+            need("function", node.name, len(node.args))
+        else:
+            need("node", _unsupported_term(node))
+
+    def visit(node: Node, bound: FrozenSet[str]) -> None:
+        if isinstance(node, Atom):
+            if _is_numeric_comparison(node):
+                for operand in node.args:
+                    if isinstance(operand, Cardinality):
+                        visit(operand.formula, bound | {operand.variable.name})
+                    elif not isinstance(operand, Number):
+                        need("node", _no_number(operand))
+                return
+            if _is_tptp_boolean_atom(node):
+                return
+            if not (node.predicate in ("=", "≠") and len(node.args) == 2):
+                need("predicate", node.predicate, len(node.args))
+            for argument in node.args:
+                term(argument, bound)
+        elif isinstance(node, Not):
+            visit(node.formula, bound)
+        elif isinstance(node, (And, Contrast, Or, Xor, Implies, Iff)):
+            visit(node.left, bound)
+            visit(node.right, bound)
+        elif isinstance(node, (Quantifier, Count)):
+            visit(node.formula, bound | {node.variable.name})
+        else:
+            need("node", _unsupported_node(node))
+
+    visit(formula, frozenset())
+    return tuple(found)
+
+
+def _refuse_unreadable(formula: Node, structure: FiniteStructure, assignment: Assignment) -> None:
+    """Refuse a formula that this evaluation could not read in full, before evaluating any of it.
+
+    Raises:
+        UninterpretedSymbol: a predicate, function or constant without an interpretation.
+        UnsupportedNode: a node outside the fragment.
+        ValueError: a free variable without a value in ``assignment``.
+    """
+    for kind, name, arity in _requirements(formula):
+        if kind == "node":
+            raise UnsupportedNode(name)
+        if kind == "variable":
+            if name not in assignment:
+                raise ValueError(
+                    f"model_eval: variable {name!r} is free — it is bound by "
+                    "no enclosing quantifier and was not supplied in assignment=.")
+        elif kind == "constant":
+            if name not in structure.constants:
+                raise UninterpretedSymbol(
+                    f"model_eval: constant {name!r} is not interpreted by this "
+                    f"structure (known constants: {sorted(structure.constants)}).",
+                    symbol=name, arity=None)
+        elif not structure.interprets(name, arity + (kind == "function")):
+            raise UninterpretedSymbol(
+                f"model_eval: {kind} {name!r}/{arity} is not interpreted by this "
+                f"structure (known: {[f'{n}/{a}' for n, a in structure.signature()]}).",
+                symbol=name, arity=arity)
 
 
 def _atom_value(atom: Atom, structure: FiniteStructure, assignment: Assignment,
@@ -629,12 +719,11 @@ def _atom_value(atom: Atom, structure: FiniteStructure, assignment: Assignment,
       individuals are opaque names, so identity is Python ``==``) rather than
       routed through the structure, which never stores an extension for them;
     * everything else, INCLUDING ``<``/``>``/``≤``/``≥`` between ordinary
-      terms, is an ordinary predicate looked up via :func:`_holds`. A
+      terms, is an ordinary predicate looked up in the structure. A
       structure is free to interpret ``<`` as any relation it likes, and this
       evaluator does not impose an order on an uninterpreted symbol.
     """
-    if (atom.predicate in _ORDER_OPS and len(atom.args) == 2
-            and any(isinstance(a, _NUMERIC_TERMS) for a in atom.args)):
+    if _is_numeric_comparison(atom):
         left = _numeric_value(atom.args[0], structure, assignment,
                               bound_existentials, ctx)
         right = _numeric_value(atom.args[1], structure, assignment,
@@ -650,7 +739,7 @@ def _atom_value(atom: Atom, structure: FiniteStructure, assignment: Assignment,
         same = left_i == right_i
         return same if atom.predicate == "=" else not same
     args = tuple(_term_value(a, structure, assignment, ctx) for a in atom.args)
-    return _holds(structure, atom.predicate, args)
+    return structure.holds(atom.predicate, args)
 
 
 # ---------------------------------------------------------------------------
@@ -723,14 +812,8 @@ def _reverse_neighbors(
             ctx.reverse_cache[key] = index
         members = index.get(individual, ())
         return tuple(x for x in structure.domain if x in members)
-    if key in structure.computed:
-        decide = structure.computed[key]
-        return tuple(x for x in structure.domain if decide(x, individual))
-    raise UninterpretedSymbol(
-        f"model_eval: predicate {name!r}/2 is not interpreted by this structure "
-        f"(known: {[f'{n}/{a}' for n, a in structure.signature()]}).",
-        symbol=name, arity=2,
-    )
+    decide = structure.computed[key]
+    return tuple(x for x in structure.domain if decide(x, individual))
 
 
 def _variable_candidates(
@@ -763,15 +846,7 @@ def _variable_candidates(
         if len(atom.args) == 1:
             (t,) = atom.args
             if isinstance(t, Variable) and t.name == var_name:
-                try:
-                    members = set(structure.individuals_with(atom.predicate))
-                except KeyError:
-                    raise UninterpretedSymbol(
-                        f"model_eval: predicate {atom.predicate!r}/1 is not "
-                        "interpreted by this structure (known: "
-                        f"{[f'{n}/{a}' for n, a in structure.signature()]}).",
-                        symbol=atom.predicate, arity=1,
-                    ) from None
+                members = set(structure.individuals_with(atom.predicate))
                 found = members if found is None else (found & members)
         elif len(atom.args) == 2:
             t0, t1 = atom.args
@@ -785,15 +860,7 @@ def _variable_candidates(
             elif is_v1 and not is_v0:
                 other = _resolved_individual(t0, structure, assignment)
                 if other is not None:
-                    try:
-                        members = set(structure.neighbors(atom.predicate, other))
-                    except KeyError:
-                        raise UninterpretedSymbol(
-                            f"model_eval: predicate {atom.predicate!r}/2 is not "
-                            "interpreted by this structure (known: "
-                            f"{[f'{n}/{a}' for n, a in structure.signature()]}).",
-                            symbol=atom.predicate, arity=2,
-                        ) from None
+                    members = set(structure.neighbors(atom.predicate, other))
                     found = members if found is None else (found & members)
             # both/neither position is var_name: this atom carries no usable
             # constraint yet (rel(x,x) self-pairs, or both ends still unbound).
@@ -825,6 +892,12 @@ def _pick_most_constrained(
     only becomes usable once the other end of the bond is bound. Ties keep
     the first (leftmost) variable with the smallest set seen so far."""
     best_name, best_cands = None, None
+    # Every name in ``remaining`` is bound by the chain and has no value yet. ``assignment`` may
+    # still hold the value of an enclosing binder of that name (or of an earlier layer of this
+    # chain), which speaks about another variable: narrowing by it would lose witnesses.
+    pending = set(remaining)
+    if not pending.isdisjoint(assignment):
+        assignment = {n: v for n, v in assignment.items() if n not in pending}
     for name in remaining:
         cands = _variable_candidates(name, matrix, structure, assignment, ctx)
         if ctx.all_different:
@@ -995,13 +1068,7 @@ def _eval(
         return _eval_quantifier(node, structure, assignment, bound_existentials, ctx)
     if isinstance(node, Count):
         return _eval_count(node, structure, assignment, bound_existentials, ctx)
-    raise UnsupportedNode(
-        f"model_eval: node type {type(node).__name__} is not supported by direct "
-        "structural evaluation — only Atom/Not/And/Or/Xor/Implies/Iff/Quantifier/"
-        "Count are (see the module docstring's 'Supported nodes'). Modal, "
-        "lambda, fuzzy, second-order, sorted, and other MSFL/kit extensions are "
-        "out of scope here; use the dedicated evaluator for that fragment."
-    )
+    raise UnsupportedNode(_unsupported_node(node))      # refused by the scan already
 
 
 # ---------------------------------------------------------------------------
@@ -1011,17 +1078,15 @@ def _eval(
 def _find_witness(
     node: Node, structure: FiniteStructure, assignment: Assignment,
     bound_existentials: FrozenSet[Individual], ctx: "_Ctx",
-) -> Dict[str, Individual]:
+) -> List[Tuple[str, Individual]]:
     """Best-effort variable→individual bindings that make a TRUE ``node``
-    true — see the module docstring's "witness" bullet for exactly which
-    node shapes contribute bindings."""
+    true, one pair per binder in the order of the formula — see the module
+    docstring's "witness" bullet for exactly which node shapes contribute
+    bindings, and :func:`_named_apart` for the names they are reported under."""
     ctx.tick()
-    if isinstance(node, And):
-        w = _find_witness(node.left, structure, assignment, bound_existentials, ctx)
-        w2 = _find_witness(node.right, structure, assignment, bound_existentials, ctx)
-        merged = dict(w)
-        merged.update(w2)
-        return merged
+    if isinstance(node, (And, Contrast)):
+        return (_find_witness(node.left, structure, assignment, bound_existentials, ctx)
+                + _find_witness(node.right, structure, assignment, bound_existentials, ctx))
     if isinstance(node, Or):
         if _eval(node.left, structure, assignment, bound_existentials, ctx):
             return _find_witness(node.left, structure, assignment, bound_existentials, ctx)
@@ -1031,26 +1096,43 @@ def _find_witness(
         binding = _search_exists_witness(names, matrix, structure, assignment,
                                           bound_existentials, ctx)
         if binding is None:
-            return {}  # defensive: should not happen if node evaluated True
+            return []  # defensive: should not happen if node evaluated True
         new_assignment = dict(assignment)
         new_assignment.update(binding)
         new_bound = bound_existentials | set(binding.values())
-        w = dict(binding)
-        w.update(_find_witness(matrix, structure, new_assignment, new_bound, ctx))
-        return w
-    return {}  # Not / ∀ / Count / Implies / Iff / Xor / Atom: no natural witness
+        # one pair per name: a layer that the next one re-binds at once is read by nothing
+        own = [(name, binding[name]) for name in dict.fromkeys(names)]
+        return own + _find_witness(matrix, structure, new_assignment, new_bound, ctx)
+    return []  # Not / ∀ / Count / Implies / Iff / Xor / Atom: no natural witness
+
+
+def _named_apart(bindings: List[Tuple[str, Individual]], formula: Node) -> Dict[str, Individual]:
+    """The bindings of :func:`_find_witness` as a dict, two binders of one name kept apart.
+
+    The first binder of a name is reported under it, the second as ``x_2``, the third as
+    ``x_3``, and so on, skipping a name that ``formula`` uses itself.
+    """
+    used = {n.name for n in formula.walk() if isinstance(n, Variable)}
+    out: Dict[str, Individual] = {}
+    for name, individual in bindings:
+        key, number = name, 1
+        while key in out or (number > 1 and key in used):
+            number += 1
+            key = f"{name}_{number}"
+        out[key] = individual
+    return out
 
 
 def _find_blame(
     node: Node, structure: FiniteStructure, assignment: Assignment,
     bound_existentials: FrozenSet[Individual], ctx: "_Ctx",
 ) -> Node:
-    """Drill through a spine of nested ``And`` (left-to-right, the same
+    """Drill through a spine of nested ``And``/``Contrast`` (left-to-right, the same
     short-circuit order evaluation used) to the first conjunct that is
     actually false; any other node type is returned as itself (not
     decomposed — see the module docstring's "failing_conjunct" bullet)."""
     ctx.tick()
-    if isinstance(node, And):
+    if isinstance(node, (And, Contrast)):
         if not _eval(node.left, structure, assignment, bound_existentials, ctx):
             return _find_blame(node.left, structure, assignment, bound_existentials, ctx)
         return _find_blame(node.right, structure, assignment, bound_existentials, ctx)
@@ -1074,14 +1156,16 @@ def evaluate_detailed(
     ``witness``/``failing_conjunct`` can and cannot explain.
 
     Raises:
-        UninterpretedSymbol: ``formula`` mentions a predicate/constant
-            ``structure`` does not interpret.
+        UninterpretedSymbol: ``formula`` mentions a predicate, function or
+            constant ``structure`` does not interpret, wherever it stands.
         UnsupportedNode: ``formula`` contains a node type outside this
             evaluator's classical first-order fragment.
         ValueError: ``formula`` has a free variable not covered by
-            ``assignment``.
+            ``assignment``, or a function of ``structure`` has no result, or more
+            than one, for arguments that evaluation reaches.
     """
     env: Dict[str, Individual] = dict(assignment) if assignment else {}
+    _refuse_unreadable(formula, structure, env)
     ctx = _Ctx(budget, all_different)
     try:
         holds = _eval(formula, structure, env, frozenset(), ctx)
@@ -1095,7 +1179,8 @@ def evaluate_detailed(
     # "exhausted": running out here just means the explanation is dropped.
     try:
         if holds:
-            witness = _find_witness(formula, structure, env, frozenset(), ctx)
+            witness = _named_apart(
+                _find_witness(formula, structure, env, frozenset(), ctx), formula)
             failing = None
         else:
             witness = None
