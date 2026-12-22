@@ -216,7 +216,9 @@ kit's own unicode syntax wants `C(x)` — so an imported formula would arrive
 speaking `C/1` while the structure speaks `c/1`, and every check would fail with
 `UninterpretedSymbol`. The importer renames the chemical vocabulary back, and the
 mapping's injectivity is checked when `chem.interop` is imported, since a
-non-injective renaming would silently merge two predicates into one.
+non-injective renaming would silently merge two predicates into one. Only free
+symbols are renamed: the `C` of `∃C (∃x C(x) ∧ ∃x ¬C(x))` is the variable of its
+quantifier and not carbon.
 
 ```python
 from unicode_logic_kit import api, chem
@@ -263,7 +265,29 @@ with a `ValueError` naming it, rather than built without its type predicate.
 The halogens are in the vocabulary because a ChEBI class such as
 `organohalogenCompound` is *defined* by the halogen: without them
 `mol_to_structure` rejects the molecule, and every such class is left
-unanswerable rather than answered.
+unanswerable rather than answered. A text with no atom at all (the empty SMILES)
+is refused as well: a first-order structure has at least one individual, and over
+an empty domain every negative definition would hold.
+
+`chem.CHEMLOG_GROUPS` lists the vocabulary by chemical role. Hydrogen counts and
+charges have a predicate for every number, and a structure has the ones its atoms
+need, so a formula can name them all; `in_ring_of_size_6` means membership in one
+of the *smallest rings* of the molecule, which a cycle of six bonds around two
+smaller rings is not:
+
+```python
+from unicode_logic_kit import chem
+from unicode_logic_kit.semantics import evaluate_in_structure
+
+methane = chem.mol_to_structure("C")
+print(evaluate_in_structure(chem.parse_chemlog_tptp("?[X]: has_4_hs(X)"), methane))
+# → True
+
+norbornane = chem.mol_to_structure("C1CC2CCC1C2")
+six = chem.parse_chemlog_tptp("?[X]: in_ring_of_size_6(X)")
+print(evaluate_in_structure(six, norbornane))
+# → False
+```
 
 ## Counting instead of enumerating
 

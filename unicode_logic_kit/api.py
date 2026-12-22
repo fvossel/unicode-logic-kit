@@ -1,4 +1,4 @@
-"""The core facade: seven verbs for NL→logic pipelines.
+"""The core facade: the verbs of an NL→logic pipeline.
 
 ``unicode_logic_kit.api`` bundles the whole toolkit behind a small, stable
 vocabulary designed so that an LLM verification loop can consume every answer
@@ -7,6 +7,7 @@ without extra parsing:
     from unicode_logic_kit import api
 
     api.parse_any(text)          # dialect detection + tolerant parsing
+    api.parse_term(text, "alc")  # the text of a term of one named logic
     api.check(formula)           # well-formedness + optional signature check
     api.equivalent(f, g)         # graded equivalence (structural → solver)
     api.prove(f)                 # backend chain → one Verdict with provenance
@@ -34,7 +35,7 @@ import re
 import sys
 import threading
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple, TypeVar, Union
 
 from .fol.nodes import Node, And
 from .atp.protocol import (
@@ -48,7 +49,7 @@ from .comorphism import DEFAULT_REGISTRY, TranslationResult
 
 __all__ = [
     "ParseResult", "CheckResult", "RepairStep",
-    "parse_any", "check", "equivalent", "prove", "countermodel",
+    "parse_any", "parse_term", "check", "equivalent", "prove", "countermodel",
     "repair", "translate",
     "EquivalenceResult", "Verdict", "TranslationResult", "CountermodelResult",
 ]
@@ -99,11 +100,13 @@ class ParseResult:
     ``dialect`` names what succeeded (a unicode mode name, or ``"tptp"`` /
     ``"tptp_bare"`` / ``"latex"`` / ``"prover9"`` / ``"smtlib"``); ``errors``
     records every failed attempt as ``{"dialect": ..., "message": ...}`` so a
-    repair loop can see exactly what each parser objected to.
+    repair loop can see exactly what each parser objected to. ``formula`` is a
+    ``Node``, except where :func:`parse_term` reads a logic whose terms are not
+    formulas (a description-logic concept, a DRS, a CASL text).
     """
 
     ok: bool
-    formula: Optional[Node] = None
+    formula: Optional[Any] = None
     dialect: Optional[str] = None
     errors: Tuple[dict, ...] = ()
 
@@ -114,15 +117,23 @@ class ParseResult:
         return {
             "ok": self.ok,
             "dialect": self.dialect,
-            "formula": self.formula.to_dict() if self.formula is not None else None,
+            "formula": (self.formula.to_dict() if hasattr(self.formula, "to_dict")
+                        else None if self.formula is None else repr(self.formula)),
             "errors": list(self.errors),
         }
 
 
 def _try(fn, dialect: str, errors: list) -> Optional[ParseResult]:
-    """Run one parse attempt; success → ParseResult, failure → recorded."""
+    """Run one parse attempt; success → ParseResult, failure → recorded.
+
+    A ``RecursionError`` is no failure of the text: the interpreter's limit ran out
+    before the parser had read it. It is raised, for :func:`_read_deep` to repeat the
+    attempt where there is room for it.
+    """
     try:
         node = fn()
+    except RecursionError:
+        raise
     except Exception as exc:                      # each parser has its own error types
         errors.append({"dialect": dialect, "message": str(exc)})
         return None
@@ -162,21 +173,65 @@ def _unicode_ladder(text: str, errors: list) -> ParseResult:
     return ParseResult(ok=False, errors=tuple(errors))
 
 
+#: The dialects of :func:`parse_any` that are no mode of the kit's own syntax.
+_OTHER_HINTS = ("unicode", "tptp", "tptp_bare", "latex", "prover9", "smtlib")
+
+
+def _check_hint(hint: Optional[str]) -> None:
+    """``ValueError`` for a dialect hint that names no dialect (``None`` means detection)."""
+    if hint is None or (isinstance(hint, str) and (hint in _UNICODE_HINTS or hint in _OTHER_HINTS)):
+        return
+    raise ValueError(
+        f"parse_any: unknown hint {hint!r} (unicode modes "
+        f"{sorted(_UNICODE_HINTS)}, or 'unicode'/'tptp'/'tptp_bare'/"
+        f"'latex'/'prover9'/'smtlib')")
+
+
+def _read_deep(text: str, dialect: str, read: Callable[[], ParseResult]) -> ParseResult:
+    """``read()``, repeated where a deeply nested text can be read when it cannot be read here.
+
+    The nesting of a text is known once it is read, so the length of the text, which its
+    nesting cannot exceed, sizes the worker (:func:`_call_deep`). A text that is too deep
+    for the worker too is a failed parse that says so.
+    """
+    try:
+        return read()
+    except RecursionError:
+        pass
+    try:
+        return _call_deep(min(len(text), _DEEP_MAX_LEVELS), read)
+    except RecursionError:
+        return ParseResult(ok=False, errors=({
+            "dialect": dialect,
+            "message": f"the text ({len(text)} characters) is nested more deeply than the "
+                       f"parser can follow within the interpreter's recursion limit "
+                       f"({sys.getrecursionlimit()}); it was not read"},))
+
+
 def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
     """Parse ``text`` in whatever dialect it appears to be written.
 
     Detection order: SMT-LIB (``(assert`` …) → annotated TPTP (``fof(...)``) →
     LaTeX (``\\forall`` …) → the kit's own unicode surface syntax (mode ladder,
     classical first) → for pure-ASCII leftovers, bare TPTP (``![X]: ...``) and
-    Prover9. Nothing raises: failure returns ``ok=False`` with every attempt's
-    error message, ready for a repair loop.
+    Prover9. No text raises: failure returns ``ok=False`` with every attempt's
+    error message, ready for a repair loop. A text nested too deeply for the
+    interpreter's recursion limit is read on a worker thread sized for it, as
+    :func:`prove` decides such a formula.
 
     ``hint`` pins the dialect instead of detecting: a unicode mode name
     (``"fol"``, ``"modal"``, …), ``"unicode"`` (the whole mode ladder), or
     ``"tptp"`` / ``"tptp_bare"`` / ``"latex"`` / ``"prover9"`` / ``"smtlib"``.
+    Any other ``hint`` is a ``ValueError``.
     Multiple SMT-LIB assertions fold into their conjunction; a multi-formula
     TPTP problem is refused (use ``load_tptp_problem``).
     """
+    _check_hint(hint)
+    return _read_deep(text, hint or "unicode", lambda: _parse_any(text, hint))
+
+
+def _parse_any(text: str, hint: Optional[str]) -> ParseResult:
+    """The body of :func:`parse_any`, for a hint that names a dialect."""
     errors: list = []
 
     if hint is not None:
@@ -201,14 +256,9 @@ def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
             from .fol.latex_input import parse_latex
             result = _try(lambda: parse_latex(text), "latex", errors)
             return result or ParseResult(ok=False, errors=tuple(errors))
-        if hint == "prover9":
-            from .fol.prover9_input import parse_prover9
-            result = _try(lambda: parse_prover9(text), "prover9", errors)
-            return result or ParseResult(ok=False, errors=tuple(errors))
-        raise ValueError(
-            f"parse_any: unknown hint {hint!r} (unicode modes "
-            f"{sorted(_UNICODE_HINTS)}, or 'unicode'/'tptp'/'tptp_bare'/"
-            f"'latex'/'prover9'/'smtlib')")
+        from .fol.prover9_input import parse_prover9
+        result = _try(lambda: parse_prover9(text), "prover9", errors)
+        return result or ParseResult(ok=False, errors=tuple(errors))
 
     # detect_dialects nominates candidates in order (always ending in
     # "unicode", the mode-ladder catch-all); each one is tried and a parse
@@ -232,6 +282,149 @@ def parse_any(text: str, *, hint: Optional[str] = None) -> ParseResult:
         if result is not None:
             return result
     raise AssertionError("detect_dialects always ends in 'unicode'")
+
+
+#: The logics whose terms detection would read as something else, with the dialects their
+#: terms are read in, in order. ``P ⊕ Q`` is a classical exclusive or in the ``fol`` mode,
+#: which detection tries first, and a strong Łukasiewicz disjunction in the fuzzy modes
+#: (``msfl`` takes only sorted quantifiers, ``fl`` only unsorted ones, hence both);
+#: ``=(x, y)`` is an equation there and a dependence atom in team semantics.
+_SOURCE_DIALECTS = {"fuzzy": ("fl", "msfl"), "team": ("dependence",)}
+
+
+def parse_term(text: str, logic: str, *, dialect: Optional[str] = None) -> ParseResult:
+    """Parse ``text`` as a term of ``logic``, a label of the translation graph.
+
+    The logic of a term decides how its text is read, and this is the one place that
+    decides it (the command line's ``translate`` and the MCP tool both read their term
+    here). The result's ``formula`` is what :func:`translate` takes for that logic:
+
+    - ``"alc"``: a description-logic concept (``Human ⊓ ∃hasChild.Doctor``);
+    - ``"drs"``: a discourse representation in the box notation (``[x | Farmer(x)]``);
+    - ``"casl"``: the CASL text itself, which the ``hets:<Name>`` edges take;
+    - ``"fuzzy"`` and ``"team"``: a formula in the dialects of that logic only, because a
+      classical reading of the same text would be another formula;
+    - any other label: a formula, read as :func:`parse_any` reads it. For ``"modal"`` and
+      ``"qml"`` a text that no dialect reads is tried with sorted quantifiers and sorted
+      constants under modal operators (``□∀x:Human P(x)``), which no dialect of
+      :func:`parse_any` has.
+
+    ``dialect`` pins the dialect of a formula, as the ``hint`` of :func:`parse_any` does; a
+    concept, a DRS and a CASL text have one notation each and do not read it.
+    """
+    _check_hint(dialect)
+    if logic == "casl":
+        return ParseResult(ok=True, formula=text, dialect="casl")
+
+    def attempt(name: str, parse: Callable[[], Any]) -> ParseResult:
+        errors: list = []
+        return _try(parse, name, errors) or ParseResult(ok=False, errors=tuple(errors))
+
+    if logic == "alc":
+        from .dl import parse_concept
+        return _read_deep(text, "alc", lambda: attempt("alc", lambda: parse_concept(text)))
+    if logic == "drs":
+        from .drt import parse_drs
+        return _read_deep(text, "drs_box", lambda: attempt("drs_box", lambda: parse_drs(text)))
+    failed: list = []
+    for hint in (dialect,) if dialect is not None else _SOURCE_DIALECTS.get(logic, (None,)):
+        result = parse_any(text, hint=hint)
+        if result.ok:
+            return result
+        failed.extend(result.errors)
+    if logic in ("modal", "qml") and dialect is None:
+        from .fol.msflparser import MSFLParser
+        result = _read_deep(text, "modal", lambda: attempt(
+            "modal", lambda: MSFLParser(many_sorted=True, modal=True).parse(text)))
+        if result.ok:
+            return result                            # a failure keeps what detection reported
+    return ParseResult(ok=False, errors=tuple(failed))
+
+
+# ---------------------------------------------------------------------------
+# Text that is handed back and read again
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Texts:
+    """The texts of the formulas of one answer (:func:`_readable_texts`).
+
+    ``renamed`` maps a name in the texts to the name it stands for in the formulas, for each
+    symbol that had to be renamed. ``dialect`` is the dialect to read the texts with, ``None``
+    where detection reads them. ``reads_back`` is False when no spelling reads back as the
+    formulas: the texts are then the plain printing, for a reader's eye only.
+    """
+
+    texts: Tuple[str, ...]
+    renamed: Dict[str, str]
+    dialect: Optional[str]
+    reads_back: bool
+
+    def notes(self) -> dict:
+        """What a reader of the texts has to know besides them: nothing, in the usual case."""
+        out: dict = {}
+        if self.renamed:
+            out["renamed"] = dict(self.renamed)
+        if self.dialect is not None:
+            out["read_with"] = self.dialect
+        if not self.reads_back:
+            out["reads_back"] = False
+        return out
+
+
+def _readable_texts(formulas: Sequence[Node]) -> _Texts:
+    """Texts of ``formulas`` that :func:`parse_any` reads back as the same formulas.
+
+    The printing of a node is not always such a text: a predicate that starts in lower case
+    (an OWL role ``hasChild``) reads as a function, a lower-case propositional letter reads as
+    a nominal under a modal operator, which is another formula, and a connective can belong to
+    several dialects. So each text is read again before it is handed out, and the first of
+    these spellings under which every formula of the answer comes back as itself is taken:
+
+    1. the printing, with bound variables renamed (``q0``, ``q1``, …) where the grammar refuses
+       their names, which changes no meaning;
+    2. the same, read with one named dialect, which the answer then states;
+    3. the printing after :func:`~unicode_logic_kit.fol.sanitize.sanitize_all` has given every
+       symbol a name the grammar reads, one name per symbol over all formulas of the answer,
+       with the renamed symbols stated.
+
+    A constant with no text at all (an empty name, a control character) is the printer's
+    ``ValueError``.
+    """
+    from .eval.canonical import _alpha_normalize
+    from .fol._free_parameters import free_parameter_names
+    from .fol.sanitize import sanitize_all
+
+    def read_back(nodes, hint) -> Optional[Tuple[str, ...]]:
+        texts = []
+        for node in nodes:
+            for spelling in (node, _alpha_normalize(node)):
+                text = spelling.to_unicode_str()
+                read = parse_any(text, hint=hint)
+                if read.ok and read.formula == spelling:
+                    texts.append(text)
+                    break
+            else:
+                return None
+        return tuple(texts)
+
+    printed = tuple(node.to_unicode_str() for node in formulas)
+    for hint in (None, *_UNICODE_HINTS):
+        texts = read_back(formulas, hint)
+        if texts is not None:
+            return _Texts(texts, {}, hint, True)
+    legal, mapping = sanitize_all(formulas)
+    free = set(free_parameter_names(list(formulas)))
+    renamed = {new: old                            # a bound name needs no note
+               for kind, table in vars(mapping).items()
+               if isinstance(table, dict) and kind != "parameter"
+               for old, new in table.items()
+               if old != new and (kind != "variable" or old in free)}
+    for hint in (None, *_UNICODE_HINTS):
+        texts = read_back(legal, hint)
+        if texts is not None:
+            return _Texts(texts, renamed, hint, True)
+    return _Texts(printed, {}, None, False)
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +569,9 @@ class CheckResult:
     ``signature_errors`` entries are dicts with ``kind`` ∈
     ``{"unknown_predicate", "unknown_function", "unknown_constant",
     "wrong_arity"}`` plus ``symbol`` and, where applicable,
-    ``expected``/``seen`` and a ``suggestion`` (closest signature symbol).
+    ``expected``/``seen`` and a ``suggestion`` (closest signature symbol). An
+    entry of kind ``"sort_mismatch"`` (a signature that declares sorts) has a
+    ``message`` that names the symbol, the sort it declares and the sort it got.
     """
 
     ok: bool
@@ -463,6 +658,33 @@ def _signature_errors(report, signature: dict) -> Tuple[dict, ...]:
                     "suggestion": _closest(name, known),
                 })
     return tuple(errors)
+
+
+def _sort_mismatches(signature, formula: Node) -> Tuple[dict, ...]:
+    """What ``signature`` (a ``Signature``) finds wrong with the SORTS of ``formula``.
+
+    ``Signature.validate`` reports undeclared symbols, wrong arities and sorts in one list
+    of sentences, and the first two kinds are :func:`_signature_errors`' business. The
+    sorts are what is left of the list when the same signature without its sorts has
+    reported: the sentences quote names of the caller's, so no word in them tells the kinds
+    apart.
+    """
+    from collections import Counter
+    from dataclasses import replace as _replace
+
+    unsorted = type(signature)(
+        predicates={name: _replace(d, arg_sorts=None) for name, d in signature.predicates.items()},
+        functions={name: _replace(d, arg_sorts=None, result_sort=None)
+                   for name, d in signature.functions.items()},
+        constants={name: _replace(d, sort=None) for name, d in signature.constants.items()})
+    other = Counter(unsorted.validate(formula))
+    mismatches = []
+    for message in signature.validate(formula):
+        if other[message]:
+            other[message] -= 1
+        else:
+            mismatches.append({"kind": "sort_mismatch", "message": message, "suggestion": None})
+    return tuple(mismatches)
 
 
 def _declares_sorts(signature) -> bool:
@@ -620,14 +842,10 @@ def check(formula: Union[Node, str], *, signature=None,
         sig_errors = _signature_errors(report, signature) if signature else ()
         if signature_object is not None:
             # The Signature's own validate() covers what the projection cannot:
-            # declared argument/result/constant SORTS. Only its sort messages
-            # are added (the undeclared/arity classes are already reported
-            # above with richer, did-you-mean-carrying dicts).
-            sort_errors = tuple(
-                {"kind": "sort_mismatch", "message": message, "suggestion": None}
-                for message in signature_object.validate(formula)
-                if "sort" in message)
-            sig_errors = tuple(sig_errors) + sort_errors
+            # declared argument/result/constant SORTS. Only those are added (the
+            # undeclared/arity classes are already reported above with richer,
+            # did-you-mean-carrying dicts).
+            sig_errors = tuple(sig_errors) + _sort_mismatches(signature_object, formula)
         ok = (report.is_closed and report.arity_consistent
               and not report.has_lambdas and not sig_errors)
         return CheckResult(
@@ -849,6 +1067,76 @@ def _without_background(verdict: Verdict, given: int) -> Verdict:
     return _replace(verdict, **changes) if changes else verdict
 
 
+@dataclass(frozen=True)
+class _Question:
+    """``premises ⊨ formula`` as every backend of ``chain`` is asked it (:func:`_question`).
+
+    ``given`` counts the caller's own premises; the rest of ``premises`` is background.
+    ``plan`` says which options a backend is handed, or why it is not run
+    (:func:`~unicode_logic_kit.atp.protocol.plan_options`), ``depth`` is the nesting depth.
+    """
+
+    formula: Node
+    premises: list
+    given: int
+    logic: str
+    chain: Tuple[str, ...]
+    plan: dict
+    depth: int
+
+    def ask(self, name: str, timeout: int) -> Verdict:
+        """The verdict of the backend ``name``, ``unknown/unsupported`` when the plan refuses it."""
+        passed, refusal = self.plan[name]
+        if refusal is not None:                      # it would answer a different question
+            return Verdict(UNKNOWN, name, logic=self.logic, reason="unsupported", detail=refusal)
+        extra = dict(passed)
+        if name == "isabelle":
+            extra["logic"] = self.logic              # the dual-logic backend routes on it
+        return _name_nesting(
+            run_backend(name, self.formula, self.premises, timeout=timeout, **extra), self.depth)
+
+
+def _question(caller: str, formula, premises, *, logic: str, backends: Optional[Sequence[str]],
+              chain_of: Callable[[str], Tuple[str, ...]], signature, options: dict) -> _Question:
+    """Prepare a question for the backends, the same way for every verb that asks one.
+
+    Sentences are unwrapped with their side axioms, ``logic="auto"`` is detected, the chain is
+    ``backends`` or ``chain_of(logic)`` (which refuses an unknown logic), every backend of it
+    must support the logic, and what a signature declares is added to the premises.
+    """
+    premises = list(premises)
+    given = len(premises)
+    formula, premises = _unwrap_sentences(formula, premises, caller)
+    if logic == "auto":
+        logic = _detect_logic(formula, premises)
+    chain = tuple(backends) if backends is not None else chain_of(logic)
+
+    for name in chain:
+        backend = get_backend(name)                # ValueError on unknown names
+        if logic not in backend.logics:
+            raise ValueError(
+                f"{caller}: backend {name!r} does not support logic {logic!r} "
+                f"(it handles {sorted(backend.logics)})")
+
+    if signature is not None:
+        premises = [*premises, *_signature_premises(caller, signature, logic)]
+    options = _name_background(options, given, len(premises), caller)
+    return _Question(formula, premises, given, logic, chain,
+                     plan_options(caller, chain, logic, options),
+                     _nesting_depth(formula, *premises))
+
+
+#: Members of the default chains that prove or give up: no answer of theirs is a countermodel.
+_PROOF_ONLY = frozenset({"tableau", "resolution", "qml"})
+
+
+def _refuting_chain(logic: str) -> Tuple[str, ...]:
+    """The members of :func:`~unicode_logic_kit.atp.protocol.default_chain` that can answer with
+    a countermodel, the finite model finder first: its structures are the most readable."""
+    members = [name for name in default_chain(logic) if name not in _PROOF_ONLY]
+    return tuple(sorted(members, key=lambda name: name != "modelfinder"))
+
+
 def prove(formula: Node, premises: Sequence[Node] = (), *,
           logic: str = "auto", backends: Optional[Sequence[str]] = None,
           timeout: int = 10000, require_agreement: int = 1,
@@ -932,40 +1220,14 @@ def prove(formula: Node, premises: Sequence[Node] = (), *,
     ``bound_hit`` and its detail names the nesting depth; nothing in this
     function raises ``RecursionError``.
     """
-    premises = list(premises)
-    passed_premises = len(premises)
-    formula, premises = _unwrap_sentences(formula, premises, "prove")
-    if logic == "auto":
-        logic = _detect_logic(formula, premises)
-    chain = tuple(backends) if backends is not None else default_chain(logic)
-
-    for name in chain:
-        backend = get_backend(name)                # ValueError on unknown names
-        if logic not in backend.logics:
-            raise ValueError(
-                f"prove: backend {name!r} does not support logic {logic!r} "
-                f"(it handles {sorted(backend.logics)})")
-
-    if signature is not None:
-        premises = [*premises, *_signature_premises("prove", signature, logic)]
-    options = _name_background(options, passed_premises, len(premises), "prove")
-    plan = plan_options("prove", chain, logic, options)
-    depth = _nesting_depth(formula, *premises)
+    question = _question("prove", formula, premises, logic=logic, backends=backends,
+                         chain_of=default_chain, signature=signature, options=options)
 
     def run_chain() -> Verdict:
         verdicts = []
         agreeing: dict = {}
-        for name in chain:
-            passed, refusal = plan[name]
-            if refusal is not None:
-                verdicts.append(Verdict(UNKNOWN, name, logic=logic, reason="unsupported",
-                                        detail=refusal))
-                continue
-            extra = dict(passed)
-            if name == "isabelle":
-                extra["logic"] = logic                # the dual-logic backend routes on it
-            verdict = _name_nesting(
-                run_backend(name, formula, premises, timeout=timeout, **extra), depth)
+        for name in question.chain:
+            verdict = question.ask(name, timeout)
             verdicts.append(verdict)
             if verdict.is_definitive:
                 group = agreeing.setdefault(verdict.status, [])
@@ -978,15 +1240,16 @@ def prove(formula: Node, premises: Sequence[Node] = (), *,
                         from dataclasses import replace as _replace
                         result = _replace(first, agreement=tuple(v.backend for v in group))
                     if relevant_premises:
-                        result = _attach_relevant_premises(result, formula, premises, timeout)
+                        result = _attach_relevant_premises(
+                            result, question.formula, question.premises, timeout)
                     # what the signature and the side axioms of a Sentence added is
                     # background: only the caller's own premises are indexed back
-                    return (_without_background(result, passed_premises)
-                            if len(premises) > passed_premises else result)
+                    return (_without_background(result, question.given)
+                            if len(question.premises) > question.given else result)
 
-        return _no_definitive_verdict("chain", logic, verdicts, "empty backend chain")
+        return _no_definitive_verdict("chain", question.logic, verdicts, "empty backend chain")
 
-    return _call_deep(depth, run_chain)
+    return _call_deep(question.depth, run_chain)
 
 
 @dataclass(frozen=True)
@@ -999,10 +1262,11 @@ class CountermodelResult:
     rendering from :func:`unicode_logic_kit.eval.explain.explain_countermodel`
     (a structured Kripke witness is rebuilt and narrated world by world; a
     Z3 assignment is read out; an opaque witness falls back to a one-line
-    gloss of its kind). ``reason`` is ``None`` unless a backend could not read
-    the formula it was given: a formula nested deeper than a recursive reader
-    can follow is named there by its nesting depth, so that ``found=False`` is
-    not mistaken for a finished search.
+    gloss of its kind). ``reason`` is ``None`` unless ``found=False`` needs one:
+    a backend could not read the formula it was given (a formula nested deeper
+    than a recursive reader can follow is named there by its nesting depth), or
+    it refuted the entailment without a model to show (a finished proof search,
+    as for the Lambek calculus and linear logic).
     """
 
     found: bool
@@ -1025,7 +1289,15 @@ _WITNESS_GLOSS = {
                         "but falsifies the conclusion.",
     "z3_model": "An assignment of the symbols (found by Z3) makes the premises "
                 "true and the conclusion false.",
+    "cvc5_model": "An assignment of the symbols (found by cvc5) makes the "
+                  "premises true and the conclusion false.",
     "kripke": "A Kripke model falsifies the formula at its root world.",
+    "intuitionistic_kripke": "An intuitionistic Kripke model has a world that "
+                             "forces the premises but not the conclusion.",
+    "spheres": "A sphere model has a world where the premises are true and the "
+               "conclusion is false.",
+    "relevant_routley_meyer": "A Routley-Meyer model has a point where the "
+                              "premises hold and the conclusion does not.",
     "nitpick": "Isabelle's nitpick found a finite counter-interpretation.",
 }
 
@@ -1070,52 +1342,45 @@ def countermodel(formula: Node, premises: Sequence[Node] = (), *,
                  **options) -> CountermodelResult:
     """Search for a countermodel to ``premises ⊨ formula``.
 
-    Runs the refutation-capable backends for the logic (FOL: the finite model
-    finder first — its structures are the most readable — then Z3; modal: the
-    labelled tableau, then the bounded Kripke-model enumeration — the only
-    route that can refute a temporal-closure formula) and returns the first
-    witness. ``found=False`` means "no countermodel within the budgets",
-    never a validity claim.
+    Asks the members of :func:`prove`'s chain for the logic that can answer with
+    a model (FOL: the finite model finder first — its structures are the most
+    readable — then the SMT solvers; modal: the labelled tableau, then the
+    bounded Kripke-model enumeration — the only route that can refute a
+    temporal-closure formula; intuitionistic, hybrid, conditional and relevant
+    logic: their own searches) and returns the first witness. ``found=False``
+    means "no countermodel within the budgets", never a validity claim.
 
-    ``signature=`` and the extra ``options`` mean here what they mean in
-    :func:`prove`: what a :class:`~unicode_logic_kit.fol.signature.Signature`
-    declares is added to the premises of every backend, so the witness is a
-    structure in which the declarations hold; an option that no backend of the
-    chain reads is a ``ValueError``, and a backend is handed only the options it
-    reads.
+    ``formula``, ``premises``, ``logic=``, ``signature=`` and the extra
+    ``options`` mean here what they mean in :func:`prove`: a
+    :class:`~unicode_logic_kit.logic.Sentence` brings its side axioms, a logic
+    that no chain exists for is a ``ValueError``; what a
+    :class:`~unicode_logic_kit.fol.signature.Signature` declares is added to the
+    premises of every backend, so the witness is a structure in which the side
+    axioms and the declarations hold; an option that no backend of the chain
+    reads is a ``ValueError``, and a backend is handed only the options it reads.
     """
-    premises = list(premises)
-    if logic == "auto":
-        logic = _detect_logic(formula, premises)
-    chain = tuple(backends) if backends is not None else (
-        ("modelfinder", "z3") if logic == "fol"
-        else ("modal-tableau", "kripke-enum"))
-
-    asked = premises
-    if signature is not None:
-        asked = premises + list(_signature_premises("countermodel", signature, logic))
-    options = _name_background(options, len(premises), len(asked), "countermodel")
-    plan = plan_options("countermodel", chain, logic, options)
-    depth = _nesting_depth(formula, *asked)
+    question = _question("countermodel", formula, premises, logic=logic, backends=backends,
+                         chain_of=_refuting_chain, signature=signature, options=options)
 
     def search() -> CountermodelResult:
-        unread = None
-        for name in chain:
-            passed, refusal = plan[name]
-            if refusal is not None:
-                continue                       # it would answer a different question
-            verdict = _name_nesting(
-                run_backend(name, formula, asked, timeout=timeout, **passed), depth)
+        why = None
+        for name in question.chain:
+            verdict = question.ask(name, timeout)
+            if verdict.status == PROVED:
+                break                          # the entailment holds: there is no countermodel
             if verdict.status == REFUTED and verdict.countermodel is not None:
                 return CountermodelResult(
                     found=True, model=verdict.countermodel, backend=verdict.backend,
-                    explanation_nl=_explain_witness(verdict.countermodel,
-                                                    formula, premises))
-            if unread is None and "levels deep" in (verdict.detail or ""):
-                unread = f"{verdict.backend}: {verdict.detail}"
-        return CountermodelResult(found=False, reason=unread)
+                    explanation_nl=_explain_witness(verdict.countermodel, question.formula,
+                                                    question.premises))
+            if why is None and verdict.status == REFUTED:
+                why = (f"{verdict.backend}: the entailment does not hold, but there is no "
+                       f"model to show" + (f" ({verdict.detail})" if verdict.detail else ""))
+            if why is None and "levels deep" in (verdict.detail or ""):
+                why = f"{verdict.backend}: {verdict.detail}"
+        return CountermodelResult(found=False, reason=why)
 
-    return _call_deep(depth, search)
+    return _call_deep(question.depth, search)
 
 
 # ---------------------------------------------------------------------------
@@ -1194,6 +1459,12 @@ def _suggest(parse_result: Optional[ParseResult],
         return "Eliminate the lambda residue (beta-reduce before finalising)."
     if check_result.signature_errors:
         e = check_result.signature_errors[0]
+        if e["kind"] == "sort_mismatch":
+            return f"sort mismatch: {e['message']}."
+        if e["kind"] == "wrong_arity":
+            declared = " or ".join(str(arity) for arity in e["expected"])
+            return (f"wrong arity: {e['symbol']} is used with {e['seen']} argument(s), "
+                    f"the signature declares {declared}.")
         base = f"{e['kind'].replace('_', ' ')}: {e['symbol']}"
         if e.get("suggestion"):
             return f"{base} — did you mean {e['suggestion']!r}?"
@@ -1262,7 +1533,9 @@ def translate(term, from_logic: str, to_logic: str,
     ``signature=`` for the sorted one, ``mode=``/``bridges=`` for the
     quantified-modal one); one that no edge on the path accepts raises
     ``ValueError`` naming what is accepted, so an option can never be
-    ignored into a different question.
+    ignored into a different question. ``axioms=`` is read by every path: it
+    takes premises in the source logic that go with ``term``, which come back
+    translated in the result's ``axioms``, with the side conditions of their own.
 
     The result's ``axioms`` are the translation's SIDE CONDITIONS, already
     in the target logic, and belong in the premises::

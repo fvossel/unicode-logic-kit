@@ -150,13 +150,17 @@ class StructureCache:
         :func:`~unicode_logic_kit.chem.mol_to_structure` refused, which is
         per-molecule DATA and must not stop a campaign.
 
-        :class:`ImportError` (RDKit missing) and :class:`TypeError` (a caller
-        passing something that is not a string) propagate untouched: those are
-        environment and caller bugs, and turning them into 200 000 identical
-        cached "errors" would bury the one thing worth fixing.
+        :class:`ImportError` (RDKit missing), :class:`TypeError` (a caller
+        passing something that is not a string) and the :class:`ValueError` of
+        an unknown ``naming=`` propagate untouched: those are environment and
+        caller bugs, and turning them into 200 000 identical cached "errors"
+        would bury the one thing worth fixing. The options are therefore
+        checked before the molecule is looked at.
         """
+        from ._naming import scheme_of
         from .mol import mol_to_structure
 
+        scheme_of(naming, "StructureCache.structure_for")
         key: CacheKey = (smiles, naming, aromatic, computed)
         if key in self._entries:
             self.hits += 1

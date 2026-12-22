@@ -97,7 +97,8 @@ fact.
 Always-populated predicates
 ------------------------------
 Every predicate the chosen naming scheme's FIXED vocabulary declares (the
-six atom-type letters, ``atom``, the four canonical hydrogen-count
+atom-type letter of every element in
+:data:`unicode_logic_kit.chem._naming.ELEMENT_LETTERS`, ``atom``, the four canonical hydrogen-count
 predicates, the three canonical charge predicates, ``ChiralR``/``ChiralS``,
 the four bond-type predicates, the ``bond``/``has_bond_to`` super-relations,
 and the three net-charge globals) is given an EXPLICIT extension in the
@@ -146,15 +147,18 @@ brute-force domain-squared enumeration:
   to a cycle instead of a path. Computed via RDKit's SSSR ring perception
   (``GetRingInfo``).
 * ``in_ring_of_size_N/1`` (``N`` in :data:`unicode_logic_kit.chem._naming.
-  RING_SIZE_FAMILY`, i.e. 3..8) — for one FIXED ``N`` this predicate actually
-  IS FOL-expressible in principle (∃ x₁…x_N pairwise-distinct with a bond
-  cycling through x and all of them — a bounded quantifier count), so
-  strictly it does not need to be computed. It is offered as a computed
-  convenience anyway, for the same reason ChemLog itself precomputes ring
-  membership rather than making every consumer spell out an N-quantifier
-  cycle formula by hand: writing that axiom out is exactly the kind of
-  syntax burden that makes hand- or machine-written class definitions fail
-  on pure syntax before they are ever evaluated. A ring larger than the
+  RING_SIZE_FAMILY`, i.e. 3..8) — "belongs to one of the molecule's RINGS, and
+  that ring has ``N`` atoms", where the rings are the ones a chemist counts:
+  the smallest rings RDKit perceives (the symmetrised SSSR, the same rings
+  ``in_ring`` reads). That is NOT "lies on a cycle of ``N`` bonded atoms", the
+  property an ``N``-quantifier formula over ``bond/2`` states. In a bridged or
+  fused system a longer cycle runs around several rings without being one:
+  norbornane (``C1CC2CCC1C2``) has a cycle through six of its atoms, and its
+  rings are two five-membered ones, so ``in_ring_of_size_6`` holds of no atom
+  of it (cubane likewise: only four-membered rings). An atom in a ring of size
+  ``N`` does lie on such a cycle, so the formula is the weaker statement. The
+  choice of the smallest rings depends on the whole molecule, which is why the
+  predicate is computed. A ring larger than the
   family's max (a macrocycle) is still correctly reported by the general
   ``in_ring/1`` (True); it simply has no ``in_ring_of_size_N`` member of
   its own — a real, documented limitation, not a silent one.
@@ -194,13 +198,17 @@ bond-order REPRESENTATION was chosen to encode it.
 
 Unsupported input is refused, never approximated
 ------------------------------------------------------
-An atom whose element is outside ChemLog's six-element vocabulary
-(``{C, N, O, S, P, H}`` — see :mod:`unicode_logic_kit.chem._naming`) raises
+An atom whose element has no letter in
+:data:`unicode_logic_kit.chem._naming.ELEMENT_LETTERS` (ChemLog's own six
+elements and the halogens; the table is the one statement of which) raises
 :class:`ValueError` naming the element and its position, rather than
 silently building an atom with no atom-type predicate at all (which would
-make ``atom(x) ∧ ¬c(x) ∧ ¬n(x) ∧ …`` — a molecule with, say, a bromine —
+make ``atom(x) ∧ ¬c(x) ∧ ¬n(x) ∧ …`` — a molecule with, say, a boron —
 look exactly like a modelling BUG rather than what it is: an out-of-scope
-input). Likewise an unrecognised RDKit ``BondType`` (dative, quadruple, …)
+input). A molecule with no atom at all (the empty SMILES, which RDKit reads
+without complaint) is refused too: a first-order structure has at least one
+individual, and over an empty domain every universal and every negative
+definition would hold, so a missing entry of a corpus would count as a match. Likewise an unrecognised RDKit ``BondType`` (dative, quadruple, …)
 is refused rather than silently dropped. An unparseable or chemically
 invalid SMILES string (``Chem.MolFromSmiles`` returning ``None`` — RDKit
 gives the identical ``None`` result for a syntax error and for a valence
@@ -303,8 +311,9 @@ def mol_to_structure(
         ImportError: RDKit is not installed (message names the install
             command).
         ValueError: the SMILES text does not parse / is not a valid
-            molecule; ``naming`` is neither ``"chemlog"`` nor ``"paper"``; an
-            atom's element is outside ``{C, N, O, S, P, H}``; a bond has an
+            molecule, or describes no atom (the empty text); ``naming`` is
+            neither ``"chemlog"`` nor ``"paper"``; an atom's element has no
+            letter in ``chem._naming.ELEMENT_LETTERS``; a bond has an
             RDKit ``BondType`` this vocabulary does not cover; RDKit's own
             ``RemoveHs`` could not fold away every hydrogen atom (see the
             module docstring's "residual H atom" note); or an atom carries a
@@ -316,12 +325,7 @@ def mol_to_structure(
     """
     Chem, rdCIPLabeler = _require_rdkit()
 
-    scheme = _naming.SCHEMES.get(naming)
-    if scheme is None:
-        raise ValueError(
-            f"mol_to_structure: unknown naming={naming!r}, expected one of "
-            f"{sorted(_naming.SCHEMES)}"
-        )
+    scheme = _naming.scheme_of(naming, "mol_to_structure")
 
     if isinstance(mol_or_smiles, str):
         mol = Chem.MolFromSmiles(mol_or_smiles)
@@ -340,6 +344,12 @@ def mol_to_structure(
             f"rdkit.Chem.Mol, got {type(mol_or_smiles).__name__}"
         )
 
+    if mol.GetNumAtoms() == 0:
+        raise ValueError(
+            f"mol_to_structure: {mol_or_smiles!r} describes no atom — a structure "
+            "needs at least one individual, and over an empty domain every "
+            "universal and every negative definition would hold"
+        )
     mol = Chem.RemoveHs(mol)
     for atom in mol.GetAtoms():
         if atom.GetSymbol() == "H":

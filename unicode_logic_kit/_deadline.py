@@ -54,7 +54,6 @@ very instant the exception lands is not cut off (the call then ends late, with i
 
 import functools
 import inspect
-import math
 import threading
 import time
 from contextvars import ContextVar
@@ -88,8 +87,15 @@ class SearchTimeout(TimeoutError):
 
 
 def instant(timeout_ms: Optional[float]) -> Optional[float]:
-    """The ``perf_counter`` instant ``timeout_ms`` milliseconds from now; ``None`` for no limit."""
-    return None if timeout_ms is None else time.perf_counter() + timeout_ms / 1000.0
+    """The ``perf_counter`` instant ``timeout_ms`` milliseconds from now; ``None`` for no limit.
+
+    A limit longer than the platform can wait (``threading.TIMEOUT_MAX``: about 49 days on
+    Windows, centuries elsewhere; ``math.inf`` on every platform) is no limit, and is ``None``
+    too: a timer, a subprocess wait and a solver all fail on a wait they cannot represent.
+    """
+    if timeout_ms is None or timeout_ms > threading.TIMEOUT_MAX * 1000.0:
+        return None
+    return time.perf_counter() + timeout_ms / 1000.0
 
 
 def passed(deadline: Optional[float]) -> bool:
@@ -197,7 +203,8 @@ def run_until(deadline: Optional[float], function: Callable[[], T]) -> Tuple[boo
     """Run ``function()``; return ``(True, value)``, or ``(False, None)`` if it was cut off at ``deadline``.
 
     ``deadline`` is an instant from :func:`instant`; ``None`` means no limit, and then this is a
-    plain call. A deadline that has passed already runs nothing, and so does one that passes
+    plain call (as it is for an instant further away than a timer can wait, which no caller
+    lives to see). A deadline that has passed already runs nothing, and so does one that passes
     while the call is being set up (the answer is ``(False, None)`` either way). When the
     deadline passes while ``function`` is still running, an exception is raised in this thread
     at the next bytecode and ends it: the result is ``(False, None)`` and nothing the function
@@ -217,8 +224,11 @@ def run_until(deadline: Optional[float], function: Callable[[], T]) -> Tuple[boo
         return True, function()
     if passed(deadline):
         return False, None
+    wait = max(0.0, deadline - time.perf_counter())
+    if wait > threading.TIMEOUT_MAX:
+        return True, function()
     cutoff = _Cutoff()
-    timer = threading.Timer(max(0.0, deadline - time.perf_counter()), cutoff.fire)
+    timer = threading.Timer(wait, cutoff.fire)
     timer.daemon = True
     value: Optional[T] = None
     finished = False
@@ -251,12 +261,12 @@ _TIME_LIMIT_NOTE = (
 
 
 def _check_timeout(caller: str, timeout: Any) -> float:
-    """``timeout`` as a number of milliseconds, or ``ValueError`` naming ``caller``."""
+    """``timeout``, a number of milliseconds, or ``ValueError`` naming ``caller``."""
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or math.isnan(timeout) or timeout <= 0):
+            or timeout != timeout or timeout <= 0):         # nan is the number unequal to itself
         raise ValueError(f"{caller}: timeout must be a positive number of milliseconds "
                          f"(or None for no limit), got {timeout!r}")
-    return float(timeout)
+    return timeout
 
 
 def _with_note(doc: Optional[str]) -> str:
@@ -329,7 +339,7 @@ def time_limited(function: Optional[Callable[..., T]] = None, *,
             return function(*args, **kwargs)
         mine = instant(_check_timeout(function.__qualname__, timeout))
         outer = _CURRENT_DEADLINE.get()
-        deadline = mine if outer is None else min(outer, mine)
+        deadline = min((d for d in (outer, mine) if d is not None), default=None)
         token = _CURRENT_DEADLINE.set(deadline)
         try:
             if cooperative:
