@@ -303,10 +303,12 @@ def test_nanocop_refuses_a_number_by_name_in_every_position(value):
 
 
 def test_nanocop_writes_an_arithmetic_symbol_as_an_ordinary_functor_or_predicate():
-    assert to_nanocop(P(Function("+", [a, b]))) == "f( p(+(a, b)) ).\n"
-    assert to_nanocop(P(Function("/", [a, b]))) == "f( p(/(a, b)) ).\n"
-    assert to_nanocop(Atom("<", [a, b])) == "f( <(a, b) ).\n"
+    # A quoted Prolog atom and the bare symbol are one atom, whatever operators are declared.
+    assert to_nanocop(P(Function("+", [a, b]))) == "f( p('+'(a, b)) ).\n"
+    assert to_nanocop(P(Function("/", [a, b]))) == "f( p('/'(a, b)) ).\n"
+    assert to_nanocop(Atom("<", [a, b])) == "f( '<'(a, b) ).\n"
 
 
 def test_nanocop_keeps_a_constant_named_like_a_numeral_a_constant():
-    assert to_nanocop(P(Constant("1"))) == "f( p(1) ).\n"
+    # Bare, 1 is the number; '1' is the atom of that spelling.
+    assert to_nanocop(P(Constant("1"))) == "f( p('1') ).\n"

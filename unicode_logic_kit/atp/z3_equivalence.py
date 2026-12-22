@@ -1,8 +1,10 @@
 from ..fol.nodes import Node, Z3Env
 from ..fol._msfl_nodes import sort_axioms
+from ._deep import reads_deep_formulas
 from z3 import Solver, unsat, set_param, Not
 
 
+@reads_deep_formulas
 def formulas_are_equivalent(formula1: Node, formula2: Node, timeout: int=10000) -> bool:
     """Return True iff ``formula1`` and ``formula2`` are logically equivalent.
 

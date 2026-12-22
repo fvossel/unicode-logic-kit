@@ -55,6 +55,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..fol._msfl_nodes import sort_axioms
 from ..fol.nodes import Node, Z3Env
+from ._deep import call_reading
 from .protocol import PROVED, REFUTED, UNKNOWN, Verdict
 from .z3_models import model_assignment
 
@@ -127,7 +128,8 @@ class IncrementalSession:
         # wherever they meet — see Z3Env — and retracting a premise takes its
         # symbols' claims away with it.
         base_env = Z3Env()
-        z3_base = [p.to_z3(base_env) for p in self._base_premises]
+        z3_base = call_reading(self._base_premises,
+                               lambda: [p.to_z3(base_env) for p in self._base_premises])
         for z3_p in z3_base:
             self._solver.add(z3_p)
 
@@ -164,7 +166,7 @@ class IncrementalSession:
         half-pushed scope.
         """
         env = self._envs[-1].copy()
-        z3_p = p.to_z3(env)
+        z3_p = call_reading([p], lambda: p.to_z3(env))
         self._solver.push()
         self._solver.add(z3_p)
         self._stack.append(p)
@@ -210,8 +212,15 @@ class IncrementalSession:
         An unsupported fragment (``goal.to_z3()`` or a current premise's
         ``to_z3()`` raising ``NotImplementedError``) is reported as
         ``UNKNOWN``/``"unsupported"``, exactly like ``Z3Backend.decide`` —
-        never guessed at, and never leaves a scope pushed.
+        never guessed at, and never leaves a scope pushed. A goal or premise
+        nested a hundred levels deep or more is read as ``api.prove`` reads
+        one, and is ``UNKNOWN``/``"bound_hit"`` when it is nested too deeply
+        for that.
         """
+        return call_reading([goal, *self.premises], lambda: self._decide(goal, timeout))
+
+    def _decide(self, goal: Node, timeout: Optional[int]) -> Verdict:
+        """The body of :meth:`decide`."""
         from z3 import Not as _z3_not, sat, unsat
 
         current_premises = self.premises
@@ -222,6 +231,9 @@ class IncrementalSession:
                      sort_axioms(goal, *current_premises)]
         except NotImplementedError as exc:
             return Verdict(UNKNOWN, _BACKEND_NAME, reason="unsupported", detail=str(exc))
+        except RecursionError as exc:
+            return Verdict(UNKNOWN, _BACKEND_NAME, reason="bound_hit",
+                           detail=f"the problem is nested deeper than its translation can read ({exc})")
 
         self._solver.push()
         try:

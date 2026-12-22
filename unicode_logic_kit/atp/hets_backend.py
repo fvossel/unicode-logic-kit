@@ -305,6 +305,11 @@ class HetsBackend(ProverBackend):
         malformed JSON — ``HetsClient``'s contract, passed through): unlike
         ``decide`` there is no Verdict envelope to absorb ANY of these, so
         every failure raises rather than being half-mapped.
+
+        Options: ``reasoner``, ``translation`` (the comorphism HETS takes to the
+        reasoner; its own choice when omitted) and ``url``, as for :meth:`decide`.
+        Any other keyword is a ``ValueError``: an option that nothing reads would
+        leave the caller with an answer to another question than the one asked.
         """
         from ..fol.casl_export import to_casl_spec
         from ..hets import HetsClient, discover_hets_url
@@ -313,6 +318,10 @@ class HetsBackend(ProverBackend):
         reasoner = options.pop("reasoner", "darwin-non-fd")
         translation = options.pop("translation", None)
         url = options.pop("url", None)
+        if options:
+            raise ValueError(
+                f"hets: check_consistency reads no option {sorted(options)[0]!r}; it reads "
+                "'reasoner', 'translation' and 'url'.")
 
         default_sort = _default_sort_for(list(premises))
         spec = to_casl_spec(list(premises), spec_name=_SPEC_NAME, default_sort=default_sort)
@@ -326,8 +335,9 @@ class HetsBackend(ProverBackend):
 
         start = time.perf_counter()
         iri = client.upload(spec, "kit_consistency.casl")
+        asked = {} if translation is None else {"translation": translation}
         goals = client.consistency_check(iri, _SPEC_NAME, reasoner=reasoner,
-                                         time_limit=time_limit)
+                                         time_limit=time_limit, **asked)
         elapsed = time.perf_counter() - start
 
         result = (goals[0].get("result") or "").strip() if goals else ""

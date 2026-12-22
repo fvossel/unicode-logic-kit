@@ -292,6 +292,7 @@ from ..fol.nodes import (
 )
 from ..fol.signature import Signature
 from ..fol._free_parameters import parameterize
+from ._process import run_tool
 from .finite_domain import (
     FiniteDomainProblem, fragment_check, free_variable_reason, lower_msfol,
     structure_from_solution, verify_model,
@@ -1133,7 +1134,7 @@ def _run_minizinc(
 
     ``--time-limit`` (milliseconds) is MiniZinc's OWN search budget, so a
     solver that hits it exits cleanly with ``=====UNKNOWN=====`` in its
-    stdout rather than being killed — the Python-side ``subprocess.run``
+    stdout rather than being killed — the Python-side process
     timeout is set ten seconds beyond that as a hard backstop against a
     solver that ignores its own budget (mirrors
     :mod:`atp.eprover_backend`'s ``_run_tptp_prover`` doing the identical
@@ -1141,12 +1142,9 @@ def _run_minizinc(
     """
     args = [binary, "--solver", solver, "--time-limit", str(time_limit_ms), model_path]
     try:
-        result = subprocess.run(
-            args, capture_output=True, text=True,
-            timeout=(time_limit_ms / 1000.0) + 10,
-            env=_environment_for(binary),
-        )
-        return result.stdout or "", result.stderr or "", False
+        result = run_tool(args, timeout=(time_limit_ms / 1000.0) + 10,
+                          env=_environment_for(binary))
+        return result.stdout, result.stderr, False
     except subprocess.TimeoutExpired:
         return "", "", True
 

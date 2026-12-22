@@ -23,7 +23,7 @@ Translation rules (see ``to_z3_arith``):
   ``+``, ``*``, ``/`` at a number of arguments other than two, and ``-`` at three or more).
 * ``Atom`` ``= ≠ < > ≤ ≥`` (binary) → the matching Z3 comparison.
 * other ``Atom`` (predicate)       → an uninterpreted (numeric-sort)→Bool function.
-* ``Not/And/Or/Xor/Implies/Iff``   → the matching Z3 connective.
+* ``Not/And/Or/Xor/Implies/Iff``   → the matching Z3 connective; ``Contrast`` is a conjunction.
 * ``Quantifier``                   → ``z3.ForAll``/``z3.Exists`` over the bound
   variable's numeric constant.
 
@@ -80,12 +80,13 @@ from ..fol._tptp_symbols import truth_constant_word as _truth_constant_word
 from ..fol.nodes import (
     Node, to_fol,
     Variable, Constant, Count, Number, Function,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Atom, Not, And, Contrast, Or, Xor, Implies, Iff, Quantifier,
     SortedQuantifier, SortedConstant, SortedCount, SortedCardinality,
     WeakConjunction, WeakDisjunction, StrongConjunction, StrongDisjunction,
     LukNegation, LukImplication, LukEquivalence,
     LambdaVar, Lambda, Application,
 )
+from ._deep import reads_deep_formulas
 from .z3_models import model_assignment
 
 
@@ -322,7 +323,7 @@ def to_z3_arith(node: Node, env: Optional[ArithEnv] = None, sort: str = "real") 
 
     if isinstance(node, Not):
         return z3.Not(to_z3_arith(node.formula, env))
-    if isinstance(node, And):
+    if isinstance(node, (And, Contrast)):        # a contrast is the conjunction of its two sides
         return z3.And(to_z3_arith(node.left, env), to_z3_arith(node.right, env))
     if isinstance(node, Or):
         return z3.Or(to_z3_arith(node.left, env), to_z3_arith(node.right, env))
@@ -381,6 +382,7 @@ def _model_assignment(model: z3.ModelRef, env: ArithEnv) -> Dict[str, str]:
     return model_assignment(model, ranges=(str(env.sort),))
 
 
+@reads_deep_formulas
 def is_satisfiable_arith(formula: Node, sort: str = "real", timeout: int = 10000) -> bool:
     """Return True iff ``formula`` has a model under interpreted arithmetic.
 
@@ -408,6 +410,7 @@ def is_satisfiable_arith(formula: Node, sort: str = "real", timeout: int = 10000
     return solver.check() == z3.sat
 
 
+@reads_deep_formulas
 def is_valid_arith(formula: Node, sort: str = "real", timeout: int = 10000) -> bool:
     """Return True iff ``formula`` is valid under interpreted arithmetic.
 
@@ -436,6 +439,7 @@ def is_valid_arith(formula: Node, sort: str = "real", timeout: int = 10000) -> b
     return solver.check() == z3.unsat
 
 
+@reads_deep_formulas
 def get_model_arith(formula: Node, sort: str = "real", timeout: int = 10000) -> Optional[dict]:
     """Return a satisfying assignment under interpreted arithmetic, or None.
 

@@ -77,11 +77,12 @@ from typing import List, Optional, Sequence, Tuple
 
 from ..fol.nodes import Function, Node, Number
 from ._ascii_names import reverse_map_text
+from ._process import run_tool, to_wsl_path as _to_wsl_path, wsl_command
 from ._tff_problem import generate_tff_arith_problem
 from ._tptp_problem import generate_tptp_problem_for_prover, generate_tptp_problem_with_mapping
 from ._writer_support import names_kwargs
 from .protocol import (
-    ProverBackend, Verdict, UNKNOWN, ERROR, _binary_version, _rejection_detail,
+    ProverBackend, Verdict, UNKNOWN, ERROR, _binary_version, _rejection_detail, _wsl_which,
 )
 
 __all__ = ["EProverBackend", "ZipperpositionBackend",
@@ -201,33 +202,15 @@ def _generate_tptp_problem(premises: List[Node], conclusion: Node,
         premise_names=premise_names).text
 
 
-def _to_wsl_path(windows_path: str) -> str:
-    """Windows path → ``/mnt/...`` via ``wslpath`` (see vampire_entailment)."""
-    result = subprocess.run(
-        ["wsl.exe", "wslpath", "-u", windows_path.replace("\\", "/")],
-        capture_output=True, text=True, timeout=20)
-    wsl_path = result.stdout.strip()
-    if not wsl_path:
-        raise RuntimeError(
-            f"wslpath could not translate {windows_path!r} (is WSL "
-            f"available?): {result.stderr.strip()}")
-    return wsl_path
-
-
-# (command, use_wsl) per prover name, or None when nothing was found.
-# Cached because discovery may spawn a WSL probe process.
-_DISCOVERY_CACHE: dict = {}
-
-
 def _discover(name: str, env_var: str) -> Optional[Tuple[str, bool]]:
     """Resolve prover ``name`` to ``(command, use_wsl)``, or ``None``.
 
     Order: ``$<env_var>`` (a ``wsl:`` prefix forces the WSL route) → native
     ``shutil.which`` → ``wsl.exe which <name>``. The env override is read
     FRESH on every call and never cached — that is what makes "set the env
-    var to repoint" true even after an earlier miss was cached
-    (review-confirmed: caching before the env read froze a process's first
-    discovery forever). Only the binary probes (PATH/WSL) are cached.
+    var to repoint" true even after an earlier miss was cached. Only the
+    answer of the WSL probe is cached, by the probe itself
+    (:func:`~unicode_logic_kit.atp.protocol._wsl_which`).
     """
     override = os.environ.get(env_var)
     if override:
@@ -235,25 +218,10 @@ def _discover(name: str, env_var: str) -> Optional[Tuple[str, bool]]:
             return (override[4:], True)
         return (override, False)
 
-    key = (name, env_var)
-    if key in _DISCOVERY_CACHE:
-        return _DISCOVERY_CACHE[key]
-
-    resolved: Optional[Tuple[str, bool]] = None
     if shutil.which(name):
-        resolved = (name, False)
-    else:
-        try:
-            probe = subprocess.run(["wsl.exe", "which", name],
-                                   capture_output=True, text=True, timeout=20)
-            path = probe.stdout.strip()
-            if probe.returncode == 0 and path:
-                resolved = (path, True)
-        except (OSError, subprocess.TimeoutExpired):
-            resolved = None
-
-    _DISCOVERY_CACHE[key] = resolved
-    return resolved
+        return (name, False)
+    path = _wsl_which(name)
+    return None if path is None else (path, True)
 
 
 def eprover_available() -> bool:
@@ -280,12 +248,11 @@ def _run_tptp_prover(problem: str, command: str, args: Sequence[str],
         path = tmp.name
     try:
         if use_wsl:
-            cmd = ["wsl.exe", command, *args, _to_wsl_path(path)]
+            cmd = wsl_command(command, *args, _to_wsl_path(path))
         else:
             cmd = [command, *args, path]
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                timeout=timeout_s)
-        return (result.stdout or "") + (result.stderr or ""), False
+        result = run_tool(cmd, timeout=timeout_s)
+        return result.stdout + result.stderr, False
     except subprocess.TimeoutExpired:
         return "", True
     finally:
@@ -495,9 +462,15 @@ def eprover_relevant_premises(premises: List[Node], conclusion: Node, *,
 
 
 class _TptpSzsBackend(ProverBackend):
-    """Shared decide() skeleton for the two SZS-speaking TPTP provers."""
+    """Shared decide() skeleton for the two SZS-speaking TPTP provers.
 
-    logics = frozenset({"fol", "arith"})
+    ``logics`` is classical first-order logic and nothing else: neither prover evaluates
+    arithmetic (E's reading of a typed problem is in the module docstring), so a label
+    ``"arith"`` here would answer ``1 + 1 = 2`` as a statement about uninterpreted symbols,
+    ``refuted``. ``sort=`` asks for the typed text by name, with its refusals.
+    """
+
+    logics = frozenset({"fol"})
     external = True
 
     _env_var: str = ""
@@ -544,9 +517,8 @@ class _TptpSzsBackend(ProverBackend):
         resolves to right now — the same default :meth:`available` uses.
         Memoized per ``(binary, use_wsl)`` for the life of the process via
         :func:`~unicode_logic_kit.atp.protocol._binary_version` (a cache kept
-        separate from :data:`_DISCOVERY_CACHE` — see that function's own
-        docstring for why). ``None`` when no binary is currently
-        discoverable.
+        separate from that of the discovery probe). ``None`` when no binary is
+        currently discoverable.
         """
         found = _discover(self._binary, self._env_var)
         if found is None:

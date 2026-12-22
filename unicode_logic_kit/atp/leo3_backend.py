@@ -79,6 +79,7 @@ import time
 from typing import Optional, Sequence
 
 from ..fol.nodes import And, Implies, Node
+from ._process import run_tool
 from .protocol import (
     ERROR, PROVED, REFUTED, UNKNOWN, BackendUnavailable, ProverBackend, Verdict,
 )
@@ -252,9 +253,7 @@ class Leo3Backend(ProverBackend):
             else:
                 command = [jar, problem_path, "-t", str(timeout_sec)]
             try:
-                result = subprocess.run(
-                    command, capture_output=True, text=True,
-                    timeout=timeout_sec + _SUBPROCESS_SLACK_SECONDS)
+                result = run_tool(command, timeout=timeout_sec + _SUBPROCESS_SLACK_SECONDS)
             except subprocess.TimeoutExpired:
                 elapsed = time.perf_counter() - start
                 return Verdict(UNKNOWN, self.name, logic="modal", reason="timeout",

@@ -30,6 +30,7 @@ about the formula" (only four values, easy to branch on), ``reason`` answers
 ``unsupported`` — a benchmark table must not conflate them).
 """
 
+import math
 import re
 import shutil
 import time
@@ -38,6 +39,9 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, Optional, Sequence, Tuple
 
 from ..fol.nodes import Node, And, Implies
+from ._deep import call_reading, reads_deep_formulas
+from ._fragment import CLASSICAL, MODAL, contrast_as_conjunction, unread_reason
+from ._process import run_tool
 
 __all__ = [
     "PROVED", "REFUTED", "UNKNOWN", "ERROR", "STATUSES",
@@ -258,6 +262,13 @@ class ProverBackend(ABC):
         """
         return None
 
+    #: Options that name the question and that this backend has no kit-wide default for: without
+    #: them it answers what its own installation is configured for (nanoCoP-M's wrapper script
+    #: fixes the frame). Such an answer must not be set beside that of a backend with the usual
+    #: default, so in a chain of several members the backend runs only when the call gives them
+    #: (:func:`plan_options`).
+    configured_options: frozenset = frozenset()
+
     @abstractmethod
     def decide(self, formula: Node, premises: Sequence[Node] = (),
                timeout: int = 10000, **options) -> Verdict:
@@ -321,14 +332,8 @@ def _binary_version(command: str, use_wsl: bool,
     non-zero exit, and accepting that text as a version string would be
     worse than reporting no provenance at all (mirrors the returncode check
     :func:`unicode_logic_kit.atp.eprover_backend._discover` already applies to
-    its own subprocess probe) — OR the banner not being valid text under
-    ``subprocess.run(..., text=True)``'s decoding (``UnicodeError``, e.g. a
-    tool that writes a non-UTF-8 locale-encoded byte in its ``--version``
-    output): decoding happens INSIDE ``subprocess.run`` here, so this is
-    caught exactly like any other failure to read the banner, never left to
-    propagate as a bare ``ValueError`` out of a caller's ``decide()``. This
-    is best-effort provenance, so nothing here ever raises or turns into an
-    ERROR verdict.
+    its own subprocess probe). This is best-effort provenance, so nothing
+    here ever raises or turns into an ERROR verdict.
     """
     key = (command, use_wsl)
     if key in _VERSION_CACHE:
@@ -342,57 +347,62 @@ def _binary_version(command: str, use_wsl: bool,
         # The tool never reads this process's stdin: Prover9 reads its problem from
         # stdin for any flag it does not know (``--version`` included), and would
         # block on an inherited pipe (an MCP server's own protocol stream) or read it.
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10,
-                              stdin=subprocess.DEVNULL)
+        proc = run_tool(cmd, timeout=10)
         if proc.returncode == 0:
-            text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+            text = proc.stdout.strip() or proc.stderr.strip()
             if text:
                 result = text.splitlines()[0].strip()
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        result = None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        result = None           # a ValueError: a command no process can be started with
     _VERSION_CACHE[key] = result
     return result
 
 
-#: binary -> whether ``wsl.exe which <binary>`` found it. An answer is cached for
-#: the life of the process, like :data:`_VERSION_CACHE`, so a discovery that
-#: spawns ``wsl.exe`` is paid once per binary. A probe that TIMED OUT is not an
-#: answer and is not cached: WSL may only have been slow to start.
-_WSL_BINARY_CACHE: Dict[str, bool] = {}
+#: binary -> the path ``wsl.exe which <binary>`` printed, or None when it found
+#: nothing. An answer is cached for the life of the process, like
+#: :data:`_VERSION_CACHE`, so a discovery that spawns ``wsl.exe`` is paid once per
+#: binary. A probe that TIMED OUT is not an answer and is not cached: WSL may only
+#: have been slow to start.
+_WSL_BINARY_CACHE: Dict[str, Optional[str]] = {}
 
-#: Seconds the WSL probe of :func:`_wsl_has_binary` may take.
+#: Seconds the WSL probe of :func:`_wsl_which` may take.
 _WSL_PROBE_TIMEOUT = 10
 
 
-def _wsl_has_binary(binary: str) -> bool:
-    """Whether ``binary`` (a name on the PATH inside WSL, or a path inside WSL)
-    exists there and is executable.
+def _wsl_which(binary: str) -> Optional[str]:
+    """The path of ``binary`` (a name on the PATH inside WSL, or a path inside WSL)
+    there, or ``None``.
 
-    This is what ``available()`` has to ask when a backend will run its binary
-    through ``wsl.exe``: the host's own PATH says nothing about a Linux binary.
-    Asks ``wsl.exe which <binary>`` -- the command the runners themselves use to
-    start it -- with a short timeout and an empty standard input, so the probe
-    never blocks on, or reads, this process's input. ``False`` when ``wsl.exe``
-    cannot be started (no WSL on this host), when it times out, and when the
-    binary is not found; never raises.
+    This is what discovery has to ask when a backend will run its binary through
+    ``wsl.exe``: the host's own PATH says nothing about a Linux binary. Asks
+    ``wsl.exe which <binary>`` -- the command the runners themselves use to start
+    it -- with a short timeout and an empty standard input, so the probe never
+    blocks on, or reads, this process's input. ``None`` when ``wsl.exe`` cannot be
+    started (no WSL on this host), when it times out, and when the binary is not
+    found; never raises. Every backend's discovery goes through this one probe.
     """
     if binary in _WSL_BINARY_CACHE:
         return _WSL_BINARY_CACHE[binary]
 
     import subprocess
 
+    found: Optional[str] = None
     try:
-        proc = subprocess.run(["wsl.exe", "which", binary], capture_output=True,
-                              timeout=_WSL_PROBE_TIMEOUT, stdin=subprocess.DEVNULL)
+        proc = run_tool(["wsl.exe", "which", binary], timeout=_WSL_PROBE_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return False
-    except OSError:
-        found = False
+        return None
+    except (OSError, ValueError):       # no wsl.exe, or a name no command line can hold
+        pass
     else:
-        found = proc.returncode == 0 and bool(
-            (proc.stdout or b"").decode("utf-8", errors="replace").replace("\x00", "").strip())
+        if proc.returncode == 0:
+            found = proc.stdout.replace("\x00", "").strip() or None
     _WSL_BINARY_CACHE[binary] = found
     return found
+
+
+def _wsl_has_binary(binary: str) -> bool:
+    """Whether ``binary`` exists inside WSL and is executable (:func:`_wsl_which`)."""
+    return _wsl_which(binary) is not None
 
 
 def _native_command_exists(command: str) -> bool:
@@ -431,6 +441,15 @@ def _timed(fn):
     start = time.perf_counter()
     result = fn()
     return result, time.perf_counter() - start
+
+
+def _spent(elapsed: float, timeout: float) -> bool:
+    """Whether a search that took ``elapsed`` seconds used up its ``timeout`` (milliseconds).
+
+    What tells ``"timeout"`` from ``"incomplete"`` / ``"bound_hit"`` for a route that answers
+    with a bare ``False`` for both.
+    """
+    return elapsed * 1000 >= timeout
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +702,7 @@ def _z3_model_assignment(model, n_premises: int = 0) -> Dict[str, str]:
     return model_assignment(model, skip=lambda d: _z3_tag_number(d) is not None)
 
 
+@reads_deep_formulas
 def z3_relevant_premises(formula: Node, premises: Sequence[Node] = (),
                          timeout: int = 10000) -> Optional[Tuple[int, ...]]:
     """Which of ``premises`` did Z3 actually need to prove ``⊨ formula``?
@@ -830,6 +850,9 @@ class TableauBackend(ProverBackend):
         # independently checkable proof dict.
         from .tableau import _search_detailed
 
+        refusal = unread_reason(self.name, [formula, *premises], MODAL)
+        if refusal is not None:
+            return Verdict(UNKNOWN, self.name, reason="unsupported", detail=refusal)
         try:
             (proof, nesting), elapsed = _timed(
                 lambda: _search_detailed(list(premises), formula,
@@ -849,7 +872,7 @@ class TableauBackend(ProverBackend):
                                   "the tableau's recursive helpers can walk within the "
                                   f"interpreter's recursion limit ({sys.getrecursionlimit()}): "
                                   "no closed tableau was found")
-        if elapsed * 1000 >= timeout:
+        if _spent(elapsed, timeout):
             return Verdict(UNKNOWN, self.name, reason="timeout", wall_time=elapsed,
                            detail=f"no closed tableau within the {timeout} ms limit")
         return Verdict(UNKNOWN, self.name, reason="bound_hit", wall_time=elapsed,
@@ -878,6 +901,9 @@ class ResolutionBackend(ProverBackend):
                timeout: int = 10000, **options) -> Verdict:
         from .resolution import prove as resolution_prove
 
+        refusal = unread_reason(self.name, [formula, *premises], MODAL)
+        if refusal is not None:
+            return Verdict(UNKNOWN, self.name, reason="unsupported", detail=refusal)
         try:
             proved, elapsed = _timed(
                 lambda: resolution_prove(list(premises), formula, timeout=timeout,
@@ -886,7 +912,7 @@ class ResolutionBackend(ProverBackend):
             return Verdict(UNKNOWN, self.name, reason="unsupported", detail=str(exc))
         if proved:
             return Verdict(PROVED, self.name, wall_time=elapsed)
-        if elapsed * 1000 >= timeout:
+        if _spent(elapsed, timeout):
             return Verdict(UNKNOWN, self.name, reason="timeout", wall_time=elapsed,
                            detail=f"not refuted within the {timeout} ms limit")
         return Verdict(UNKNOWN, self.name, reason="bound_hit", wall_time=elapsed,
@@ -914,9 +940,14 @@ class ModelFinderBackend(ProverBackend):
                timeout: int = 10000, **options) -> Verdict:
         from ..semantics.modelfinder import search_countermodel
 
+        refusal = unread_reason(self.name, [formula, *premises], CLASSICAL)
+        if refusal is not None:
+            return Verdict(UNKNOWN, self.name, reason="unsupported", detail=refusal)
+        formula = contrast_as_conjunction(formula)
+        premises = [contrast_as_conjunction(p) for p in premises]
         try:
             search, elapsed = _timed(
-                lambda: search_countermodel(list(premises), formula, timeout=timeout,
+                lambda: search_countermodel(premises, formula, timeout=timeout,
                                             **options))
         except NotImplementedError as exc:
             return Verdict(UNKNOWN, self.name, reason="unsupported", detail=str(exc))
@@ -992,7 +1023,7 @@ class ModalTableauBackend(ProverBackend):
                                   "than the tableau's recursive walks can follow within the "
                                   f"interpreter's recursion limit ({sys.getrecursionlimit()}): "
                                   "nothing was decided")
-        if elapsed * 1000 >= timeout:
+        if _spent(elapsed, timeout):
             return Verdict(UNKNOWN, self.name, logic="modal", reason="timeout",
                            wall_time=elapsed,
                            detail=f"no verdict within the {timeout} ms limit")
@@ -1005,7 +1036,8 @@ class QmlBackend(ProverBackend):
     """Quantified modal logic via the FO embedding + Z3 — sound, incomplete.
 
     ``True`` is a proof; ``False`` only means "not proven" (undecidable
-    fragment), so it is reported as UNKNOWN/incomplete, never as REFUTED.
+    fragment), so it is reported as UNKNOWN/incomplete, never as REFUTED. A
+    run that used up the call's ``timeout`` is ``timeout``, not ``incomplete``.
     """
 
     name = "qml"
@@ -1020,6 +1052,9 @@ class QmlBackend(ProverBackend):
         from ..fol.qml import qml_is_valid
 
         goal = _implication(formula, premises)
+        refusal = unread_reason(self.name, [goal], MODAL)
+        if refusal is not None:
+            return Verdict(UNKNOWN, self.name, logic="modal", reason="unsupported", detail=refusal)
         try:
             proved, elapsed = _timed(
                 lambda: qml_is_valid(goal, timeout=timeout, **options))
@@ -1028,6 +1063,9 @@ class QmlBackend(ProverBackend):
                            reason="unsupported", detail=str(exc))
         if proved:
             return Verdict(PROVED, self.name, logic="modal", wall_time=elapsed)
+        if _spent(elapsed, timeout):
+            return Verdict(UNKNOWN, self.name, logic="modal", reason="timeout",
+                           wall_time=elapsed, detail=f"not proved within the {timeout} ms limit")
         return Verdict(UNKNOWN, self.name, logic="modal", reason="incomplete",
                        wall_time=elapsed,
                        detail="Z3 did not close the embedded goal (FO modal logic is undecidable)")
@@ -1055,6 +1093,11 @@ class IsabelleBackend(ProverBackend):
     falls back on for a countermodel refuses an identity atom by name rather
     than reading it as an ordinary atom, so neither half of that route can
     answer a question about identity without interpreting it.
+
+    The call's ``timeout`` (milliseconds) is the limit of each Isabelle session, rounded
+    up to whole seconds: of the proof attempt (``prove_timeout``, seconds) and of the
+    countermodel search after it (``refute_timeout``), unless the call gives those two
+    itself. Starting Isabelle and loading its heap are not counted in it.
     """
 
     name = "isabelle"
@@ -1078,6 +1121,8 @@ class IsabelleBackend(ProverBackend):
         goal = _implication(formula, premises)
         logic = options.pop("logic", None) or (
             "modal" if _looks_modal(goal) else "fol")
+        seconds = max(1, math.ceil(timeout / 1000))
+        options = {"prove_timeout": seconds, "refute_timeout": seconds, **options}
 
         if logic == "modal":
             from ..hol.isabelle_runner import isabelle_decide_modal
@@ -1193,14 +1238,13 @@ class Prover9Backend(ProverBackend):
         banner: Optional[str] = None
         try:
             cmd = ["wsl.exe", path, "-h"] if use_wsl else [path, "-h"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10,
-                                  stdin=subprocess.DEVNULL)
+            proc = run_tool(cmd, timeout=10)
             for stream in (proc.stdout, proc.stderr):
-                found = cls._BANNER_LINE.search(stream or "")
+                found = cls._BANNER_LINE.search(stream)
                 if found:
                     banner = found.group(1)
                     break
-        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             banner = None
         _VERSION_CACHE[key] = banner
         return banner
@@ -1655,7 +1699,9 @@ def _isabelle_options(logic: Optional[str] = None) -> FrozenSet[str]:
 #: class (an exact class: a subclass has to declare its own, through
 #: :meth:`ProverBackend.accepted_options`). Every name here is read in the
 #: backend's ``decide`` or by the function it forwards ``**options`` to; the test
-#: suite compares the two.
+#: suite compares the two. A name that is an argument of the dispatchers themselves
+#: (``logic``, ``timeout``, ``backends``, ``signature``, ...) can never reach a backend through
+#: them, so no backend declares one.
 _STOCK_OPTIONS: Dict[type, Callable[[Optional[str]], FrozenSet[str]]] = {
     Z3Backend: _names(),
     TableauBackend: _keywords("unicode_logic_kit.atp.tableau:prove_tableau_detailed",
@@ -1674,12 +1720,12 @@ _STOCK_OPTIONS: Dict[type, Callable[[Optional[str]], FrozenSet[str]]] = {
                               skip=("premises", "conclusion", "timeout")),
     EProverBackend: _names("tff", "sort", "premise_names"),
     ZipperpositionBackend: _names("tff", "sort", "premise_names"),
-    Cvc5Backend: _names("logic", "random_seed", "proof"),
+    Cvc5Backend: _names("smt_logic", "random_seed", "proof"),
     ClingoBackend: _names("max_size", "all_different", "verify"),
     MinizincBackend: _names("minizinc_path", "max_size", "solver", "all_different"),
     HetsBackend: _names("reasoner", "translation", "url"),
     TweeBackend: _names("use_wsl", "twee_cmd"),
-    NanocopBackend: _names("logic", "domain"),
+    NanocopBackend: _names("frame", "domain"),
     Leo3Backend: _names("frame", "domains"),
     KripkeEnumBackend: _keywords("unicode_logic_kit.atp.kripke_enum:modal_enum_search",
                                  skip=("formula", "timeout")),
@@ -1734,15 +1780,34 @@ def plan_options(caller: str, chain: Sequence[str], logic: str,
     ``None`` when the backend runs, and otherwise the text of the reason it must
     not: it does not read an option that changes the question (see
     :data:`_NEUTRAL_OPTIONS`) which another backend of the chain does read, so any
-    answer of it would be about a different question.
+    answer of it would be about a different question; or the call does not say what the
+    backend's installation is configured for
+    (:attr:`ProverBackend.configured_options`) and another member answers for the
+    kit's default.
 
     Raises:
-        ValueError: when an option is read by NO backend of the chain, naming the
+        ValueError: when ``chain`` names a backend twice (agreement is counted over
+            distinct backends); or when an option is read by NO backend of the chain, naming the
             option, the chain and what its backends do read, before anything runs.
             A backend that declares no options counts as reading everything.
     """
+    repeated = sorted({name for name in chain if list(chain).count(name) > 1})
+    if repeated:
+        raise ValueError(
+            f"{caller}: the backend {repeated[0]!r} is named more than once in {list(chain)}. A backend "
+            f"answers one question one way, so a second vote of the same backend is no agreement "
+            f"between two routes. Name each backend once.")
+    unstated = {}
+    for name in chain:
+        missing = getattr(get_backend(name), "configured_options", frozenset()) - options.keys()
+        if missing and len(chain) > 1:
+            shown = ", ".join(f"{key}=" for key in sorted(missing))
+            unstated[name] = (
+                f"{name} answers for what its installation is configured for, which the call does not "
+                f"name, and the other members of the chain for the kit's default: pass {shown} to ask "
+                f"all of them one question. {name} was not run")
     if not options:
-        return {name: ({}, None) for name in chain}
+        return {name: ({}, unstated.get(name)) for name in chain}
     declared = {name: declared_options(get_backend(name), logic) for name in chain}
     for option in options:
         if not any(names is None or option in names for names in declared.values()):
@@ -1756,6 +1821,9 @@ def plan_options(caller: str, chain: Sequence[str], logic: str,
                 f"{reads}.")
     plan: Dict[str, Tuple[dict, Optional[str]]] = {}
     for name in chain:
+        if name in unstated:
+            plan[name] = ({}, unstated[name])
+            continue
         names = declared[name]
         if names is None:
             plan[name] = (dict(options), None)
@@ -1785,22 +1853,44 @@ def run_backend(name: str, formula: Node, premises: Sequence[Node] = (),
                 timeout: int = 10000, **options) -> Verdict:
     """Run one backend by name, enforcing the availability contract.
 
-    Raises ``ValueError`` for an unknown name and :class:`BackendUnavailable`
+    Raises ``ValueError`` for an unknown name and for an option the backend declares
+    it does not read, and :class:`BackendUnavailable`
     for a known-but-unavailable one; whether it is available is asked for the
     route this call's ``options`` select (:meth:`ProverBackend.available_for`).
     Any unexpected exception inside the
     backend is converted to an ERROR verdict (reason="infra") so a batch run
     over thousands of formulas records the failure instead of dying.
+
+    A formula nested a hundred levels deep or more is decided on a worker thread
+    whose stack and recursion limit are sized for it, as :func:`unicode_logic_kit.api.prove`
+    does; a backend that still cannot read it is ``unknown`` / ``bound_hit`` with
+    the nesting depth in its detail.
     """
     backend = get_backend(name)
+    declared = declared_options(backend)
+    if declared is not None:
+        # ``logic`` is what the dispatchers tell a backend for several logics about the call.
+        unread = sorted(key for key in options if key not in declared and key != "logic")
+        if unread:
+            raise ValueError(
+                f"run_backend: {name} does not read the option {unread[0]!r}: it would be ignored, and "
+                f"the answer given as if it had not been passed. {name} reads: "
+                f"{', '.join(sorted(declared)) or 'no options'}.")
     if not _available_for(backend, options):
         raise BackendUnavailable(
             f"{name}: backend is not available on this machine "
             f"(external={backend.external}) — install it or drop it from `backends`.")
-    try:
-        return backend.decide(formula, premises, timeout=timeout, **options)
-    except (ValueError, BackendUnavailable):
-        raise                                    # caller errors stay loud
-    except Exception as exc:                     # infra failure → recorded, not fatal
-        return Verdict(ERROR, name, reason="infra",
-                       detail=f"{type(exc).__name__}: {exc}")
+
+    def decide() -> Verdict:
+        try:
+            return backend.decide(formula, premises, timeout=timeout, **options)
+        except (ValueError, BackendUnavailable):
+            raise                                # caller errors stay loud
+        except Exception as exc:                 # infra failure → recorded, not fatal
+            return Verdict(ERROR, name, reason="infra",
+                           detail=f"{type(exc).__name__}: {exc}")
+
+    from ..api import _name_nesting, _nesting_depth      # lazy: api imports this package
+
+    return _name_nesting(call_reading([formula, *premises], decide),
+                         _nesting_depth(formula, *premises))

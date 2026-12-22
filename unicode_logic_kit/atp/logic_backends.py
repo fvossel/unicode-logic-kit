@@ -59,7 +59,7 @@ import time
 from typing import Optional, Sequence
 
 from .._deadline import instant as _instant, run_until as _run_until
-from ..fol.nodes import Node
+from ..fol.nodes import Cardinality, Node, SortedCardinality
 from ._substructural_input import ILL, LAMBEK, Calculus, unreadable_reason
 from .protocol import (
     ProverBackend, Verdict, PROVED, REFUTED, UNKNOWN,
@@ -182,6 +182,12 @@ class IntBackend(ProverBackend):
                      ("max_worlds", "domain_elements", "max_steps") if k in options}
         deadline = _instant(timeout)
         started = time.perf_counter()
+        for node in (n for f in [formula, *premises] for n in f.walk()):
+            if isinstance(node, (Cardinality, SortedCardinality)):
+                return Verdict(UNKNOWN, self.name, logic="intuitionistic", reason="unsupported",
+                               detail=f"intuitionistic: the cardinality term {node.to_unicode_str()} "
+                                      "counts the elements of a set, so an atom over it is no "
+                                      "propositional letter, and this calculus has no rule for it.")
         try:
             (finished, proved), elapsed = _timed(
                 lambda: _run_until(deadline, lambda: int_prove(premises, formula)))

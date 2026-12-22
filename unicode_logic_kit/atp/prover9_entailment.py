@@ -266,7 +266,7 @@ from ..fol.nodes import (
 )
 from ..fol.prover9_input import _RESERVED_SYMBOLS as _READER_RESERVED_SYMBOLS
 from ._ascii_names import ascii_safe_base
-from .vampire_entailment import _to_wsl_path
+from ._process import run_tool, to_wsl_path as _to_wsl_path, wsl_command
 
 __all__ = ["check_logical_entailment", "Prover9NameMap", "Prover9Rejected",
            "Prover9TimedOut", "generate_prover9_input_with_mapping"]
@@ -1057,7 +1057,7 @@ def _prover9_command(prover9_path: str, problem_file: str, use_wsl: bool) -> lis
                       f"{problem_file!r}; is WSL available?") from None
     except RuntimeError as exc:
         raise OSError(str(exc)) from None
-    return ["wsl.exe", prover9_path, "-f", wsl_file]
+    return wsl_command(prover9_path, "-f", wsl_file)
 
 
 def _run_prover9(input: str, prover9_path: str, timeout: int = 30,
@@ -1090,21 +1090,11 @@ def _run_prover9(input: str, prover9_path: str, timeout: int = 30,
 
     try:
         command = _prover9_command(prover9_path, temp_filename, use_wsl)
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            stdin=subprocess.DEVNULL,
-            timeout=timeout
-        )
+        result = run_tool(command, timeout=timeout)
         success = "THEOREM PROVED" in result.stdout
         if (not success and raise_on_rejection
-                and _prover9_rejected(result.returncode, result.stdout or "",
-                                      result.stderr or "")):
-            raise Prover9Rejected(result.returncode,
-                                  (result.stderr or "").strip() or (result.stdout or ""))
+                and _prover9_rejected(result.returncode, result.stdout, result.stderr)):
+            raise Prover9Rejected(result.returncode, result.stderr.strip() or result.stdout)
     except subprocess.TimeoutExpired:
         if raise_on_timeout:
             raise Prover9TimedOut(timeout) from None

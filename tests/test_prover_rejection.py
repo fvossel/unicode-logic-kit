@@ -218,7 +218,7 @@ def run(monkeypatch):
     """Every prover binary is fake: the env points discovery at fake names and
     ``subprocess.run`` answers for all of them."""
     monkeypatch.setattr(proto, "_VERSION_CACHE", {})
-    monkeypatch.setattr(eb, "_DISCOVERY_CACHE", {})
+    monkeypatch.setattr(proto, "_WSL_BINARY_CACHE", {})
     monkeypatch.setenv("UFK_VAMPIRE", "fake-vampire")
     monkeypatch.delenv("UFK_VAMPIRE_WSL", raising=False)
     monkeypatch.setenv("UFK_EPROVER_CMD", "fake-eprover")

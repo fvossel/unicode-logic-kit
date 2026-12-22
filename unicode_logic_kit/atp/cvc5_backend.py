@@ -132,6 +132,7 @@ from ..fol.nodes import (
     SortedCardinality, SortedConstant, SortedCount, SortedQuantifier, Z3Env,
 )
 from ._ascii_names import ascii_safe_base, reserve_rendered
+from ._process import run_tool
 from .protocol import ProverBackend, Verdict, PROVED, REFUTED, UNKNOWN, ERROR
 from .z3_models import declaration_keys, separate_variables
 
@@ -971,9 +972,7 @@ def _alethe_text(smt2_text: str, logic: str, random_seed: int,
     spec = json.dumps({"smt2": smt2_text, "logic": logic, "seed": random_seed,
                        "timeout": timeout})
     try:
-        done = subprocess.run([sys.executable, "-c", _PROOF_CHILD_SOURCE], input=spec,
-                              capture_output=True, text=True, encoding="utf-8",
-                              timeout=limit)
+        done = run_tool([sys.executable, "-c", _PROOF_CHILD_SOURCE], input=spec, timeout=limit)
     except subprocess.TimeoutExpired:
         return None, (f"cvc5's proof run did not finish within {limit:g} s and was stopped; "
                       f"the verdict and the unsat core are from the main solve")
@@ -1101,8 +1100,10 @@ class Cvc5Backend(ProverBackend):
                 non-terminating instantiation chain at all, so the per-query
                 option is what makes the budget real (``0``/negative disables
                 the limit, matching cvc5's own "unlimited" default).
-            **options: ``logic`` overrides the SMT-LIB logic string handed
-                to cvc5 (default ``"UF"`` — what any classical FOL/MSFOL
+            **options: ``smt_logic`` overrides the SMT-LIB logic string handed
+                to cvc5 (a direct call may also say ``logic``, which
+                ``api.prove`` keeps for itself: there it is the logic of the
+                question) (default ``"UF"`` — what any classical FOL/MSFOL
                 fragment ``to_z3`` produces IS: a single uninterpreted sort
                 with equality and uninterpreted functions/predicates, never
                 arithmetic. It was ``"ALL"`` until 0.30.0, under which cvc5
@@ -1177,7 +1178,8 @@ class Cvc5Backend(ProverBackend):
             return Verdict(ERROR, self.name, reason="infra", solver_version=self.solver_version(),
                            detail=f"{type(exc).__name__}: {exc}")
 
-        logic = options.pop("logic", "UF")
+        logic = options.pop("smt_logic", None) or options.pop("logic", None) or "UF"
+        options.pop("logic", None)
         random_seed = options.pop("random_seed", 42)
         want_proof = bool(options.pop("proof", False))
         # One importlib.metadata read, memoized process-wide (see

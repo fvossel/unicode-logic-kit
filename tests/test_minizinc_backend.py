@@ -600,6 +600,8 @@ def test_atoms_from_solution_function_arity_zero_scalar_where_list_given_raises(
 # =============================================================================
 
 class _FakeCompletedProcess:
+    returncode = 0
+
     def __init__(self, stdout, stderr):
         self.stdout = stdout
         self.stderr = stderr
@@ -608,7 +610,7 @@ class _FakeCompletedProcess:
 def test_run_minizinc_builds_expected_cli_args(monkeypatch):
     captured = {}
 
-    def fake_run(args, capture_output, text, timeout, env):
+    def fake_run(args, timeout, env, **pipes):
         captured["args"] = args
         captured["timeout"] = timeout
         captured["env"] = env

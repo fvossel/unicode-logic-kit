@@ -75,6 +75,11 @@ Contract
   ``api.prove``'s chain that answers does. Only a failure that is NOT the caller's — a
   worker process that died, an answer that cannot be read back — is recorded as
   ``error`` / ``infra`` and quoted in the collective verdict.
+* **A deeply nested formula is read as** ``api.prove`` **reads it**, on a worker thread whose
+  stack is sized for the nesting, wherever this module recurses over it: when the problem is
+  written for the worker processes, when a worker reads it back and decides it, and when the
+  answer travels back. A problem nested too deeply even for that is ``unknown`` / ``bound_hit``,
+  naming the depth.
 * The premises are counted as ``api.prove`` counts them: the caller's own premises are
   the ones ``premise_names=`` names and the ones an index (``relevant_premises``, a
   Z3 core) refers to; the sentences of ``signature=`` and the side axioms of a
@@ -82,6 +87,7 @@ Contract
   never reported back.
 """
 
+import pickle
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -89,6 +95,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from ..fol.nodes import Node
 from ..fol.serialize import deserialize as _fol_deserialize
 from ..fol.serialize import serialize as _fol_serialize
+from ._deep import call_reading
 from .protocol import (
     ERROR, PROVED, REFUTED, UNKNOWN,
     BackendUnavailable, Verdict, get_backend, plan_options, run_backend,
@@ -244,19 +251,38 @@ def _worker_decide(payload: dict) -> dict:
     ``payload`` carries only JSON-safe, picklable data: the formula and
     premises travel as :mod:`unicode_logic_kit.fol.serialize` envelopes rather
     than raw ``Node`` objects, so this worker does not depend on ``Node``'s
-    own pickle-ability. Deserialises, decides through
+    own pickle-ability. Both the problem and the answer are pickled HERE and in
+    :func:`_run_parallel`, not by the executor: pickling recurses over a nested
+    value, and the executor does it on a thread that has no room for a deep one.
+    Deserialises, decides through
     :func:`~unicode_logic_kit.atp.protocol.run_backend` (the SAME
     availability/error contract as any other caller), and returns a plain
-    ``{"backend", "verdict"}`` dict — itself picklable back to the parent.
+    ``{"backend", "verdict"}`` dict, the verdict as the pickle of its own dict.
     """
-    formula = _fol_deserialize(payload["formula"])
-    premises = [_fol_deserialize(p) for p in payload["premises"]]
+    def work() -> bytes:
+        formula_env, premise_envs = pickle.loads(payload["problem"])
+        formula = _fol_deserialize(formula_env)
+        premises = [_fol_deserialize(p) for p in premise_envs]
+        extra = dict(payload["options"])
+        if name == "isabelle":
+            extra["logic"] = payload["logic"]
+        return _pickled(run_backend(name, formula, premises, timeout=payload["timeout"], **extra))
+
+    from ..api import _call_deep
+
     name = payload["backend"]
-    extra = dict(payload["options"])
-    if name == "isabelle":
-        extra["logic"] = payload["logic"]
-    verdict = run_backend(name, formula, premises, timeout=payload["timeout"], **extra)
-    return {"backend": name, "verdict": verdict.to_dict()}
+    return {"backend": name, "verdict": _call_deep(payload["depth"], work)}
+
+
+def _pickled(verdict: Verdict) -> bytes:
+    """``verdict`` for the way back. A witness nested too deeply to travel is left out and said
+    to be: the answer stands without it."""
+    try:
+        return pickle.dumps(verdict.to_dict())
+    except RecursionError:
+        note = "the proof or countermodel is nested too deeply to be handed back"
+        detail = f"{verdict.detail}; {note}" if verdict.detail else note
+        return pickle.dumps(replace(verdict, proof=None, countermodel=None, detail=detail).to_dict())
 
 
 def _as_plain_data(value):
@@ -288,8 +314,15 @@ def _run_parallel(formula: Node, premises: Sequence[Node], backends: Sequence[st
     cannot be interrupted from here (see module docstring), so the orphaned
     worker process just finishes on its own and exits.
     """
-    formula_env = _fol_serialize(formula)
-    premise_envs = [_fol_serialize(p) for p in premises]
+    from ..api import _deep_detail, _nesting_depth
+
+    depth = _nesting_depth(formula, *premises)
+    try:
+        problem = call_reading([formula, *premises], lambda: pickle.dumps(
+            (_fol_serialize(formula), [_fol_serialize(p) for p in premises])))
+    except RecursionError:
+        return Verdict(UNKNOWN, "portfolio", logic=logic, reason="bound_hit",
+                       detail=_deep_detail(depth, "the writer of the worker processes' problem"))
 
     agreeing: Dict[str, List[Verdict]] = {}
     verdicts: List[Verdict] = []
@@ -305,8 +338,8 @@ def _run_parallel(formula: Node, premises: Sequence[Node], backends: Sequence[st
                 continue
             payload = {
                 "backend": name,
-                "formula": formula_env,
-                "premises": premise_envs,
+                "problem": problem,
+                "depth": depth,
                 "logic": logic,
                 "timeout": timeout,
                 "options": {key: _as_plain_data(value) for key, value in plan[name][0].items()},
@@ -327,7 +360,7 @@ def _run_parallel(formula: Node, premises: Sequence[Node], backends: Sequence[st
                 verdict = _crash_verdict(name, logic, exc)
             else:
                 try:
-                    verdict = _verdict_from_dict(result["verdict"])
+                    verdict = _verdict_from_dict(pickle.loads(result["verdict"]))
                 except Exception as exc:
                     verdict = _crash_verdict(name, logic, exc)
             verdicts.append(verdict)
@@ -415,7 +448,8 @@ def portfolio_prove(formula: Node, premises: Sequence[Node] = (), *,
         answer.
 
     Raises:
-        ValueError: ``backends`` is empty, ``require_agreement < 1``, a
+        ValueError: ``backends`` is empty or names a backend twice (agreement is
+            counted over distinct backends), ``require_agreement < 1``, a
             backend name is unregistered, a named backend does not
             support ``logic``, an option is read by no member, a Sentence is
             in a logic other than classical first-order logic, ``signature``
