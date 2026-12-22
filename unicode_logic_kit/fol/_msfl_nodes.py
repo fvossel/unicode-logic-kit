@@ -1189,6 +1189,11 @@ _NO_FORMULA_FIELDS = frozenset({"variable", "param", "agent", "group", "nominal"
 
 
 def _name_worlds(node: Node) -> Node:
+    """:func:`_name_world_children` for ``node`` and everything under it."""
+    return _name_world_children(node).map_children(_name_worlds)
+
+
+def _name_world_children(node: Node) -> Node:
     """Read a variable or constant that stands where a formula has to as the nominal of its name.
 
     ``λi. ◇i`` binds the nominal ``i``. Its argument is parsed as a term, because the text does not
@@ -1201,7 +1206,7 @@ def _name_worlds(node: Node) -> Node:
             child = getattr(node, field.name)
             if field.name not in _NO_FORMULA_FIELDS and isinstance(child, (Variable, Constant)):
                 node = replace(node, **{field.name: Nominal(child.name)})
-    return node.map_children(_name_worlds)
+    return node
 
 
 def substitute(term: Node, target, replacement: Node) -> Node:
@@ -1250,7 +1255,10 @@ def _beta_reduce(node: Node, steps: list) -> Node:
     # Structural (an Application without a redex at its head, Lambda, Quantifier,
     # SortedQuantifier, Atom, Function, Not, and the binary connectives): reduce inside
     # every child. Bound-variable fields are leaves, so they pass through unchanged.
-    return node.map_children(lambda c: _beta_reduce(c, steps))
+    before = steps[0]
+    reduced = node.map_children(lambda c: _beta_reduce(c, steps))
+    # A child that was a redex may have become a bare name: ``□((λi. i)(j))`` is ``□j``.
+    return reduced if steps[0] == before else _name_world_children(reduced)
 
 
 def beta_reduce(node: Node) -> Node:

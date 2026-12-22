@@ -317,7 +317,7 @@ def load_logicbench(path: Union[str, Path], *, split: str,
 
 def _sizes_not_searched(formulas, max_size: int, max_candidates: int) -> List[int]:
     """The domain sizes up to ``max_size`` that
-    :func:`~unicode_logic_kit.semantics.nonmonotonic.minimal_models` leaves out for ``formulas``
+    :func:`~unicode_logic_kit.semantics.nonmonotonic.minimal_models` refuses for ``formulas``
     (premises and goal), because they have more than ``max_candidates`` interpretations."""
     from ...fol._free_parameters import parameterize
     from ...semantics.modelfinder import _candidate_count, _Signature
@@ -460,24 +460,32 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
 
     logic_type = example.meta.get("logic_type")
     if logic_type == NM_LOGIC_TYPE:
-        found = minimal_models(premises, circumscribed, max_size=max_size,
+        # The search refuses a size above the cap. The number of interpretations grows with the
+        # size, so the sizes below the first such one are searched and the others are named.
+        skipped = _sizes_not_searched([*premises, hypothesis], max_size, max_candidates)
+        searched = skipped[0] - 1 if skipped else max_size
+        if not searched:
+            raise ValueError(
+                f"logicbench: example {example.id}: no domain size was searched: even one element "
+                f"has more than max_candidates={max_candidates} interpretations. Raise "
+                "max_candidates or shorten the translation.")
+        found = minimal_models(premises, circumscribed, max_size=searched,
                                max_candidates=max_candidates,
                                extra_signature=[hypothesis])
         if not found:
             raise ValueError(
                 f"logicbench: example {example.id}: "
                 "semantics.nonmonotonic found NO minimal model of the "
-                f"translated premises within max_size={max_size} — this "
+                f"translated premises within max_size={searched} — this "
                 "route refuses rather than trust minimal_entails's vacuous "
                 "'True' for an empty model set (which could mean the "
                 "premises are unsatisfiable, or just that the bound is too "
                 "small to tell). Widen max_size, or check the translation.")
         entailed = minimal_entails(premises, hypothesis, circumscribed,
-                                   max_size=max_size,
+                                   max_size=searched,
                                    max_candidates=max_candidates)
         # A "no" is shown by one minimal model. A "yes" speaks of all of them up to max_size, so
         # it needs every size to have been searched.
-        skipped = _sizes_not_searched([*premises, hypothesis], max_size, max_candidates)
         if entailed and skipped:
             raise ValueError(
                 f"logicbench: example {example.id}: the hypothesis holds in every minimal model "

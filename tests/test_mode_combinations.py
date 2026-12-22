@@ -205,13 +205,14 @@ def test_the_arity_of_a_bound_predicate_is_read_under_the_modal_operators():
 
 
 def test_second_order_modal_infers_the_arity_per_binder():
-    """Two binders of one name are two variables, as at second order. The third-order
-    modes read names over the whole formula and refuse the same text."""
+    """Two binders of one name are two variables, at second order and at third. A free name is
+    one symbol of the whole formula, and the third-order modes give it one arity."""
     text = "(∀P □P(a)) ∧ (∃P ◇P(a, b))"
-    node = MSFLParser(second_order=True, modal=True).parse(text)
-    assert node.left.arity == 1 and node.right.arity == 2
+    for mode in ("second_order", "third_order"):
+        node = MSFLParser(**{mode: True}, modal=True).parse(text)
+        assert node.left.arity == 1 and node.right.arity == 2
     with pytest.raises(ConflictingArityError):
-        MSFLParser(third_order=True, modal=True).parse(text)
+        MSFLParser(third_order=True, modal=True).parse("□P(a) ∧ ◇P(a, b)")
 
 
 def test_a_bound_predicate_at_two_arities_is_refused():

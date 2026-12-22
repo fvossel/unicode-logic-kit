@@ -19,6 +19,9 @@ node is freshly built.  ``eliminate_lambdas`` produces a node ready for
 
 from dataclasses import fields, is_dataclass
 
+from . import _hybrid_nodes, _modal_nodes
+from ._hybrid_nodes import Nominal
+from ._msfl_nodes import _name_world_children
 from .nodes import (
     Node,
     Variable, Constant, Number, Function,
@@ -139,12 +142,21 @@ def _collapse(node: Node, formula_expected: bool = False) -> Node:
         collapsed = node
     if formula_expected and isinstance(collapsed, _TERM_NODES):
         raise ValueError(
-            f"eliminate_lambdas: the {type(collapsed).__name__} "
-            f"{collapsed.to_unicode_str()!r} denotes an individual, and it stands where a "
+            _individual_as_formula(type(collapsed).__name__, collapsed.to_unicode_str()))
+    return collapsed
+
+
+def _individual_as_formula(kind: str, text: str) -> str:
+    return (f"eliminate_lambdas: the {kind} {text!r} denotes an individual, and it stands where a "
             "formula is expected: the lambda term applies or conjoins an individual as if it "
             "were a predicate or a proposition (a predicate name is upper-case: Human, not "
             "human)")
-    return collapsed
+
+
+def _is_modal(node: Node) -> bool:
+    """Whether ``node`` has an operator of the modal or hybrid languages."""
+    return any(type(n).__module__ in (_modal_nodes.__name__, _hybrid_nodes.__name__)
+               for n in node.walk())
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +182,12 @@ def eliminate_lambdas(node: Node) -> Node:
         A lambda-free Node; the input is never mutated.
     """
     normalized = beta_eta_normalize(node)   # may raise ReductionLimitError
+    if not _is_modal(node):
+        # beta-reduction reads a bare name in the place of a formula as a nominal. That is a
+        # formula of hybrid logic only: outside the modal languages it is an individual.
+        named = next((n for n in normalized.walk() if isinstance(n, Nominal)), None)
+        if named is not None:
+            raise ValueError(_individual_as_formula("name", named.name))
     collapsed = _collapse(normalized)
     leftover = _find_leftover(collapsed)
     if leftover is not None:
@@ -213,7 +231,7 @@ def beta_reduce_step(node: Node) -> tuple:
         return child
 
     rebuilt = node.map_children(visit)      # the children from left to right
-    return (rebuilt, True) if done else (node, False)
+    return (_name_world_children(rebuilt), True) if done else (node, False)
 
 
 # ---------------------------------------------------------------------------

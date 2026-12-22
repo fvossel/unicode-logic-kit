@@ -235,8 +235,9 @@ def dependence_to_eso(sentence: Node) -> Node:
     result is just the classically-translated formula, unwrapped). The result
     is meant for :func:`unicode_logic_kit.semantics.secondorder.satisfies_so` /
     :func:`holds`, or for :func:`unicode_logic_kit.hol.secondorder.to_isabelle_so`
-    / :func:`to_thf_so`; it contains an ``=`` only where ``sentence`` does, so the
-    way an exporter writes ``=`` touches no sentence without one. See the module
+    / :func:`to_thf_so`; it contains an ``=`` only where ``sentence`` does. Those two
+    write ``=`` as an uninterpreted relation unless they are asked for identity, so
+    export a sentence with one by ``native_equality=True``. See the module
     docstring for the exact supported grammar and the faithfulness argument.
 
     Raises:

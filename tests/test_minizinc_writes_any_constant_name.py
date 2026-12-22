@@ -150,9 +150,10 @@ def test_an_underscore_of_a_name_that_is_written_in_the_escaped_form_is_escaped_
     assert mb._mzn_const_name("a_a_b") == "k_a_a_b"
     # A code point above U+FFFF has more hexadecimal digits: U+1F600 is ``_1f600_``. (A name that
     # holds no ASCII character outside letters, digits and underscore is plain even when it holds
-    # non-ASCII letters: the folding turns U+1F600 into ``u1f600``, so ``a`` followed by it is
-    # ``k_au1f600``; the escaped form writes the original character.)
-    assert mb._mzn_const_name("a\U0001F600") == "k_au1f600"
+    # non-ASCII letters: the folding writes a code point above U+FFFF with eight digits, U+1F600
+    # as ``u0001f600``, so ``a`` followed by it is ``k_au0001f600``; the escaped form writes the
+    # original character.)
+    assert mb._mzn_const_name("a\U0001F600") == "k_au0001f600"
     assert mb._mzn_const_name("a b\U0001F600") == "kx_a_20_b_1f600_"
     assert mb._mzn_const_name("θ b") == "kx__3b8__20_b"
     # The empty name keeps the identifier it always had; ``k_`` is a legal identifier.

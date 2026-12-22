@@ -1502,15 +1502,25 @@ BARCAN, CONVERSE_BARCAN = _barcan_pair()
 # does not run it. Covers the alethic □/◇ fragment.
 
 _THF_DEFS = """\
+thf(mnot_decl, type, ( mnot : ( ( mu > $o ) > mu > $o ) )).
 thf(mnot, definition, ( mnot = ( ^ [Phi: mu>$o, W: mu] : ~ ( Phi @ W ) ) )).
+thf(mand_decl, type, ( mand : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mand, definition, ( mand = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) & ( Psi @ W ) ) ) )).
+thf(mor_decl, type, ( mor : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mor, definition, ( mor = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) | ( Psi @ W ) ) ) )).
+thf(mimplies_decl, type, ( mimplies : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mimplies, definition, ( mimplies = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) => ( Psi @ W ) ) ) )).
+thf(mequiv_decl, type, ( mequiv : ( ( mu > $o ) > ( mu > $o ) > mu > $o ) )).
 thf(mequiv, definition, ( mequiv = ( ^ [Phi: mu>$o, Psi: mu>$o, W: mu] : ( ( Phi @ W ) <=> ( Psi @ W ) ) ) )).
+thf(mbox_decl, type, ( mbox : ( ( mu > $o ) > mu > $o ) )).
 thf(mbox, definition, ( mbox = ( ^ [Phi: mu>$o, W: mu] : ! [V: mu] : ( ( r @ W @ V ) => ( Phi @ V ) ) ) )).
+thf(mdia_decl, type, ( mdia : ( ( mu > $o ) > mu > $o ) )).
 thf(mdia, definition, ( mdia = ( ^ [Phi: mu>$o, W: mu] : ? [V: mu] : ( ( r @ W @ V ) & ( Phi @ V ) ) ) )).
+thf(mforall_decl, type, ( mforall : ( ( $i > mu > $o ) > mu > $o ) )).
 thf(mforall, definition, ( mforall = ( ^ [Phi: $i>(mu>$o), W: mu] : ! [X: $i] : ( ( existsAt @ X @ W ) => ( Phi @ X @ W ) ) ) )).
+thf(mexists_decl, type, ( mexists : ( ( $i > mu > $o ) > mu > $o ) )).
 thf(mexists, definition, ( mexists = ( ^ [Phi: $i>(mu>$o), W: mu] : ? [X: $i] : ( ( existsAt @ X @ W ) & ( Phi @ X @ W ) ) ) )).
+thf(mvalid_decl, type, ( mvalid : ( ( mu > $o ) > $o ) )).
 thf(mvalid, definition, ( mvalid = ( ^ [Phi: mu>$o] : ! [W: mu] : ( Phi @ W ) ) )).\
 """
 
@@ -1858,14 +1868,11 @@ def to_isabelle_modal(formula: Node, mode: str = "constant", frame: str = "K") -
     (epistemic/doxastic/deontic/temporal coverage, the proof ``tactic``,
     ``temporal_closure``).
 
-    A variable that is free in ``formula`` stays a free variable of the lemma, which then
-    holds for EVERY individual of the type ``i``. Under ``constant`` / ``possibilist`` that
-    is the parameter reading of :func:`qml_is_valid` (one formula, no premise). Under a
-    varying regime it is stronger than that reading, which asks the individual to exist
-    at the world of evaluation only: a proof of the lemma proves the parameter instance,
-    and a counterexample to the lemma in which the individual does not exist at the world
-    of evaluation does not refute it. Use :func:`qml_is_valid` for the verdict under such
-    a regime.
+    A variable that is free in ``formula`` stays a free variable of the lemma, of the type
+    ``e``: one individual that the lemma says nothing else about, which is the parameter
+    reading of :func:`qml_is_valid`. Under a varying, increasing, cumulative or decreasing
+    regime the lemma assumes that it exists at the world of evaluation (``existsAt z``), as
+    that reading does.
     """
     from ..hol.isabelle_modal import to_isabelle_modal as _real
     return _real(formula, mode=mode, frame=frame)
