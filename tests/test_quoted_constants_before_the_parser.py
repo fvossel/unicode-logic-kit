@@ -88,7 +88,7 @@ class TestTheLatexReaderRefusesAQuote:
     @pytest.mark.parametrize("text, what_the_substitutions_make_of_it", [
         ("P('John  Doe')", "P('John Doe')"),       # two spaces collapse to one
         ("P('a\\_b')", "P('a_b')"),                 # \_ becomes _
-        ("P('f{x}')", "P('fx')"),                   # braces are stripped
+        ("P('f{x}')", "P('f x')"),                  # braces between two names are a space
     ])
     def test_control_without_the_refusal_the_name_would_change(
             self, monkeypatch, text, what_the_substitutions_make_of_it):
