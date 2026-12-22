@@ -270,9 +270,10 @@ def test_the_exclusion_list_tracks_the_fixtures_own_honesty_flag():
 def test_our_drs_route_is_z3_equivalent_to_apes_own_tptp(row):
     mapping = map_ace_drs(parse_ape_drs(row["drs"]))
     ours = drs_to_fol(mapping.drs)
-    theirs = conjoin([align_ape_tptp_formula(tf.formula)
-                      for tf in parse_tptp(_repair_ape_tptp(row["tptp"])[0])])
-    result = equivalent(ours, theirs)
+    theirs = align_ape_tptp_formula(conjoin(
+        [tf.formula for tf in parse_tptp(_repair_ape_tptp(row["tptp"])[0])]))
+    # the solver on the symbols as they are: the default would first rename ours to fit theirs
+    result = equivalent(ours, theirs, method="solver")
     assert result.equivalent, (
         f"{row['tag']}: {ours.to_unicode_str()}  vs  "
         f"{theirs.to_unicode_str()}")

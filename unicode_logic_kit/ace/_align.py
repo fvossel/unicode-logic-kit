@@ -19,7 +19,9 @@ names::
 
 This module rewrites the APE side into the mapping side, atom by atom, with
 the SAME name rules the mapping uses (imported from it, not re-implemented),
-so the differential compares semantics rather than spelling. It is private
+so the differential compares semantics rather than spelling. The rules look at
+all symbols of a text at once (a word used as noun and as adjective is two
+predicates), so the formula to align is the whole text's, ``conjoin``-ed first. It is private
 test machinery in package form: the rewrite rules are themselves a claim
 about the correspondence, and the differential is what checks that claim —
 a wrong rule here makes sentences INequivalent and the test loud, never the
@@ -28,13 +30,16 @@ other way around. Anything outside the measured inventory raises.
 
 from __future__ import annotations
 
-from typing import List
+from typing import Dict, List, Optional
 
+from ..fol._truth_constants import is_truth_constant
 from ..fol.nodes import (
     And, Atom, Constant, Function, Implies, Node, Not, Number, Or, Quantifier,
     Variable,
 )
-from .mapping import _degree_name, _kit_predicate, _named_constant
+from .mapping import (
+    _named_constant, _number_constant, _predicate_names, _string_constant, _Symbol,
+)
 
 __all__ = ["align_ape_tptp_formula", "conjoin"]
 
@@ -50,23 +55,20 @@ def conjoin(formulas: List[Node]) -> Node:
 
 
 def align_ape_tptp_formula(formula: Node) -> Node:
-    """Rewrite one parsed APE-TPTP formula into the mapping vocabulary."""
-    return _align(formula)
+    """Rewrite the parsed APE-TPTP formula of a whole text into the mapping vocabulary."""
+    symbols = {_symbol_of_atom(n) for n in formula.walk() if isinstance(n, Atom)}
+    return _align(formula, _predicate_names(symbols - {None}))
 
 
-def _align(node: Node) -> Node:
+def _align(node: Node, names: Dict[_Symbol, str]) -> Node:
     if isinstance(node, Quantifier):
-        return Quantifier(node.type, node.variable, _align(node.formula))
-    if isinstance(node, And):
-        return And(_align(node.left), _align(node.right))
-    if isinstance(node, Or):
-        return Or(_align(node.left), _align(node.right))
-    if isinstance(node, Implies):
-        return Implies(_align(node.left), _align(node.right))
+        return Quantifier(node.type, node.variable, _align(node.formula, names))
+    if isinstance(node, (And, Or, Implies)):
+        return type(node)(_align(node.left, names), _align(node.right, names))
     if isinstance(node, Not):
-        return Not(_align(node.formula))
+        return Not(_align(node.formula, names))
     if isinstance(node, Atom):
-        return _align_atom(node)
+        return _align_atom(node, names)
     raise NotImplementedError(
         f"APE TPTP alignment: {type(node).__name__} is not in the measured "
         "inventory of APE outputs")
@@ -80,37 +82,43 @@ def _atom_name(term: Node, what: str) -> str:
         f"{type(term).__name__}")
 
 
-def _align_atom(atom: Atom) -> Atom:
+#: APE's reified predicates: the part of speech of the word at position 1, and the position of
+#: the degree. The remaining arguments are the kit atom's.
+_REIFIED = {
+    "Predicate1": ("verb", None), "Predicate2": ("verb", None), "Predicate3": ("verb", None),
+    "Property1": ("adjective", 2), "Property2": ("adjective", 2),
+    "Relation": ("relation", None), "Modifier_adv": ("adverb", 2),
+    "Modifier_pp": ("preposition", None),
+}
+
+
+def _symbol_of_atom(atom: Atom) -> Optional[_Symbol]:
+    """The word of ``atom`` as the mapping counts symbols, or None for an equality or ``$true``."""
     p, args = atom.predicate, atom.args
-    if p in ("Predicate1", "Predicate2", "Predicate3") and len(args) >= 3:
-        verb = _atom_name(args[1], "verb")
-        participants = tuple(_align_term(a) for a in (args[0],) + args[2:])
-        return Atom(_kit_predicate(verb), participants)
-    if p in ("Property1", "Property2") and len(args) >= 3:
-        adjective = _atom_name(args[1], "adjective")
-        degree = _atom_name(args[2], "degree")
-        rest = tuple(_align_term(a) for a in (args[0],) + args[3:])
-        return Atom(_degree_name(adjective, degree), rest)
-    if p == "Relation" and len(args) == 3:
-        middle = _atom_name(args[1], "relation kind")
-        if middle != "of":
+    if p in _REIFIED and len(args) >= 3:
+        part, degree_at = _REIFIED[p]
+        word = _atom_name(args[1], part)
+        if part == "relation" and word != "of":
             raise NotImplementedError(
-                f"APE TPTP alignment: relation kind {middle!r} not measured")
-        return Atom("Of", (_align_term(args[0]), _align_term(args[2])))
-    if p == "Modifier_adv" and len(args) == 3:
-        adverb = _atom_name(args[1], "adverb")
-        degree = _atom_name(args[2], "degree")
-        return Atom(_degree_name(adverb, degree), (_align_term(args[0]),))
-    if p == "Modifier_pp" and len(args) == 3:
-        preposition = _atom_name(args[1], "preposition")
-        return Atom(_kit_predicate(preposition),
-                    (_align_term(args[0]), _align_term(args[2])))
+                f"APE TPTP alignment: relation kind {word!r} not measured")
+        return part, word, "pos" if degree_at is None else _atom_name(args[degree_at], "degree")
     if p == "Object" and len(args) == 6:
-        noun = _atom_name(args[1], "noun")
-        return Atom(_kit_predicate(noun), (_align_term(args[0]),))
-    # Everything else — the prettified unary nouns (Man, Dog), equality —
-    # already speaks the mapping vocabulary up to its TERMS.
-    return Atom(p, tuple(_align_term(a) for a in args))
+        return "noun", _atom_name(args[1], "noun"), "pos"
+    if p == "=" or is_truth_constant(atom):
+        return None
+    # a prettified unary noun (Man, Dog)
+    return "noun", p[0].lower() + p[1:], "pos"
+
+
+def _align_atom(atom: Atom, names: Dict[_Symbol, str]) -> Atom:
+    symbol, args = _symbol_of_atom(atom), atom.args
+    if atom.predicate in _REIFIED and len(args) >= 3:
+        degree_at = _REIFIED[atom.predicate][1]
+        args = tuple(a for i, a in enumerate(args) if i not in (1, degree_at))
+    elif atom.predicate == "Object" and len(args) == 6:
+        args = args[:1]
+    return Atom(atom.predicate if symbol is None else names[symbol],
+                tuple(_align_term(a) for a in args))
 
 
 def _align_term(term: Node) -> Node:
@@ -119,17 +127,11 @@ def _align_term(term: Node) -> Node:
     if isinstance(term, Constant):
         return Constant(_named_constant(term.name))
     if isinstance(term, Number):
-        value = term.value
-        if isinstance(value, int) or value == int(value):
-            text = str(int(value)) if value >= 0 else "m" + str(-int(value))
-        else:
-            text = ("m" if value < 0 else "") + str(abs(value)).replace(".", "p")
-        return Constant("c_" + text)
+        return Constant(_number_constant(term.value))
     if isinstance(term, Function) and term.name == "string" and len(term.args) == 1:
         inner = term.args[0]
         if isinstance(inner, Constant):
-            cleaned = "".join(ch for ch in inner.name if ch.isalnum())
-            return Constant("c_" + (cleaned if cleaned else "str"))
+            return Constant(_string_constant(inner.name))
     raise NotImplementedError(
         f"APE TPTP alignment: term {type(term).__name__} is not in the "
         "measured inventory")

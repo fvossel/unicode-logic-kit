@@ -46,6 +46,10 @@ Questions come out as :class:`unicode_logic_kit.ace.AceFormula` with a ``kind``:
   shares referents across both parts, and splitting them would either break
   the binding or quantify the premises into the question — split the TEXT.
 
+Numbers are numerals here in every position: "X is 40." is ``x1 = 40`` like
+"X = 40.", so the arithmetic of a text is one theory. (The DRS route writes the
+constant ``c_40``, because a DRS condition has no place for a numeral.)
+
 Commands (``command``) and negation as failure (``~``) still raise
 :class:`~unicode_logic_kit.ace.mapping.AceUnsupportedError`: the kit has no
 imperative semantics, and ``~`` is not classical negation — those verdicts
@@ -59,6 +63,8 @@ from typing import List, Optional, Tuple
 
 from ..drt.export import _CARD_TO_COUNT
 from ..drt.nodes import is_referent
+from ..fol._msfl_nodes import free_variables
+from ..fol._truth_constants import TRUE
 from ..fol.nodes import (
     And, Atom, Box, Constant, Count, Diamond, Function, Implies, Node, Not,
     Number, Obligatory, Or, Permitted, Quantifier, Variable,
@@ -66,11 +72,11 @@ from ..fol.nodes import (
 from .drs_reader import (
     AceAtom, AceCommand, AceCondition, AceCondList, AceDrs, AceExpr, AceImpl,
     AceInt, AceModal, AceNaf, AceNamed, AceNeg, AceOr, AceQuestion, AceReal,
-    AceVar, parse_ape_drs,
+    AceVar, hoist_shared_referents, parse_ape_drs, variables_of,
 )
 from .mapping import (
-    AceUnsupportedError, ConditionReport, _ACE_OPS, _be_events_to_drop,
-    _map_atom, _Renamer, _shell_render, _Unsupported,
+    AceUnsupportedError, ConditionReport, _ACE_OPS, _map_atom, _object_refusal,
+    _Renamer, _shell_render, _symbol_of, _Unsupported,
 )
 from .runner import AceParseError, run_ape
 
@@ -112,11 +118,13 @@ class _Stop(Exception):
 class _Translator:
     def __init__(self, root: AceDrs):
         self.renamer = _Renamer(root)
-        self.dropped = _be_events_to_drop(root)
+        self.dropped = self.renamer.dropped
         self.modalities: List[str] = []
 
     # -- pieces ------------------------------------------------------------
     def term(self, name: str) -> Node:
+        if name in self.renamer.numbers:
+            return Number(self.renamer.numbers[name])
         return Variable(name) if is_referent(name) else Constant(name)
 
     def atom(self, cond: AceAtom) -> Node:
@@ -127,6 +135,8 @@ class _Translator:
             raise _Stop(cond.render(), mapped.reason, mapped.milestone,
                         cond.sentence, cond.token)
         kind = mapped[0]
+        if kind == "none":
+            return TRUE
         if kind == "eq":
             return Atom("=", (self.term(mapped[1]), self.term(mapped[2])))
         if kind == "pred":
@@ -197,6 +207,8 @@ class _Translator:
         if not nodes:
             raise _Stop(box.render(), "an empty box (no conditions) is not "
                         "in the measured corpus", "")
+        # an indefinite pronoun says nothing beside another condition, and ⊤ alone
+        nodes = [n for n in nodes if n != TRUE] or [TRUE]
         result = nodes[0]
         for node in nodes[1:]:
             result = And(result, node)
@@ -239,15 +251,17 @@ class _Translator:
         the list's other conditions form the matrix; enclosing referents
         used ONLY inside the list (the scope's events) are ∃-bound INSIDE
         the matrix. A referent shared between the list and the rest of the
-        box would make the rebinding change meaning — refused, unmeasured.
+        box, another list included, would make the rebinding change meaning
+        — refused, unmeasured.
         """
-        outside_vars: set = set()
-        for cond in box.conditions:
-            if not isinstance(cond, AceCondList):
-                outside_vars |= _vars_of(cond)
+        declared_here = {r.name for r in box.referents}
         list_only: set = set()
         pieces: List[Node] = []
         for group in lists:
+            outside_vars: set = set()
+            for cond in box.conditions:
+                if cond is not group:
+                    outside_vars |= variables_of(cond)
             counted = [c for c in group.conditions
                        if isinstance(c, AceAtom) and c.functor == "object"
                        and len(c.args) == 6 and c.args[4] in _ACE_OPS
@@ -257,8 +271,16 @@ class _Translator:
                             "list condition — the measured corpus has "
                             "exactly one", "")
             obj = counted[0]
-            ref, noun, _cls, _unit, op, count = obj.args
-            if not isinstance(ref, AceVar) or ref.name in outside_vars:
+            refusal = _object_refusal(obj)
+            if refusal is not None:
+                raise _Stop(obj.render(), refusal.reason, refusal.milestone,
+                            obj.sentence, obj.token)
+            symbol = _symbol_of(obj)
+            if symbol is None:
+                raise _Stop(obj.render(), "a counted object without a noun is "
+                            "not in the measured corpus", "")
+            ref, _noun, _cls, _unit, op, count = obj.args
+            if ref.name in outside_vars or ref.name not in declared_here:
                 raise _Stop(obj.render(),
                             "the counted referent is shared with conditions "
                             "outside the list — rebinding it would change "
@@ -266,8 +288,9 @@ class _Translator:
             rest = [c for c in group.conditions if c is not obj]
             inner_vars = set()
             for c in rest:
-                inner_vars |= _vars_of(c)
-            inner_vars.discard(ref.name)
+                inner_vars |= variables_of(c)
+            # what an outer box declares stays bound there
+            inner_vars &= declared_here - {ref.name}
             shared = inner_vars & outside_vars
             if shared:
                 raise _Stop("[…]",
@@ -275,17 +298,14 @@ class _Translator:
                             "AND outside the list condition — not in the "
                             "measured corpus", "")
             count_var = self.renamer.referent(ref)
-            matrix_parts = [Atom(_kit_pred(noun), (Variable(count_var),))]
+            matrix_parts = [Atom(self.renamer.predicates[symbol], (Variable(count_var),))]
             matrix_parts += [self.condition(c) for c in rest]
             matrix: Node = matrix_parts[0]
             for part in matrix_parts[1:]:
                 matrix = And(matrix, part)
             for inner in sorted(inner_vars):
-                declared = [r for r in box.referents if r.name == inner]
-                if declared:
-                    matrix = Quantifier(
-                        "∃", Variable(self.renamer.referent(declared[0])),
-                        matrix)
+                matrix = Quantifier(
+                    "∃", Variable(self.renamer.referent(AceVar(inner))), matrix)
             count_op, shift = _CARD_TO_COUNT[_ACE_OPS[op]]
             pieces.append(Count(count_op, Number(count + shift),
                                 Variable(count_var), matrix))
@@ -369,41 +389,23 @@ class _Translator:
                           tuple(self.modalities))
 
 
-def _vars_of(cond) -> set:
-    """Every APE variable name occurring anywhere in a condition."""
-    names = set()
-    stack = [cond]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, AceAtom):
-            stack.extend(current.args)
-        elif isinstance(current, AceVar):
-            names.add(current.name)
-        elif isinstance(current, AceCondList):
-            stack.extend(current.conditions)
-        elif isinstance(current, AceDrs):
-            stack.extend(current.conditions)
-            stack.extend(current.referents)
-        elif isinstance(current, (AceNeg, AceNaf, AceModal, AceQuestion,
-                                  AceCommand)):
-            stack.append(current.drs)
-        elif isinstance(current, AceImpl):
-            stack.extend((current.antecedent, current.consequent))
-        elif isinstance(current, AceOr):
-            stack.extend((current.left, current.right))
-        elif isinstance(current, AceExpr):
-            stack.extend((current.left, current.right))
-    return names
-
-
-def _kit_pred(noun: str) -> str:
-    from .mapping import _kit_predicate
-    return _kit_predicate(noun)
+def _closed(result: AceFormula) -> AceFormula:
+    """``result``, whose only free variables are the ones a wh-question asks for."""
+    asked = {name for name, _word in result.query_variables}
+    loose = sorted({v.name for v in free_variables(result.formula)} - asked)
+    if loose:
+        raise _Stop("drs(…)", f"the referents {loose!r} are used where no box that "
+                    "declares them can bind them", "")
+    return result
 
 
 def ace_drs_to_formula(ace_drs: AceDrs) -> AceFormula:
     """APE's DRS → :class:`unicode_logic_kit.ace.AceFormula` — the pure function
-    behind :func:`ace_to_formula`, offline-testable on recorded DRS terms."""
+    behind :func:`ace_to_formula`, offline-testable on recorded DRS terms.
+
+    The formula of an assertion and of a yes/no question is closed, the one of a
+    wh-question open in its ``query_variables`` and in nothing else."""
+    ace_drs = hoist_shared_referents(ace_drs)
     translator = _Translator(ace_drs)
     questions = [c for c in ace_drs.conditions if isinstance(c, AceQuestion)]
     try:
@@ -414,15 +416,15 @@ def ace_drs_to_formula(ace_drs: AceDrs) -> AceFormula:
                             "a question mixed with assertions (or a second "
                             "question) in one text — the merged box shares "
                             "referents across the parts; split the text", "")
-            return translator.question(questions[0].drs)
-        formula = translator.box(ace_drs)
+            return _closed(translator.question(questions[0].drs))
+        return _closed(AceFormula(translator.box(ace_drs), "assertion", (),
+                                  tuple(translator.modalities)))
     except _Stop as stop:
         raise AceUnsupportedError(
             f"this route cannot carry the text — {stop.row.condition}: "
             f"{stop.row.reason}"
             + (f" [{stop.row.milestone}]" if stop.row.milestone else ""),
             (stop.row,)) from None
-    return AceFormula(formula, "assertion", (), tuple(translator.modalities))
 
 
 def ace_to_formula(text: str, *, ulex: Optional[str] = None,
@@ -430,9 +432,9 @@ def ace_to_formula(text: str, *, ulex: Optional[str] = None,
     """ACE text → one kit formula with modality, questions and all.
 
     The union of what this and :func:`~unicode_logic_kit.ace.mapping.ace_to_drs`
-    accept is deliberate: everything the DRS route carries, plus modal boxes
-    and top-level questions. What neither carries — commands, negation as
-    failure, real cardinalities, arithmetic — raises
+    accept is deliberate: everything the DRS route carries, plus modal boxes,
+    top-level questions, the counting quantifiers of ``exactly``/``at most``
+    and arithmetic. What neither carries — see the module docstring — raises
     :class:`~unicode_logic_kit.ace.mapping.AceUnsupportedError` here too, with
     the same reasons and milestones.
 
