@@ -760,7 +760,7 @@ except ParsingError as e:
 # → ParsingError: SYNTAX_ERROR: Incomplete formula - the input end
 ```
 
-The **no-mixing rule** — same-level connectives `∧ ∨ ⊕` cannot be combined without explicit parentheses — surfaces as a `NamingError`, because the offending connective is rejected by the lexer at the point where mixing would begin. The message carries a hint naming the rule:
+The **no-mixing rule** — same-level connectives `∧ ∨ ⊕ Ⓒ` cannot be combined without explicit parentheses — surfaces as a `NamingError`, because the offending connective is rejected by the lexer at the point where mixing would begin. The message carries a hint naming the rule:
 
 ```python
 from unicode_logic_kit import MSFLParser, NamingError
@@ -770,7 +770,7 @@ try:
     parser.parse("P(x) ∧ Q(x) ∨ R(x)")    # raises — ∧ and ∨ mixed without parens
 except NamingError as e:
     print(str(e))
-# → SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+# → SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 ```
 
 Parenthesising the mixed group resolves it; the resulting AST reflects the chosen grouping:

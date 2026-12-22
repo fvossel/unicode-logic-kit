@@ -1,9 +1,9 @@
 import weakref
 from copy import copy
-from typing import Optional
+from typing import FrozenSet, Optional, Tuple
 
 from lark import Lark, UnexpectedCharacters, UnexpectedToken, UnexpectedEOF
-from lark.exceptions import ParseError
+from lark.exceptions import LarkError, ParseError
 
 from ._identifiers import HUMAN_READABLE_PATTERNS
 
@@ -159,6 +159,22 @@ def lex_for_message(parser: Lark, text: str) -> list:
     return list(_LexerThread.from_text(lexer, text).lex(None))
 
 
+def _last_token(parser: Lark, prefix: str):
+    """The token in front of the failure, or ``None`` when ``prefix`` has none that can be named.
+
+    A message is built for a text that did not parse, and building it must not fail on that text. The
+    lexer here takes the first terminal by priority, while the Earley parser tries every terminal a
+    position admits, so Earley can have read a prefix this lexer refuses: it reads ``K_a_1`` as a
+    predicate, this lexer takes ``K_a`` and finds no terminal for ``_1``. Then there is no token to
+    blame, and the message names the character and its position only.
+    """
+    try:
+        tokens = lex_for_message(parser, prefix)
+    except LarkError:
+        return None
+    return tokens[-1] if tokens else None
+
+
 _SYMBOL_NAMES = {
     "↔": "biconditional",
     "→": "implication",
@@ -166,6 +182,7 @@ _SYMBOL_NAMES = {
     "∨": "disjunction",
     "⊕": "exclusive or",
     "⊗": "strong conjunction",
+    "Ⓒ": "contrast",
     "¬": "negation",
     "∀": "universal quantifier",
     "∃": "existential quantifier",
@@ -196,54 +213,38 @@ _NAMED_TOKENS = {
     "SORT": "sort annotation",
 }
 
-_MIXING_INFO = {
-    "fol":   (
-        {"∧", "∨", "⊕"},
-        "Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses",
-    ),
-    "msfol": (
-        {"∧", "∨"},
-        "Cannot mix conjunction (∧) and disjunction (∨) without parentheses",
-    ),
-    "msfl":  (
-        {"∧", "∨", "⊗", "⊕"},
-        "Cannot mix weak conjunction (∧), weak disjunction (∨), "
-        "strong conjunction (⊗), and strong disjunction (⊕) without parentheses",
-    ),
-    "fl": (
-        {"∧", "∨", "⊗", "⊕"},
-        "Cannot mix weak conjunction (∧), weak disjunction (∨), "
-        "strong conjunction (⊗), and strong disjunction (⊕) without parentheses",
-    ),
-    # Modal and second-order modes use the classical connectives at the same-level
-    # group (the modal/temporal/second-order operators bind tighter, like ¬).
-    "modal": (
-        {"∧", "∨", "⊕"},
-        "Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses",
-    ),
-    "so": (
-        {"∧", "∨", "⊕"},
-        "Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses",
-    ),
-    "dependence": (
-        {"∧", "∨"},
-        "Cannot mix conjunction (∧) and splitting disjunction (∨) without parentheses",
-    ),
-    "linear": (
-        {"⊗", "&", "⊕"},
-        "Cannot mix tensor (⊗), with (&), and plus (⊕) without parentheses",
-    ),
-    "lambek": (
-        {"•"},
-        "Parenthesise nested products (•) explicitly",
-    ),
+#: What the hint calls a connective, by its node class (a class that is not listed is called by the
+#: name of the class), and the one mode that reads a class in a sense of its own.
+_CONNECTIVE_NAMES = {
+    "And": "conjunction", "Or": "disjunction", "Xor": "exclusive or", "Contrast": "contrast",
+    "WeakConjunction": "weak conjunction", "WeakDisjunction": "weak disjunction",
+    "StrongConjunction": "strong conjunction", "StrongDisjunction": "strong disjunction",
+    "Tensor": "tensor", "With": "with", "OPlus": "plus", "Product": "product",
 }
-# Every fuzzy mode has the four connectives of "fl" at this level, whatever its
-# order, its modal family and its sorts.
-for _order in ("modal", "so", "somodal", "to", "tomodal"):
-    for _sorts in ("", "_sorted"):
-        _MIXING_INFO["fl" + _order + _sorts] = _MIXING_INFO["fl"]
-del _order, _sorts
+_TEAM_CONNECTIVE_NAMES = {"Or": "splitting disjunction"}
+
+
+def mixing_info(mode: str) -> Tuple[FrozenSet[str], str]:
+    """The connectives that parser mode ``mode`` keeps on one level, and the hint about mixing them.
+
+    Read from the parser registry: the same-level connectives are the operators the mode registers at
+    ``level2``, so a connective added to a mode is in the hint of that mode. ``mode`` is the short name
+    the parser reports (``"fol"``, ``"msfol"``, ``"modal"``, …).
+    """
+    from ._fol_nodes import OPERATORS, parser_ops_for_mode   # lazy: _fol_nodes imports this module
+    from .msflparser import _REGISTRY_MODE
+    ops = [op for op in parser_ops_for_mode(_REGISTRY_MODE.get(mode, "fol")) if op.level == "level2"]
+    names = {**_CONNECTIVE_NAMES, **(_TEAM_CONNECTIVE_NAMES if mode == "dependence" else {})}
+    glyphs, labels = [], []
+    for op in ops:
+        kind = op.node_class.__name__
+        glyphs.append(OPERATORS[kind].unicode)
+        labels.append(f"{names.get(kind, kind)} ({glyphs[-1]})")
+    if len(labels) == 1:
+        name, glyph = labels[0].rsplit(" ", 1)
+        return frozenset(glyphs), f"Parenthesise nested {name}s {glyph} explicitly"
+    listed = " and ".join(labels) if len(labels) == 2 else ", ".join(labels[:-1]) + f", and {labels[-1]}"
+    return frozenset(glyphs), f"Cannot mix {listed} without parentheses"
 
 
 def _build_pattern_index(parser: Lark) -> dict:
@@ -300,8 +301,7 @@ class NamingError(UnexpectedCharacters):
 
         pos = original_exception.pos_in_stream
         prefix = formula[:pos] if pos is not None and pos >= 0 else formula
-        tokens = lex_for_message(parser, prefix)
-        last_token = tokens[-1] if tokens else None
+        last_token = _last_token(parser, prefix)
 
         if last_token is None:
             message = (
@@ -317,7 +317,7 @@ class NamingError(UnexpectedCharacters):
     def _build_message(self, last_token, exc: UnexpectedCharacters) -> str:
         """Compose the final error message for a lexer-level failure."""
         display = _display_name(last_token.type, self._patterns)
-        mixing_symbols, mixing_hint = _MIXING_INFO.get(self._mode, _MIXING_INFO["fol"])
+        mixing_symbols, mixing_hint = mixing_info(self._mode)
         mixes = exc.char in mixing_symbols
 
         # A same-level connective is never a NAMING failure, even when the token
@@ -417,7 +417,7 @@ class ParsingError(ParseError):
                 f"SYNTAX_ERROR: Unexpected {display} '{token.value}'{where}. "
                 f"Expected: {expected_str}"
             )
-            mixing_symbols, mixing_hint = _MIXING_INFO.get(mode, _MIXING_INFO["fol"])
+            mixing_symbols, mixing_hint = mixing_info(mode)
             if str(token.value) in mixing_symbols:
                 message += f". Hint: {mixing_hint}"
 

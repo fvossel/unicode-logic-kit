@@ -259,7 +259,7 @@ def _ident_re():
 #: same-level connectives. Matching on the message text is the same small,
 #: documented heuristic ``unicode_logic_kit.mcp.server._SPEC_HINTS`` already
 #: uses to route a diagnosis; the hint itself is built in
-#: ``unicode_logic_kit.fol.naming._MIXING_INFO``.
+#: ``unicode_logic_kit.fol.naming.mixing_info``.
 _MIXING_MARKER = "cannot mix"
 
 

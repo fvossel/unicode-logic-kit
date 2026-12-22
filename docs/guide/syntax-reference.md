@@ -548,27 +548,27 @@ Parse errors are reported with human-readable messages rather than raw parser in
 ```python
 from unicode_logic_kit import MSFLParser  # these snippets intentionally raise
 
-# FOL mode — hint names ∧, ∨, and ⊕
+# FOL mode — hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser().parse("P(x) ∧ Q(x) ∨ R(x)")    # raises NamingError
 # SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'.
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
-# MSFOL mode — classical same-level group, hint names ∧, ∨, and ⊕
+# MSFOL mode — classical same-level group, hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser(many_sorted=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
 # MSFL / FL mode — hint names all four Łukasiewicz connectives
 MSFLParser(many_sorted=True, fuzzy=True).parse("P(x) ∧ Q(x) ⊗ R(x)")
 #   Hint: Cannot mix weak conjunction (∧), weak disjunction (∨),
 #         strong conjunction (⊗), and strong disjunction (⊕) without parentheses
 
-# Modal mode — classical same-level group, hint names ∧, ∨, and ⊕
+# Modal mode — classical same-level group, hint names ∧, ∨, ⊕, and Ⓒ
 MSFLParser(modal=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 
 # Second-order mode — same classical hint as FOL
 MSFLParser(second_order=True).parse("P(x) ∧ Q(x) ∨ R(x)")
-#   Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+#   Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 ```
 
 The modal and second-order modes share FOL's same-level group because their extra operators (modal/temporal prefixes, `∀P` / `∃P`) bind tighter, at the `¬` level, and so never participate in same-level mixing.

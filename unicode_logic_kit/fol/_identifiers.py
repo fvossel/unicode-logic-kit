@@ -1082,7 +1082,7 @@ def terminal_block(*, include_sort: bool) -> str:
 HUMAN_READABLE_PATTERNS = {
     "PREDICATE": (
         "an uppercase letter (in any script that has letter case) followed "
-        "by letters, digits, or combining marks"
+        "by letters, digits, underscores, or combining marks"
     ),
     "NAME": (
         "a lowercase or caseless letter, then letters/digits/underscores/"
@@ -1102,7 +1102,7 @@ HUMAN_READABLE_PATTERNS = {
         "digits"
     ),
     "SORT": (
-        "':' followed by an uppercase letter and then letters, digits, or "
-        "combining marks"
+        "':' followed by an uppercase letter and then letters, digits, "
+        "underscores, or combining marks"
     ),
 }
