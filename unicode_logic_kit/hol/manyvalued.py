@@ -76,7 +76,7 @@ from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
 from ..fol._symbol_names import dedupe
 from ._names import ISABELLE_RESERVED, NamePool, ascii_word, comment_text
-from ..semantics._modal_reject import reject_equality
+from ..semantics.manyvalued import refuse_interpreted_atoms
 from ..semantics.matrix import (
     TruthMatrix, Value, matrix_value, matrix_is_valid, matrix_entails,
     K3_MATRIX, LP_MATRIX,
@@ -102,23 +102,14 @@ def _check_system(system: str) -> str:
     return system
 
 
-#: Why an identity atom is refused (the parts of the refusal every propositional route gives,
-#: :func:`~unicode_logic_kit.semantics._modal_reject.reject_equality`).
-_EQUALITY_ROUTE = "the propositional many-valued embedding"
-_EQUALITY_ATOM_READING = ("an atom is a truth-value variable named by its text, and no term is "
-                          "interpreted")
-_EQUALITY_INSTEAD = ("Write a propositional letter for the identity, or decide identity on a "
-                     "classical route (unicode_logic_kit.api.prove).")
-
-
 def _check_propositional(formula: Node) -> None:
     """Reject any node outside the propositional {neg,and,or,xor,imp,iff} fragment.
 
     Recurses the *connective* structure only, treating an ``Atom`` as a leaf:
     an atom's term arguments (Variable/Constant/Number/Function -- e.g. the ``a``
     in ``P(a)``) are legitimate and are not inspected; an atom is just a key into
-    the valuation. An identity atom (``=`` / ``≠``) is refused by name: as a key ``a = a`` would
-    not be valid, and ``a ≠ b`` would have nothing to do with ``a = b``.
+    the valuation. An identity atom (``=`` / ``≠``) and a comparison of a cardinality are no such
+    keys, and are refused by name as the deciders refuse them.
 
     Shared by every export in this module (K3/LP and the generic matrix
     exporters alike): a quantified or modal/Lukasiewicz/sorted/lambda node has
@@ -126,8 +117,7 @@ def _check_propositional(formula: Node) -> None:
     finite truth table, so ``Quantifier`` is out of scope too.
     """
     if isinstance(formula, Atom):
-        reject_equality(formula, "many-valued HOL export", _EQUALITY_ROUTE,
-                        atom_reading=_EQUALITY_ATOM_READING, instead=_EQUALITY_INSTEAD)
+        refuse_interpreted_atoms([formula], "many-valued HOL export")
         return
     if isinstance(formula, Not):
         _check_propositional(formula.formula)

@@ -141,9 +141,9 @@ from ..fol._hybrid_nodes import Down
 # Re-use qml.py's THF helpers verbatim so the two exports stay byte-compatible on the
 # overlapping (alethic + object-quantifier + equality) fragment.
 from ..fol.qml import (
-    _FRAMES, _CONSTANT_MODES, _ACTUALIST_MODES,
-    _THF_FRAME, _THF_DOMAIN, _THF_PRED_ALIAS, _THF_RESERVED,
-    _thf_name, _thf_term, _thf_signature, _ThfNames, _EQUALITY_PREDICATES,
+    _CONSTANT_MODES, _ACTUALIST_MODES,
+    _THF_DOMAIN, _THF_PRED_ALIAS, _THF_RESERVED,
+    _thf_name, _thf_term, _thf_signature, _ThfNames, _EQUALITY_PREDICATES, thf_alethic_frame,
 )
 from ..fol._free_parameters import free_parameter_names
 from ..fol.frames import UnsupportedFrameCondition, parse_geach, resolve_frame
@@ -708,7 +708,8 @@ def thf_full_frame_axioms(frame: str = "K",
                           bridges: Optional[Sequence[str]] = None) -> List[str]:
     """Return the frame axioms the full export would emit (for inspection / testing).
 
-    ``frame`` constrains the alethic relation ``r`` (K/T/S4/S5/KD/KD45); ``systems`` is
+    ``frame`` constrains the alethic relation ``r`` (a system name such as K/T/S4/S5/KD/KD45, or a
+    Scott–Lemmon spec ``G(m,n,r,s)``); ``systems`` is
     an optional mapping that constrains the agent-indexed epistemic / doxastic /
     assertive / bouletic relations, e.g. ``{"epistemic": "S5", "doxastic": "KD45"}``.
     The deontic relation ``d`` is always serial; the temporal relation ``t`` is the
@@ -725,10 +726,8 @@ def thf_full_frame_axioms(frame: str = "K",
     systems are still rejected here, so a typo is caught in the inspection path too; the "family absent"
     refusal can only be made by the real emitter.
     """
-    if frame not in _FRAMES:
-        raise ValueError(f"to_thf_modal_full: unknown frame {frame!r}.")
+    axioms: List[str] = thf_alethic_frame(frame, "to_thf_modal_full")
     checked = checked_systems(systems, "to_thf_modal_full")
-    axioms: List[str] = [_THF_FRAME[c] for c in _FRAMES[frame]]
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:
         if fam in checked:
             axioms += _agent_frame_axioms(rel, resolve_frame(checked[fam]), tag)
@@ -811,8 +810,7 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
     First-order/higher-order modal logic is undecidable, so a ``Theorem`` verdict
     requires an external HOL ATP and is not guaranteed to terminate.
     """
-    if frame not in _FRAMES:
-        raise ValueError(f"to_thf_modal_full: unknown frame {frame!r}.")
+    frame_axioms = thf_alethic_frame(frame, "to_thf_modal_full")
     if mode not in _ACTUALIST_MODES and mode not in _CONSTANT_MODES:
         raise ValueError(
             f"to_thf_modal_full: unknown mode {mode!r} (use one of "
@@ -924,8 +922,7 @@ def to_thf_modal_full(formula: Node, mode: str = "constant", frame: str = "K",
             f"thf(sort_member{i}, axiom, ( ! [W: mu] : ( {sort} @ {const} @ W ) )).")
 
     # --- alethic frame axioms (frame) ---
-    for cond in _FRAMES[frame]:
-        lines.append(_THF_FRAME[cond])
+    lines += frame_axioms
 
     # --- agent-indexed epistemic/doxastic/assertive/bouletic system axioms ---
     for fam, rel, tag in _AGENT_SYSTEM_FAMILIES:

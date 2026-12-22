@@ -36,7 +36,7 @@ from unicode_logic_kit.fol.nodes import Node, Atom, Iff, Xor, Variable, Quantifi
 from unicode_logic_kit.fol._atom_keys import AtomKeys
 from unicode_logic_kit.fol._truth_constants import refuse_truth_constants
 from unicode_logic_kit.hol._names import NamePool, is_isabelle_theory_name, isabelle_word
-from unicode_logic_kit.semantics._modal_reject import reject_equality
+from unicode_logic_kit.semantics._modal_reject import reject_equality_in
 
 #: Why a deep embedding refuses the TPTP constants ``$true`` / ``$false``: its
 #: formula datatype has a constructor for an atom and one per connective, and none
@@ -139,12 +139,12 @@ def encode_letter(atom: Atom, atoms: AtomConsts, logic: str) -> str:
     """The deep term ``(Atm c)`` of a ground atom, or a refusal by name.
 
     Refused are the atoms a propositional datatype has no reading of: ``$true`` / ``$false``, an
-    identity (as letters, ``a = b`` and ``a ≠ b`` would have nothing to do with each other), and an
-    atom with a variable.
+    identity (as letters, ``a = b`` and ``a ≠ b`` would have nothing to do with each other), a
+    comparison of a cardinality, and an atom with a variable.
     """
     refuse_truth_constants([atom], logic, NO_CONSTANT_WHY)
-    reject_equality(atom, logic, _EQUALITY_ROUTE, atom_reading=_EQUALITY_ATOM_READING,
-                    instead=_EQUALITY_INSTEAD)
+    reject_equality_in(atom, logic, _EQUALITY_ROUTE, atom_reading=_EQUALITY_ATOM_READING,
+                       instead=_EQUALITY_INSTEAD)
     if not _atom_is_propositional(atom):
         raise NotImplementedError(
             f"{logic}: atom with a free variable is first-order; the deep "

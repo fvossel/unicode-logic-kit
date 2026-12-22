@@ -89,7 +89,7 @@ from unicode_logic_kit.fol._truth_constants import truth_value
 from unicode_logic_kit.hol._names import (
     ISABELLE_RESERVED, NamePool, comment_text, isabelle_word,
 )
-from unicode_logic_kit.semantics._modal_reject import reject_equality
+from unicode_logic_kit.semantics._modal_reject import reject_cardinality, reject_equality
 
 
 #: How the GMT embedding reads an atom, and so why it cannot read identity: the
@@ -110,7 +110,7 @@ def _check_propositional(formula: Node) -> None:
 
     Raises ``ValueError`` on a quantifier (out of scope) and ``NotImplementedError``
     on an equality / disequality atom (``=`` / ``≠``, refused by name — see the
-    module docstring's "EQUALITY IS REFUSED"), scanning the WHOLE tree before any
+    module docstring's "EQUALITY IS REFUSED") and on a comparison of a cardinality, scanning the WHOLE tree before any
     translation or oracle call so no verdict is produced that never looked at it.
 
     Mirrors :func:`unicode_logic_kit.semantics.intuitionistic._check_propositional`:
@@ -126,6 +126,7 @@ def _check_propositional(formula: Node) -> None:
         reject_equality(node, "intuitionistic GMT", _EQUALITY_ROUTE,
                         atom_reading=_EQUALITY_ATOM_READING,
                         instead=_EQUALITY_INSTEAD)
+        reject_cardinality(node, "intuitionistic GMT", _EQUALITY_ROUTE)
 
 
 def gmt_translate(formula: Node) -> Node:

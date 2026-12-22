@@ -79,7 +79,7 @@ from ..fol._truth_constants import truth_value as _truth_value
 from .deepshallow._common import AtomConsts, theory_name_ok
 from ._ho_common import ThfNames, name_copied_operands
 from ..semantics.conditional import CENTERING_LEVELS, check_centering  # noqa: F401
-from ..semantics._modal_reject import reject_equality
+from ..semantics._modal_reject import reject_cardinality, reject_equality
 
 #: The Isabelle type of an embedded formula: a predicate on worlds.
 _TAU = r"w \<Rightarrow> bool"
@@ -247,6 +247,7 @@ def _encode(formula: Node, atoms: AtomConsts) -> str:
         reject_equality(formula, "to_isabelle_conditional", _EQUALITY_ROUTE,
                         atom_reading=_EQUALITY_ATOM_READING,
                         instead=_EQUALITY_INSTEAD)
+        reject_cardinality(formula, "to_isabelle_conditional", _EQUALITY_ROUTE)
         if not _atom_is_propositional(formula):
             raise NotImplementedError(
                 "to_isabelle_conditional: atom with a free variable is first-order; "
@@ -509,6 +510,7 @@ def _thf_encode(formula: Node, world: str, names: ThfNames, depth: int = 0) -> s
         reject_equality(formula, "to_thf_conditional", _EQUALITY_ROUTE,
                         atom_reading=_EQUALITY_ATOM_READING,
                         instead=_EQUALITY_INSTEAD)
+        reject_cardinality(formula, "to_thf_conditional", _EQUALITY_ROUTE)
         if not _atom_is_propositional(formula):
             raise NotImplementedError(
                 "to_thf_conditional: atom with a free variable is first-order; "

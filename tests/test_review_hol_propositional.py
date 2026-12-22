@@ -10,7 +10,7 @@ import re
 import pytest
 
 from unicode_logic_kit.fol.nodes import (
-    Atom, Constant, Function, Iff, Implies, Not, Number, Would,
+    Atom, Cardinality, Constant, Function, Iff, Implies, Not, Number, Variable, Would,
 )
 from unicode_logic_kit.hol.deepshallow import AtomConsts
 from unicode_logic_kit.hol.deepshallow.conditional import counterfactual_to_deep
@@ -19,7 +19,8 @@ from unicode_logic_kit.hol.deepshallow.intuitionistic import (
 )
 from unicode_logic_kit.hol.deepshallow.modal import modal_faithfulness_theory, modal_to_deep
 from unicode_logic_kit.hol.deepshallow.relevant import rel_to_deep, relevant_faithfulness_theory
-from unicode_logic_kit.hol.isabelle_conditional import to_thf_conditional
+from unicode_logic_kit.hol.intuitionistic import gmt_translate, to_isabelle_intuitionistic
+from unicode_logic_kit.hol.isabelle_conditional import to_isabelle_conditional, to_thf_conditional
 from unicode_logic_kit.hol.isabelle_relevant import to_thf_relevant
 from unicode_logic_kit.hol.lean import to_lean_modal_k
 from unicode_logic_kit.hol.manyvalued import (
@@ -53,6 +54,19 @@ def test_identity_is_no_letter(route, sign):
     # also below other connectives: the whole formula is looked at first
     with pytest.raises(NotImplementedError, match=sign):
         ALL[route](Implies(p, Not(Atom(sign, [A, B]))))
+
+
+def test_the_size_of_a_set_is_no_letter():
+    # |{x : P(x)}| ≥ 0 holds in every structure; as a letter it would not be valid
+    x = Variable("x")
+    size = Atom("≥", [Cardinality(x, Atom("P", [x])), Number(0)])
+    routes = {**ALL, "GMT": gmt_translate, "Isabelle intuitionistic": to_isabelle_intuitionistic,
+              "Isabelle conditional": lambda f: to_isabelle_conditional(Would(f, p)),
+              "THF conditional": lambda f: to_thf_conditional(Would(f, p))}
+    for route, write in routes.items():
+        with pytest.raises(NotImplementedError, match="(?i)cardinality"):
+            write(Implies(p, Not(size)))
+            pytest.fail(route)
 
 
 ALIKE = {

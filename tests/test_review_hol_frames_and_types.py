@@ -87,8 +87,13 @@ def test_a_spec_is_the_axiom_of_the_thf_problems():
                   "( ? [T: mu] : ( ( rk @ A @ U @ T ) & ( rk @ A @ V @ T ) ) ) ) )")
     assert f"thf(frame_geach_0_0_1_1, axiom, {symmetric})." in third
     assert f"thf(rk_geach_1_1_1_1, axiom, {convergent})." in third
-    first = to_thf_modal_full(KNOWN, systems={"epistemic": "G(1,1,1,1)"})
+    first = to_thf_modal_full(KNOWN, frame="G(0,0,1,1)", systems={"epistemic": "G(1,1,1,1)"})
     assert f"thf(rk_geach_1_1_1_1, axiom, {convergent})." in first
+    # the alethic axiom is the one of fol.qml.to_thf_modal, so the two problems stay the same text
+    alethic = [line for line in first.splitlines() if line.startswith("thf(geach_0_0_1_1, axiom, ")]
+    assert len(alethic) == 1
+    assert "( W = U ) & ( r @ W @ V )" in alethic[0]
+    assert "( U = T ) & ( r @ V @ T )" in alethic[0]
 
 
 MODAL_WRITERS = [isabelle_modal_theory, to_isabelle_ho_modal, to_thf_ho_modal, to_thf_modal_full]
