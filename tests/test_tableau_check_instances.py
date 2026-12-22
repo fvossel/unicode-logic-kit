@@ -2,9 +2,8 @@ r"""The tableau checker and the tableau search agree on an instance whose term i
 
 A free variable of the problem is a parameter, so a universal may be instantiated at one. When
 the parameter is spelled like a variable the matrix binds, the instance needs a renamed binder.
-The search (``_subst_var``) and the checker (``substitute``) both rename, and the checker
-compares the instance it recomputes with the one the proof records, formula for formula, so the
-two have to give the same formula.
+The search and the checker both instantiate with the kit's ``substitute``, and the checker
+compares the instance it recomputes with the one the proof records.
 
 The checker used to recompute a WRONG instance there: ``substitute(∀x1 P(x1), x0 := x1)``
 returned ``∀x0 P(x1)``, with a free ``x1`` the input does not have. That rejected a genuine proof

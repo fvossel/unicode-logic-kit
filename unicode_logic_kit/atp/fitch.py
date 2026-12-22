@@ -58,12 +58,12 @@ and the renderers :func:`render_fitch` / :func:`render_latex_fitch` /
 import sys
 from dataclasses import dataclass, replace
 from functools import reduce
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Implies, Iff, Quantifier,
     Variable, Constant, Number, Function, Measure,
-    SortedQuantifier, SortedConstant, LambdaVar,
+    SortedQuantifier, SortedConstant,
     Count, Cardinality, SortedCount, SortedCardinality, SlashedExists,
     Box, Diamond, Knows, Believes,
     EverybodyKnows, DistributedKnowledge, CommonKnowledge,
@@ -71,16 +71,14 @@ from ..fol.nodes import (
     Historically, Once, Previous, Since,
     Obligatory, Permitted,
     Lambda, Down, SecondOrderQuantifier,
-    free_variables,
+    free_variables, substitute,
 )
 from ..fol._atom_keys import refuse_alike_agents
 from ..fol.frames import (
     FRAMES as _SHARED_FRAMES, UnsupportedFrameCondition,
     resolve_frame, unguarded_frame_axiom,
 )
-from ..fol._msfl_nodes import (
-    _latex_escape, _rename, _fresh_binder_name, key_text, subst_slash_set,
-)
+from ..fol._msfl_nodes import _latex_escape, _with_bound_name, free_symbols, key_text
 from .._deadline import DeadlineReached
 from ._html import esc_html, html_page
 
@@ -256,6 +254,8 @@ class Subproof:
         assumption = Line.from_dict(d["assumption"]) if d.get("assumption") else None
         body = tuple(_step_from_dict(s) for s in d.get("body", ()))
         flag = Node.from_dict(d["flag"]) if d.get("flag") else None
+        if flag is not None and not isinstance(flag, Variable):
+            raise ValueError(f"a subproof is flagged with a variable, not with a {type(flag).__name__}")
         return Subproof(assumption, body, d.get("kind", "flagged"), flag)
 
 
@@ -833,10 +833,8 @@ def _free_vars(node: Node) -> set:
 #: Node types that bind a logical ``Variable`` over a ``formula`` scope. Besides the
 #: quantifiers this covers the counting quantifiers, the cardinality terms (and their
 #: sorted variants) and the IF-logic slashed existential — they bind their variable
-#: exactly as ∀/∃ do, so the shadowing and capture-avoidance rules below apply to them
-#: unchanged. ``SlashedExists`` additionally carries a slash set that is NOT shadowed
-#: by its own binder; :func:`subst_slash_set` rewrites it first. Kept in step with the
-#: binder tuple in :func:`unicode_logic_kit.fol._msfl_nodes.free_variables`.
+#: exactly as ∀/∃ do. Kept in step with the binder tuple in
+#: :func:`unicode_logic_kit.fol._msfl_nodes.free_variables`.
 _VAR_BINDERS = (Quantifier, SortedQuantifier, Count, Cardinality,
                 SortedCount, SortedCardinality, SlashedExists)
 
@@ -878,74 +876,64 @@ def _term_rank(term: Node) -> int:
 
 
 def _subst_var(formula: Node, var: Variable, replacement: Node) -> Node:
-    """Capture-avoiding substitution of a *logical Variable* by a term.
+    """The instance ``formula[var := replacement]``: the kit's :func:`substitute` at a logical
+    ``Variable``. Every proof search and checker of this package instantiates through it."""
+    return substitute(formula, var, replacement)
 
-    The same specification as the kit's :func:`substitute`, restricted to a logical
-    ``Variable`` target: occurrences of ``var`` bound by an inner quantifier are left
-    untouched (shadowing), and a bound variable that would capture a free variable
-    of ``replacement`` is α-renamed first. The new name is minted by the rule the
-    generic substitution uses (``_fresh_binder_name``), so both give the same formula
-    spelled the same way, and a checker that recomputes an instance with
-    :func:`substitute` finds the one a search recorded with this function.
-    The input is not mutated.
+
+#: What the canonical name of a bound predicate and of a bound nominal starts with.
+_SYMBOL_BINDERS = {"predicate": "X", "nominal": "i"}
+
+
+def _canonical_symbol_binders(formula: Node) -> Node:
+    """``formula`` with every ``∀P`` / ``∃P`` and ``↓i`` renamed to ``X_0``, ``i_1``, … in the
+    order the binders occur. The names avoid every free name of ``formula``, so two formulas get
+    the same result iff they differ only in the names of their bound predicates and nominals.
     """
-    return _subst_var_inner(formula, var, replacement, _free_vars(replacement))
+    if not any(n._BINDS is not None and n._BINDS[0] in _SYMBOL_BINDERS for n in formula.walk()):
+        return formula
+    free = {name for _, name in free_symbols(formula)}
+    counter = [0]
 
+    def fresh(kind: str) -> str:
+        while True:
+            name = f"{_SYMBOL_BINDERS[kind]}_{counter[0]}"
+            counter[0] += 1
+            if name not in free:
+                return name
 
-def _subst_var_inner(t: Node, var: Variable, repl: Node, fv: set) -> Node:
-    """Recursive worker for :func:`_subst_var` (``fv`` = free vars of ``repl``)."""
-    if t == var:
-        return repl
-    if isinstance(t, (Variable, Constant, Number, LambdaVar, SortedConstant)):
-        return t
-    if isinstance(t, _VAR_BINDERS):
-        if isinstance(t, SlashedExists):
-            # The slash set names ENCLOSING binders, so it is rewritten BEFORE the
-            # shadowing check — it is not shadowed by this binder's own variable.
-            # An emptied slash set degrades to a plain ∃, which re-enters below.
-            rewritten = subst_slash_set(t, var, repl)
-            if not isinstance(rewritten, SlashedExists):
-                return _subst_var_inner(rewritten, var, repl, fv)
-            t = rewritten
-        if t.variable == var:
-            return t  # var is re-bound here: occurrences below are shadowed
-        bound = t.variable
-        body = t.formula
-        if bound in fv:
-            # The binder would capture a free variable of the replacement; rename it.
-            # The fresh name must differ from EVERY name inside the scope, bound ones
-            # included: _rename moves the old binder's occurrences onto it, and an inner
-            # binder that already uses the name (``∃y0`` when the fresh name is ``y0``)
-            # would capture them. It must also differ from the substituted variable (the
-            # renamed scope is substituted next) and from the names of the replacement;
-            # slash names are plain strings, so they are passed explicitly — a fresh
-            # name colliding with one would silently rewire the independence set.
-            slash = t.slashed if isinstance(t, SlashedExists) else ()
-            fresh = Variable(_fresh_binder_name(bound, body, var, repl, fv, slashed=slash))
-            body = _rename(body, bound, fresh)
-            bound = fresh
-        inner = _subst_var_inner(body, var, repl, fv)
-        # Every binder in the family carries its binder in ``variable`` and its scope
-        # in ``formula``; the remaining fields (∀/∃ type, sort, count op and n) are
-        # untouched, so a field-wise replace rebuilds each shape uniformly.
-        return replace(t, variable=bound, formula=inner)
-    return t.map_children(lambda c: _subst_var_inner(c, var, repl, fv))
+    def rewrite(node: Any, names: Dict[Tuple[str, str], str]) -> Node:
+        if node._NAMES is not None:
+            kind, name_field = node._NAMES
+            new = names.get((kind, getattr(node, name_field)))
+            if new is not None:
+                node = replace(node, **{name_field: new})
+        binding = node._binding()
+        if binding is None or binding.kind not in _SYMBOL_BINDERS:
+            return node.map_children(lambda c: rewrite(c, names))
+        new = fresh(binding.kind)
+        scope = rewrite(getattr(node, binding.scope_field),
+                        {**names, (binding.kind, binding.name): new})
+        return _with_bound_name(node, new, scope)
+
+    return rewrite(formula, {})
 
 
 def _alpha_form(formula: Node) -> Node:
-    """``formula`` with its bound object variables in the kit's canonical spelling.
+    """``formula`` with every bound name in one canonical spelling.
 
-    Two formulas have the same form iff they differ only in the names of bound variables.
-    An instance ``φ[x:=t]`` is defined up to exactly that: :func:`_subst_var` has to rename
-    an inner binder that would capture ``t``, and the name it mints is no part of the rule.
-    So a checker compares a stated instance with a computed one through this form.
+    Two formulas have the same form iff they differ only in the names of what they bind: object
+    variables, predicates (``∀P``) and nominals (``↓i``). An instance ``φ[x:=t]`` is defined up
+    to exactly that: :func:`_subst_var` has to rename an inner binder that would capture a name
+    of ``t``, and the name it mints is no part of the rule. So a checker compares a stated
+    instance with a computed one through this form.
     """
     from ..eval.canonical import _alpha_normalize
-    return _alpha_normalize(formula)
+    return _alpha_normalize(_canonical_symbol_binders(formula))
 
 
 def _alpha_equal(a: Node, b: Node) -> bool:
-    """True iff ``a`` and ``b`` are one formula up to the names of bound variables."""
+    """True iff ``a`` and ``b`` are one formula up to the names of what they bind."""
     if a is None or b is None:
         return False
     return a == b or _alpha_form(a) == _alpha_form(b)

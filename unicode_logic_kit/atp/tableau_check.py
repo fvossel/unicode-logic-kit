@@ -61,17 +61,14 @@ docstring): the α/β/γ/δ case split is RE-IMPLEMENTED from scratch here
 — a bug shared between the search's own rule dispatch and the checker's would
 be invisible to both. Substitution reuses
 :func:`unicode_logic_kit.fol.nodes.substitute` — the generic, capture-avoiding
-MSFL-level substitution already used elsewhere in the kit for beta-reduction
-and quantifier grounding — rather than :mod:`atp.tableau`'s own ``_subst_var``:
-a DIFFERENT traversal of the same specification, which is exactly the
-independence a checker needs (the same principle behind ``atp.twee_check``
-reusing only the generic, direction-agnostic ``apply_subst`` while
-re-implementing the direction-SENSITIVE rewrite matching itself). An instance is
-defined up to the names of bound variables, so the recorded one is compared with the
-recomputed one up to those names: how the search spells a binder it renamed to avoid
-capture is its own affair. The substitution lemma
-(``tests/test_substitution_lemma.py``) is checked against a Tarski evaluator that
-shares nothing with either.
+MSFL-level substitution used throughout the kit for beta-reduction and quantifier
+grounding, and by the search itself: the kit has ONE substitution, so a bug in it
+would be shared by search and checker (the same choice ``atp.twee_check`` makes with
+the generic, direction-agnostic ``apply_subst``). What guards it is the substitution
+lemma (``tests/test_substitution_lemma.py``), checked against a Tarski evaluator that
+shares nothing with it. An instance is defined up to the names of bound variables, so
+the recorded one is compared with the recomputed one up to those names: how a proof
+spells a binder that was renamed to avoid capture is its own affair.
 Complementarity (``_is_complement``) and falsum recognition (``_is_falsum``)
 are likewise re-implemented locally here, not imported from
 ``atp.fitch``/``atp.tableau``.
@@ -225,9 +222,8 @@ def _expected_shape(f: Node):
 def _expected_instance(var: Variable, body: Node, neg: bool, term: Node) -> Node:
     """Independently recompute ``body[var := term]`` (negated when ``neg``).
 
-    Uses :func:`unicode_logic_kit.fol.nodes.substitute` — capture-avoiding, and a
-    DIFFERENT traversal from :mod:`atp.tableau`'s own ``_subst_var`` (see module
-    docstring, independence requirement 2).
+    The case split is the checker's own; the substitution is the kit's
+    :func:`unicode_logic_kit.fol.nodes.substitute` (see the module docstring).
     """
     inst = substitute(body, var, term)
     return Not(inst) if neg else inst
