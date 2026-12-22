@@ -106,9 +106,10 @@ from unicode_logic_kit.fol.nodes import (
     SlashedExists,
     WeakConjunction, WeakDisjunction, StrongConjunction, StrongDisjunction,
     LukNegation, LukImplication, LukEquivalence,
-    Lambda, LambdaVar, Dependence,
+    Lambda, LambdaVar,
     free_variables,
 )
+from unicode_logic_kit.fol.simplify_check import is_flat
 from unicode_logic_kit.semantics.tnorm import get_tnorm
 
 
@@ -131,18 +132,10 @@ _COMMUTATIVE = (
 #   StrongConjunction       (⊗): x⊗x = max{0,2x−1} ≢ x
 # Removing a duplicate from any of these would change the truth value, breaking
 # the equivalence-preservation invariant P1.
-# (∨ is idempotent only for an operand that is no team formula, see ``_splits_a_team``.)
+# (∨ is idempotent only for a FLAT operand. Under team semantics it splits the team, and an
+# operand with a dependence atom or a slashed quantifier may hold of two parts of a team and not
+# of the team: =(x) ∨ =(x) says "at most two values" and =(x) "one value".)
 _IDEMPOTENT = (And, Or, WeakConjunction, WeakDisjunction)
-
-
-def _splits_a_team(node: Node) -> bool:
-    """Whether a disjunct ``node`` may hold of two parts of a team and not of the team.
-
-    A formula without a dependence atom and without a slashed quantifier holds of a team
-    exactly when it holds of each assignment in it, so it holds of a union of two teams that
-    satisfy it, and ``∨`` is idempotent for it. For the others it is not.
-    """
-    return any(isinstance(n, (Dependence, SlashedExists)) for n in node.walk())
 
 
 def _sees_overwritten(binder: Node) -> bool:
@@ -649,7 +642,7 @@ def _structural(node: Node, levels: dict, reading: _Reading) -> Node:
             deduped: List[Node] = []
             for op in operands:
                 key = _sort_key(op, levels, reading.free)
-                if key not in seen or (cls is Or and _splits_a_team(op)):
+                if key not in seen or (cls is Or and not is_flat(op)):
                     seen.add(key)
                     deduped.append(op)
             operands = deduped

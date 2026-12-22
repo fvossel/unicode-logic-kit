@@ -50,6 +50,7 @@ Public API: :func:`minimal_models`, :func:`minimal_entails`, :func:`circumscript
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 from ..fol._free_parameters import parameterize
+from ..fol._identifiers import fresh_variables
 from ..fol._msfl_nodes import sort_axioms, to_fol
 from ..fol.nodes import (
     Node, Atom, And, Implies, PredicateTerm, Quantifier, Variable, SecondOrderQuantifier,
@@ -293,7 +294,8 @@ def _subset_formula(sub_name: str, sup_name: str, arity: int) -> Node:
     """Build ``sub ⊆ sup``: ``∀x̄ (sub(x̄) → sup(x̄))``, or a bare Implies at arity 0."""
     if arity == 0:
         return Implies(Atom(sub_name, ()), Atom(sup_name, ()))
-    xs = tuple(Variable(f"_circ_x{i}") for i in range(arity))
+    # The formula is closed, so its names need no more than to be names the parser reads back.
+    xs = tuple(Variable(name) for name in fresh_variables(arity, letter="x"))
     body = Implies(Atom(sub_name, xs), Atom(sup_name, xs))
     return _forall_chain_circ(xs, body)
 

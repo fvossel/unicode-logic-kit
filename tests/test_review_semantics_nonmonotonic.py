@@ -159,6 +159,18 @@ def test_the_pair_selects_the_same_predicate_in_both_routes(spec, expected):
                               max_size=2) is expected
 
 
+@pytest.mark.parametrize("premises, circumscribed", [
+    (["P(alice)"], ["P"]),
+    (["∀x (Bird(x) ∧ ¬Ab(x) → Flies(x))", "Bird(tweety)"], ["Ab"]),
+    (["R(alice, bob)", "Q"], ["R", "Q"]),               # two places, and none
+    (["∀x0 R(x0, alice)"], ["R"]),                      # a premise that binds x0 itself
+])
+def test_the_text_of_the_axiom_reads_back_as_the_axiom(premises, circumscribed):
+    # a variable is one letter and digits, so every name the axiom makes up has that form
+    axiom = circumscription_formula([p(t) for t in premises], circumscribed)
+    assert MSFLParser(second_order=True).parse(axiom.to_unicode_str()) == axiom
+
+
 def test_a_bare_name_at_two_arities_is_still_ambiguous_for_the_axiom():
     with pytest.raises(ValueError, match="conflicting arities"):
         circumscription_formula([p(t) for t in TWO_ARITIES], ["P"])
