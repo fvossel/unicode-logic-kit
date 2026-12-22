@@ -5,8 +5,15 @@ A tableau decomposes a set of formulas with the standard signed-free rules: the
 (branching) rules split a disjunctive one, the *δ* rule witnesses an existential with
 a fresh constant, and the *γ* rule instantiates a universal at the available terms. A
 branch **closes** when it contains both ``φ`` and ``¬φ`` (or ``⊥``); the set is jointly
-**unsatisfiable** iff *every* branch closes. An *open* saturated branch is, by
+**unsatisfiable** iff *every* branch closes. ``a ≠ b`` is the other spelling of
+``¬(a = b)``, so it closes a branch with ``a = b``. An *open* saturated branch is, by
 contrast, a model — so a failed refutation hands back a countermodel for free.
+
+The refutation has no rule for identity beyond that (no reflexivity, no replacement of
+equals), so an unsatisfiable set with ``=`` in it can leave a branch open. A branch is a
+model only when nothing more can be said against it, and :func:`tableau_model` checks what
+the rules do not: that the literals agree with a real identity (their congruence closure),
+and that no bound kept a universal from an instance.
 
 The truth constants ``$true`` and ``$false`` (``⊤`` and ``⊥`` in the unicode syntax)
 are constants, not letters: a branch that holds ``$false`` or ``¬$true`` closes on
@@ -43,23 +50,50 @@ Public API: :func:`tableau_closed`, :func:`is_valid_tableau`, :func:`prove_table
 
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from ..fol._atom_keys import AtomKeys
 from ..fol._identifiers import symbol_names
 from ..fol._msfl_nodes import key_text
 from ..fol.nodes import (
-    Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Variable, Constant, Number, Function,
+    Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Variable, Constant,
     Contrast, Count, Cardinality,
     SortedQuantifier, SortedConstant, SortedCount, SortedCardinality, to_fol, sort_axioms,
 )
 from ..fol._truth_constants import is_true_constant, is_false_constant
-from .fitch import FALSUM, is_falsum, _subst_var, _q_kind, _free_vars
+from .fitch import (
+    FALSUM, is_falsum, closed_terms, _is_term, _subst_var, _q_kind, _free_vars, _term_rank,
+)
 
 
 def _neg(f: Node) -> Node:
     """Return the complementary formula of ``f`` (``¬φ`` ↔ ``φ``)."""
     return f.formula if isinstance(f, Not) else Not(f)
+
+
+_OTHER_SPELLING = {"=": "≠", "≠": "="}
+
+
+def _is_identity(atom: Node) -> bool:
+    """True iff ``atom`` is ``s = t`` or ``s ≠ t``."""
+    return isinstance(atom, Atom) and atom.predicate in _OTHER_SPELLING and len(atom.args) == 2
+
+
+def _complement_on(f: Node, lits: frozenset) -> Optional[Node]:
+    """The literal of ``lits`` that contradicts the literal ``f``, or None.
+
+    ``¬f`` as it is written, and for an identity its other spelling too: ``a = b`` is
+    contradicted by ``¬(a = b)`` and by ``a ≠ b``, which is the same statement.
+    """
+    if _neg(f) in lits:
+        return _neg(f)
+    atom = f.formula if isinstance(f, Not) else f
+    if _is_identity(atom):
+        other = Atom(_OTHER_SPELLING[atom.predicate], atom.args)
+        contrary = Not(other) if isinstance(f, Not) else other
+        if contrary in lits:
+            return contrary
+    return None
 
 
 def _any_modal(formulas) -> bool:
@@ -115,38 +149,28 @@ def _reject_exotic(formulas, entry: str) -> None:
                         "classical proof rule exists for it here.")
 
 
-def _ground_terms(node: Node, acc: set) -> None:
-    """Collect the closed (variable-free) constant/number/function terms in ``node``."""
-    if isinstance(node, (Constant, Number)):
-        acc.add(node)
-    elif isinstance(node, Function):
-        if not _free_vars(node):
-            acc.add(node)
-        for a in node.args:
-            _ground_terms(a, acc)
-    elif isinstance(node, Atom):
-        for a in node.args:
-            _ground_terms(a, acc)
-    else:
-        for child in node._child_nodes():
-            _ground_terms(child, acc)
+def _extend_pool(pool: Tuple[Node, ...], terms: Iterable[Node], cap: int) -> Tuple[Node, ...]:
+    """``pool`` with the new ones of ``terms`` appended in their order, up to ``cap`` terms."""
+    result = list(pool)
+    for t in terms:
+        if len(result) >= cap:
+            break
+        if t not in result:
+            result.append(t)
+    return tuple(result)
 
 
 def _terms_of(formula: Node, existing: Tuple[Node, ...], cap: int) -> Tuple[Node, ...]:
-    """Return ``existing`` extended with ``formula``'s ground terms, capped at ``cap``."""
+    """Return ``existing`` extended with ``formula``'s closed terms, capped at ``cap``.
+
+    A free variable of ``formula`` is a parameter, so it and the terms over it count as
+    closed (:func:`~unicode_logic_kit.atp.fitch.closed_terms`)."""
     if len(existing) >= cap:
         return existing
-    acc: set = set()
-    _ground_terms(formula, acc)
-    result = list(existing)
     # The order is by the bare names of the constants (key_text), so that the quotes of a
     # quoted constant play no part in which term is tried first.
-    for t in sorted(acc, key=key_text):
-        if t not in result:
-            result.append(t)
-            if len(result) >= cap:
-                break
-    return tuple(result)
+    return _extend_pool(existing, sorted(closed_terms(formula),
+                                         key=lambda t: (_term_rank(t), key_text(t))), cap)
 
 
 def _is_literal(f: Node) -> bool:
@@ -187,6 +211,9 @@ class _Ctx:
         self.max_terms = max_terms
         self._fresh = [0]
         self._avoid = frozenset(avoid)
+        # Set by tableau_model alone: the search is then for an open branch that IS a model
+        # (see _close), and ``open_branch`` is the one it found.
+        self.wants_model = False
         self.open_branch: Optional[frozenset] = None
         # ``timeout`` is in milliseconds, counted from the moment the search starts.
         self.deadline = None if timeout is None else time.perf_counter() + timeout / 1000.0
@@ -300,6 +327,12 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
     term pool full, or the steps or the deadline used up) ends the whole search with False.
     Nothing recurses, so how deep a branch may grow is bounded by the step budget alone,
     never by the interpreter's recursion limit.
+
+    When ``ctx.wants_model`` is set, a branch that cannot close ends the search only if it is
+    a model (:func:`_is_model`), and is then left in ``ctx.open_branch``. A branch that is
+    none (its literals contradict a real identity, or a bound kept a formula from being
+    used) is given up and the next pending one is searched, so a True then says "no model
+    was found", not "every branch closed".
     """
     pending: List[Tuple] = []           # the alternatives still to close, the newest last
     while True:
@@ -311,11 +344,11 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
             f, rest = work[0], work[1:]
 
             if _is_literal(f):
-                if _closes_alone(f) or _neg(f) in lits:
+                if _closes_alone(f) or _complement_on(f, lits) is not None:
                     closed = True
                 else:
                     if not (_holds_always(f) or f in lits):
-                        # A new literal may introduce ground terms a universal can instantiate at.
+                        # A new literal may introduce closed terms a universal can instantiate at.
                         lits = lits | {f}
                         terms = _terms_of(f, terms, ctx.max_terms)
                     work = rest
@@ -333,15 +366,15 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
                     continue
                 if kind == "delta":
                     _, var, body, neg = rule
-                    if len(terms) >= ctx.max_terms:
-                        # Term-pool cap reached: give up on this branch (sound but incomplete).
-                        if ctx.open_branch is None:
-                            ctx.open_branch = lits
+                    if len(terms) < ctx.max_terms:
+                        c = ctx.fresh_const()
+                        work = (_instance(var, body, neg, c),) + rest
+                        terms = terms + (c,)
+                        continue
+                    # Term-pool cap reached: give up on this branch (sound but incomplete).
+                    if not ctx.wants_model:
                         return False
-                    c = ctx.fresh_const()
-                    work = (_instance(var, body, neg, c),) + rest
-                    terms = terms + (c,)
-                    continue
+                    closed = True
                 if kind == "gamma":
                     _, var, body, neg = rule
                     key = f
@@ -352,7 +385,8 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
                     terms = terms if terms else pool
                     work = insts + rest
                     continue
-                raise AssertionError(kind)
+                if not closed:
+                    raise AssertionError(kind)
         else:
             # No compound work left: re-instantiate a universal at a term it has not used.
             instantiated = False
@@ -367,10 +401,13 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
                     break
             if instantiated:
                 continue
-            # Saturated and not closed: an OPEN branch — record it as a (counter)model.
-            if ctx.open_branch is None:
+            # Saturated and not closed: an OPEN branch.
+            if not ctx.wants_model:
+                return False
+            if _is_model(lits, bool(gammas), terms):
                 ctx.open_branch = lits
-            return False
+                return False
+            closed = True
 
         # This branch closed: go on with the next alternative, if there is one.
         if closed:
@@ -379,8 +416,75 @@ def _close(work: Tuple[Node, ...], lits: frozenset,
             work, lits, gammas, terms, used = pending.pop()
 
 
+def _is_model(lits: frozenset, has_gammas: bool, pool: Tuple[Node, ...]) -> bool:
+    """True iff the literals of a saturated open branch are true together in a structure
+    that makes every formula of the branch true.
+
+    The structure has the terms of the pool for its elements, where two terms are one
+    element iff the equations of the branch make them equal (the congruence closure of its
+    positive identities), and a predicate holds of exactly the tuples a positive literal
+    names. Two things can keep it from being a model of the branch:
+
+    * a negative literal is violated: ``¬(s = t)`` or ``s ≠ t`` for equal ``s`` and ``t``
+      (``¬(a = a)`` among them), or ``¬P(s)`` next to ``P(t)`` for equal ``s`` and ``t``;
+    * the branch holds a universal and a term of its literals is missing from the pool (the
+      pool was full): the universal was then never asked about that element.
+    """
+    terms = set()
+    for lit in lits:
+        terms |= closed_terms(lit)
+    if has_gammas and not terms <= set(pool):
+        return False
+    signed = [(lit.formula, False) if isinstance(lit, Not) else (lit, True) for lit in lits]
+    signed = [(Atom("=", a.args), not positive) if _is_identity(a) and a.predicate == "≠"
+              else (a, positive) for a, positive in signed]
+    find = _congruence_closure(
+        terms, [a.args for a, positive in signed if positive and _is_identity(a)])
+
+    def image(atom: Atom) -> Tuple:
+        return (atom.predicate, tuple(find(t) for t in atom.args))
+
+    true_atoms = {image(a) for a, positive in signed if positive}
+    for atom, positive in signed:
+        if positive:
+            continue
+        if image(atom) in true_atoms:
+            return False
+        if _is_identity(atom) and find(atom.args[0]) == find(atom.args[1]):
+            return False
+    return True
+
+
+def _congruence_closure(terms, equations):
+    """The representative function of the least congruence on ``terms`` (a set closed under
+    subterms) that contains ``equations`` (pairs of them): equal arguments give equal
+    values of a function."""
+    parent = {t: t for t in terms}
+
+    def find(t: Node) -> Node:
+        while parent.get(t, t) != t:
+            t = parent[t]
+        return t
+
+    pending = list(equations)
+    while pending:
+        for s, t in pending:
+            parent[find(s)] = find(t)
+        pending = []
+        by_shape: Dict[Tuple, Node] = {}
+        for t in terms:
+            arguments = tuple(find(a) for a in t._child_nodes())
+            if not arguments:
+                continue
+            shape = (type(t), getattr(t, "name", None), arguments)
+            other = by_shape.setdefault(shape, t)
+            if find(other) != find(t):
+                pending.append((other, t))
+    return find
+
+
 def _initial_terms(formulas, cap: int) -> Tuple[Node, ...]:
-    """The γ-instantiation seed: initial ground terms plus the input's free variables.
+    """The γ-instantiation seed: the closed terms of the input, its free variables included.
 
     A FREE variable of the input is a PARAMETER of the problem: one unknown element, the
     same in every formula (the assignment-wise consequence relation, ``Γ ⊨ φ`` iff every
@@ -389,21 +493,19 @@ def _initial_terms(formulas, cap: int) -> Tuple[Node, ...]:
     resolution prover, the finite model finder, Z3 and cvc5 read it too: ``P(x) ⊢ P(alpha)``
     is not valid, ``P(x) ⊢ ∃y P(y)`` is. Without this a
     γ-formula was never instantiated at a free variable and e.g.
-    ``¬∃x P(x) → ¬P(a)`` (free ``a``) was silently left unproved.
-    Bound occurrences never reach this seed: it runs on the top-level input only,
-    and the free-variable set excludes them by definition.
+    ``¬∃x P(x) → ¬P(a)`` (free ``a``) was silently left unproved. A term over a parameter
+    (``f(x)`` in ``P(f(x)) ⊢ ∃y P(y)``) is closed in the same sense.
+
+    The pool may be capped, so its order matters: first the terms without a parameter,
+    formula by formula, then the parameters, then the terms over them.
     """
+    per_formula = [sorted(closed_terms(f), key=key_text) for f in formulas]
     terms: Tuple[Node, ...] = ()
-    for f in formulas:
-        terms = _terms_of(f, terms, cap)
-    free: set = set()
-    for f in formulas:
-        free |= _free_vars(f)                    # a set of Variable NODES
-    for v in sorted(free, key=lambda n: n.name):
-        if len(terms) >= cap:
-            break
-        if v not in terms:
-            terms = terms + (v,)
+    for rank in (0, 1, 2):
+        ranked = [t for found in per_formula for t in found if _term_rank(t) == rank]
+        if rank == 1:
+            ranked.sort(key=lambda v: v.name)
+        terms = _extend_pool(terms, ranked, cap)
     return terms
 
 
@@ -525,11 +627,22 @@ def prove_tableau(premises, conclusion: Node, max_steps: int = 20000, max_terms:
 
 def tableau_model(formulas, max_steps: int = 20000, max_terms: int = 8,
                   timeout: Optional[int] = None) -> Optional[dict]:
-    """Return a satisfying literal assignment if ``formulas`` are satisfiable, else None.
+    """Return a satisfying literal assignment of ``formulas``, or None if none was found.
 
-    On an open (saturated) branch the literals are returned as a dict mapping each
-    atom's surface form to its truth value; ``None`` means the tableau closed
-    (unsatisfiable) within the bound. Two different atoms that print alike (the numeral
+    The literals of an open branch are returned as a dict mapping each atom's surface form
+    to its truth value, and only a branch that is a model is returned: a saturated one, whose
+    universals were instantiated at every term of its literals and whose literals hold
+    together with ``=`` read as identity (``alpha = beta, P(alpha), ¬P(beta)`` has none).
+
+    ``None`` is NOT the claim that ``formulas`` are unsatisfiable. It covers two cases: no
+    branch is a model, or a bound (``max_steps``, ``max_terms``, ``timeout``) ended the
+    search before one was found. ``tableau_closed(formulas)`` tells them apart where it can:
+    True there means unsatisfiable. After a False raise the bounds, or ask
+    :func:`~unicode_logic_kit.atp.z3_models.is_satisfiable`.
+
+    A cardinality term ``|{v : φ}|`` is counted in a structure and a branch says nothing
+    about its value, so a formula with one is refused by name (``NotImplementedError``).
+    Two different atoms that print alike (the numeral
     ``1`` and a constant named ``1``, a free variable ``x`` and a constant named ``x``)
     would be ONE key of that dict, so an open branch that holds both is refused by name
     (``NotImplementedError``) instead of being reported with one of them lost.
@@ -547,6 +660,14 @@ def tableau_model(formulas, max_steps: int = 20000, max_terms: int = 8,
     formulas = list(formulas)
     try:
         _reject_exotic(formulas, "tableau_model")
+        for f in formulas:
+            for sub in f.walk():
+                if isinstance(sub, Cardinality):
+                    raise NotImplementedError(
+                        f"tableau_model: the cardinality {sub.to_unicode_str()} is a number "
+                        "that is counted in a structure, and an open branch does not count "
+                        "it. Evaluate the formula with semantics.tarski.satisfies or search "
+                        "a structure with the finite model finder.")
         if _any_modal(formulas):
             raise NotImplementedError(
                 "tableau_model: a modal formula's model is a Kripke structure, not a flat "
@@ -554,9 +675,10 @@ def tableau_model(formulas, max_steps: int = 20000, max_terms: int = 8,
                 "(or modal_decide) instead.")
         formulas = _lower_sorted(formulas)
         ctx = _Ctx(max_steps, max_terms, timeout, symbol_names(*formulas))
-        closed = _close(tuple(formulas), frozenset(), (),
-                        _initial_terms(formulas, max_terms), frozenset(), ctx)
-        if closed or ctx.open_branch is None:
+        ctx.wants_model = True
+        _close(tuple(formulas), frozenset(), (),
+               _initial_terms(formulas, max_terms), frozenset(), ctx)
+        if ctx.open_branch is None:
             return None
         assignment = {}
         keys = AtomKeys("tableau_model")
@@ -647,7 +769,8 @@ class TableauClosure:
     a root formula, else a step whose ``produced`` contains it). When ``literal``
     is ⊥ itself the branch is self-closing and ``complement``/``complement_step_id``
     are both ``None``; otherwise ``complement`` is ``literal``'s complementary
-    formula and ``complement_step_id`` names where IT occurs on the same branch.
+    formula (``¬φ`` for ``φ``, where ``a ≠ b`` is another spelling of ``¬(a = b)``) and
+    ``complement_step_id`` names where IT occurs on the same branch.
     """
 
     leaf_id: int
@@ -778,11 +901,12 @@ def _close_recording(work: Tuple[Node, ...], lits: frozenset,
             f, rest = work[0], work[1:]
 
             if _is_literal(f):
+                complement = _complement_on(f, lits)
                 if _closes_alone(f):
                     rec.close(node_id, root_formulas, f)
                     closed = True
-                elif _neg(f) in lits:
-                    rec.close(node_id, root_formulas, f, _neg(f))
+                elif complement is not None:
+                    rec.close(node_id, root_formulas, f, complement)
                     closed = True
                 else:
                     if not (_holds_always(f) or f in lits):
@@ -810,8 +934,6 @@ def _close_recording(work: Tuple[Node, ...], lits: frozenset,
                     if len(terms) >= ctx.max_terms:
                         # Term-pool cap reached: give up on this branch (sound but incomplete) —
                         # mirrors _close exactly; this path is never on a path that ends up True.
-                        if ctx.open_branch is None:
-                            ctx.open_branch = lits
                         return False
                     c = ctx.fresh_const()
                     inst = _instance(var, body, neg, c)
@@ -848,8 +970,6 @@ def _close_recording(work: Tuple[Node, ...], lits: frozenset,
             if instantiated:
                 continue
             # Saturated and not closed: an OPEN branch — never reached on a path that ends up True.
-            if ctx.open_branch is None:
-                ctx.open_branch = lits
             return False
 
         # This branch closed: go on with the next alternative, if there is one.

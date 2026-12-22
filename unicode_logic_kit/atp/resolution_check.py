@@ -16,7 +16,11 @@ Clauses are represented exactly as :func:`unicode_logic_kit.atp.resolution.to_cl
 produces them: a clause is a ``frozenset`` of literals, each literal a kit
 :class:`~unicode_logic_kit.fol.nodes.Atom` (positive) or
 :class:`~unicode_logic_kit.fol.nodes.Not` wrapping one (negative); variables are
-implicitly universally quantified over the whole clause. Steps are 1-indexed in
+implicitly universally quantified over the whole clause. A literal ``s ≠ t`` is read as
+``¬(s = t)`` and ``¬(s ≠ t)`` as ``s = t``, wherever a derivation writes one: the two are
+one relation. A term is a variable, a constant, a numeral, a function application or a
+measure term ``μ(e, d)``, which every check treats like a function of two arguments; a
+step that holds any other term is refused by name. Steps are 1-indexed in
 derivation order — ``step.index`` must equal its 1-based position in
 ``derivation.steps`` — mirroring :mod:`atp.fitch`'s ``1..N`` line-numbering
 convention.
@@ -121,11 +125,11 @@ Public API: :class:`ResolutionStep`, :class:`ResolutionDerivation`,
 :func:`check_resolution_proof`, and :func:`render_resolution_proof`.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, FrozenSet, Optional, Tuple
 
 from ..fol._msfl_nodes import key_text
-from ..fol.nodes import Node, Atom, Not, Variable, Constant, Number, Function
+from ..fol.nodes import Node, Atom, Not, Variable, Constant, Number, Function, Measure
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +250,33 @@ class ResolutionCheckResult:
 # but every function below is a from-scratch reimplementation.
 # ---------------------------------------------------------------------------
 
+def _split(node: Node):
+    """``(head, arguments)`` of an application, or None for a leaf of the term language.
+
+    The one place that says what an application is: a function term, the measure term
+    ``μ(e, d)`` (a function symbol of its own with two arguments) and an atom. Two
+    applications are of one shape iff their heads are equal.
+    """
+    if isinstance(node, Function):
+        return ("function", node.name, len(node.args)), tuple(node.args)
+    if isinstance(node, Measure):
+        return ("measure",), (node.entity, node.dimension)
+    if isinstance(node, Atom):
+        return ("atom", node.predicate, len(node.args)), tuple(node.args)
+    if isinstance(node, (Variable, Constant, Number)):
+        return None
+    raise TypeError(f"{type(node).__name__} is no term or atom of a clause")
+
+
+def _rebuild(node: Node, arguments: Tuple[Node, ...]) -> Node:
+    """The application ``node`` with other ``arguments`` (as many as it has)."""
+    if isinstance(node, Measure):
+        return Measure(*arguments)
+    if isinstance(node, Atom):
+        return Atom(node.predicate, arguments)
+    return Function(node.name, arguments)
+
+
 def _apply(node: Node, subst: Dict[str, Node]) -> Node:
     """Apply ``subst`` to ``node``, following chained bindings, without mutation.
 
@@ -259,13 +290,10 @@ def _apply(node: Node, subst: Dict[str, Node]) -> Node:
         if node.name in subst:
             return _apply(subst[node.name], subst)
         return node
-    if isinstance(node, (Constant, Number)):
+    parts = _split(node)
+    if parts is None:
         return node
-    if isinstance(node, Function):
-        return Function(node.name, [_apply(a, subst) for a in node.args])
-    if isinstance(node, Atom):
-        return Atom(node.predicate, [_apply(a, subst) for a in node.args])
-    raise TypeError(f"_apply: unsupported node type {type(node).__name__}")
+    return _rebuild(node, tuple(_apply(a, subst) for a in parts[1]))
 
 
 def _apply_literal(literal: Node, subst: Dict[str, Node]) -> Node:
@@ -292,13 +320,10 @@ def _apply_matcher(node: Node, matcher: Dict[str, Node]) -> Node:
     """
     if isinstance(node, Variable):
         return matcher.get(node.name, node)
-    if isinstance(node, (Constant, Number)):
+    parts = _split(node)
+    if parts is None:
         return node
-    if isinstance(node, Function):
-        return Function(node.name, tuple(_apply_matcher(a, matcher) for a in node.args))
-    if isinstance(node, Atom):
-        return Atom(node.predicate, tuple(_apply_matcher(a, matcher) for a in node.args))
-    raise TypeError(f"_apply_matcher: unsupported node type {type(node).__name__}")
+    return _rebuild(node, tuple(_apply_matcher(a, matcher) for a in parts[1]))
 
 
 def _occurs(name: str, term: Node, subst: Dict[str, Node]) -> bool:
@@ -310,9 +335,8 @@ def _occurs(name: str, term: Node, subst: Dict[str, Node]) -> bool:
     term = _apply(term, subst)
     if isinstance(term, Variable):
         return term.name == name
-    if isinstance(term, Function):
-        return any(_occurs(name, a, subst) for a in term.args)
-    return False
+    parts = _split(term)
+    return parts is not None and any(_occurs(name, a, subst) for a in parts[1])
 
 
 def _bind(name: str, term: Node, subst: Dict[str, Node]) -> Optional[Dict[str, Node]]:
@@ -352,8 +376,8 @@ def _unify(t1: Node, t2: Node, subst: Optional[Dict[str, Node]] = None) -> Optio
 
     Independent reimplementation of :func:`unicode_logic_kit.fol.unification.unify`
     (see module docstring, independence requirement 1) — same term language
-    (``Variable``/``Constant``/``Number``/``Function``, plus ``Atom`` for the
-    literal case) and the same algorithm, but sharing no code with it.
+    (``Variable``/``Constant``/``Number``/``Function``/``Measure``, plus ``Atom`` for
+    the literal case) and the same algorithm, but sharing no code with it.
     """
     if subst is None:
         subst = {}
@@ -371,17 +395,8 @@ def _unify(t1: Node, t2: Node, subst: Optional[Dict[str, Node]] = None) -> Optio
             return subst
         return None
 
-    if isinstance(t1, Function) and isinstance(t2, Function):
-        if t1.name != t2.name or len(t1.args) != len(t2.args):
-            return None
-        return _unify_args(t1.args, t2.args, subst)
-
-    if isinstance(t1, Atom) and isinstance(t2, Atom):
-        if t1.predicate != t2.predicate or len(t1.args) != len(t2.args):
-            return None
-        return _unify_args(t1.args, t2.args, subst)
-
-    return None
+    (head1, args1), (head2, args2) = _split(t1), _split(t2)
+    return _unify_args(args1, args2, subst) if head1 == head2 else None
 
 
 # ---------------------------------------------------------------------------
@@ -417,16 +432,15 @@ def _term_alpha_match(t1: Node, t2: Node, fwd: Dict[str, str], bwd: Dict[str, st
         return (fwd, bwd) if t1.name == t2.name else None
     if isinstance(t1, Number) and isinstance(t2, Number):
         return (fwd, bwd) if t1.value == t2.value else None
-    if isinstance(t1, Function) and isinstance(t2, Function):
-        if t1.name != t2.name or len(t1.args) != len(t2.args):
+    parts1, parts2 = _split(t1), _split(t2)
+    if parts1 is None or parts2 is None or parts1[0] != parts2[0]:
+        return None  # mismatched node kinds (e.g. Constant vs Number) or heads
+    for a1, a2 in zip(parts1[1], parts2[1]):
+        res = _term_alpha_match(a1, a2, fwd, bwd)
+        if res is None:
             return None
-        for a1, a2 in zip(t1.args, t2.args):
-            res = _term_alpha_match(a1, a2, fwd, bwd)
-            if res is None:
-                return None
-            fwd, bwd = res
-        return fwd, bwd
-    return None  # mismatched node kinds (e.g. Constant vs Number)
+        fwd, bwd = res
+    return fwd, bwd
 
 
 def _lit_alpha_match(l1: Node, l2: Node, fwd: Dict[str, str], bwd: Dict[str, str]):
@@ -507,13 +521,10 @@ def _rename_term(node: Node, mapping: Dict[str, Variable]) -> Node:
     """Return ``node`` with each Variable renamed via the one-level ``mapping``."""
     if isinstance(node, Variable):
         return mapping.get(node.name, node)
-    if isinstance(node, (Constant, Number)):
+    parts = _split(node)
+    if parts is None:
         return node
-    if isinstance(node, Function):
-        return Function(node.name, [_rename_term(a, mapping) for a in node.args])
-    if isinstance(node, Atom):
-        return Atom(node.predicate, [_rename_term(a, mapping) for a in node.args])
-    raise TypeError(f"_rename_term: unsupported node type {type(node).__name__}")
+    return _rebuild(node, tuple(_rename_term(a, mapping) for a in parts[1]))
 
 
 def _rename_literal(literal: Node, mapping: Dict[str, Variable]) -> Node:
@@ -578,6 +589,42 @@ def _lit_atom_polarity(literal: Node) -> Optional[Tuple[Atom, bool]]:
         return literal.formula, False
     if isinstance(literal, Atom):
         return literal, True
+    return None
+
+
+def _normalize_literal(literal: Node) -> Node:
+    """``literal`` with ``s ≠ t`` read as ``¬(s = t)`` and ``¬(s ≠ t)`` as ``s = t``.
+
+    The kit's readers give a disequality an atom of its own; a clause has one relation of
+    identity, so every rule of this checker sees one spelling of it.
+    """
+    parsed = _lit_atom_polarity(literal)
+    if parsed is None or parsed[0].predicate != "≠" or len(parsed[0].args) != 2:
+        return literal
+    equation = Atom("=", parsed[0].args)
+    return Not(equation) if parsed[1] else equation
+
+
+def _normalize_clause(clause: FrozenSet[Node]) -> FrozenSet[Node]:
+    """Every literal of ``clause`` under :func:`_normalize_literal`."""
+    return frozenset(_normalize_literal(literal) for literal in clause)
+
+
+def _outside_the_language(clause: FrozenSet[Node]) -> Optional[str]:
+    """What ``clause`` holds that is no part of a clause, in words, or None.
+
+    Every walk below has a case for each term the clausal form can hold, and only for
+    those, so anything else is named here instead of being compared by accident.
+    """
+    for literal in clause:
+        parsed = _lit_atom_polarity(literal)
+        if parsed is None:
+            return f"{literal!r} is not a literal (an atom or the negation of one)"
+        for argument in parsed[0].args:
+            for node in argument.walk():
+                if not isinstance(node, (Variable, Constant, Number, Function, Measure)):
+                    return (f"{type(node).__name__} {node.to_unicode_str()} is no term of a "
+                            "clause")
     return None
 
 
@@ -653,17 +700,16 @@ def _match_term(pattern: Node, target: Node, subst: Dict[str, Node]) -> Optional
         extended = dict(subst)
         extended[pattern.name] = target
         return extended
-    if isinstance(pattern, Function):
-        if (not isinstance(target, Function)
-                or pattern.name != target.name
-                or len(pattern.args) != len(target.args)):
+    parts, target_parts = _split(pattern), _split(target)
+    if parts is None or target_parts is None:
+        return subst if pattern == target else None
+    if parts[0] != target_parts[0]:
+        return None
+    for p_arg, t_arg in zip(parts[1], target_parts[1]):
+        subst = _match_term(p_arg, t_arg, subst)
+        if subst is None:
             return None
-        for p_arg, t_arg in zip(pattern.args, target.args):
-            subst = _match_term(p_arg, t_arg, subst)
-            if subst is None:
-                return None
-        return subst
-    return subst if pattern == target else None
+    return subst
 
 
 def _term_at(node: Node, position: Tuple[int, ...]) -> Node:
@@ -995,9 +1041,14 @@ def verify_resolution_proof(derivation: "ResolutionDerivation") -> ResolutionChe
     Stops at the first failure and reports it as ``"step N: reason"``.
     ``refuted`` tracks, independently of ``ok``, whether some step verified
     *before* any failure derives the empty clause.
+
+    A step whose clause holds something that is no part of a clause (a quantifier, a
+    cardinality term, …) fails with that reason.
     """
     clause_by_index: Dict[int, FrozenSet[Node]] = {}
     refuted = False
+    inputs = tuple(_normalize_clause(c) for c in derivation.inputs
+                   if _outside_the_language(c) is None)
 
     for pos, step in enumerate(derivation.steps):
         expected_index = pos + 1
@@ -1038,8 +1089,18 @@ def verify_resolution_proof(derivation: "ResolutionDerivation") -> ResolutionChe
                     f"smaller indices)",
                     refuted)
 
+        foreign = _outside_the_language(
+            step.clause | {l for l in (step.eq_literal, step.target_literal) if l is not None})
+        if foreign is not None:
+            return ResolutionCheckResult(
+                False, step.index, f"step {step.index}: {foreign}", refuted)
+        step = replace(
+            step, clause=_normalize_clause(step.clause),
+            eq_literal=step.eq_literal and _normalize_literal(step.eq_literal),
+            target_literal=step.target_literal and _normalize_literal(step.target_literal))
+
         if step.rule == "input":
-            err = _check_input_step(step, derivation.inputs)
+            err = _check_input_step(step, inputs)
         elif step.rule == "resolve":
             i, j = step.parents
             err = _check_resolve_step(step, clause_by_index[i], clause_by_index[j])

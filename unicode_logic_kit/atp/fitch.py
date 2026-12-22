@@ -62,7 +62,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from ..fol.nodes import (
     Node, Atom, Not, And, Or, Implies, Iff, Quantifier,
-    Variable, Constant, Number, Function,
+    Variable, Constant, Number, Function, Measure,
     SortedQuantifier, SortedConstant, LambdaVar,
     Count, Cardinality, SortedCount, SortedCardinality, SlashedExists,
     Box, Diamond, Knows, Believes,
@@ -822,7 +822,7 @@ def _q_kind(node: Node) -> Optional[str]:
 
 def _is_term(node: Node) -> bool:
     """Return True iff ``node`` is a first-order term (a legal instantiation)."""
-    return isinstance(node, (Variable, Constant, Number, Function, SortedConstant))
+    return isinstance(node, (Variable, Constant, Number, Function, Measure, SortedConstant))
 
 
 def _free_vars(node: Node) -> set:
@@ -839,6 +839,42 @@ def _free_vars(node: Node) -> set:
 #: binder tuple in :func:`unicode_logic_kit.fol._msfl_nodes.free_variables`.
 _VAR_BINDERS = (Quantifier, SortedQuantifier, Count, Cardinality,
                 SortedCount, SortedCardinality, SlashedExists)
+
+
+def closed_terms(formula: Node) -> set:
+    """The first-order terms of ``formula`` that are closed once its free variables are
+    read as constants: what a proof search may instantiate a quantifier at.
+
+    A variable that is free in ``formula`` is a parameter of the problem, one unknown but
+    fixed element, so it is a term of the pool like a constant, and so is every
+    application over it (``f(x)`` in ``P(f(x))``). A numeral, a measure term and every
+    closed subterm of a larger term belong to it too. A term that holds a variable a
+    quantifier of ``formula`` binds does not: it denotes nothing outside that scope.
+    """
+    found: set = set()
+
+    def walk(node: Node, bound: frozenset) -> None:
+        if isinstance(node, _VAR_BINDERS):
+            walk(node.formula, bound | {node.variable})
+            return
+        if _is_term(node) and not (_free_vars(node) & bound):
+            found.add(node)
+        for child in node._child_nodes():
+            walk(child, bound)
+
+    walk(formula, frozenset())
+    return found
+
+
+def _term_rank(term: Node) -> int:
+    """0 for a term without a parameter, 1 for a parameter itself, 2 for a term over one.
+
+    The order in which the searches fill their term pools: the witnesses that need no
+    unknown element come first.
+    """
+    if isinstance(term, Variable):
+        return 1
+    return 2 if _free_vars(term) else 0
 
 
 def _subst_var(formula: Node, var: Variable, replacement: Node) -> Node:
