@@ -14,7 +14,8 @@ Verdict layer as ``Verdict.countermodel`` / ``CountermodelResult.model``:
 * :class:`~unicode_logic_kit.semantics.kripke.KripkeModel` — a possible-worlds
   countermodel. Reported: the number of worlds, the edges of every named
   accessibility relation, and the atoms true at each world. If ``formula`` is
-  supplied and can actually be evaluated at world 0
+  supplied, the model has a world 0 (the root the kit's own searches build) and
+  the formula can actually be evaluated there
   (:func:`~unicode_logic_kit.semantics.kripke.satisfies_modal`), a closing
   sentence names whether it fails there — see the honesty note below.
 * :class:`~unicode_logic_kit.semantics.tarski.Structure` — a finite first-order
@@ -177,8 +178,8 @@ def _explain_kripke(model: KripkeModel, formula: Optional[Node],
     4. If ``formula`` is given and ``satisfies_modal(formula, model, 0)``
        actually evaluates to ``False``, the fixed sentence
        "At world 0 the formula fails." — omitted (not guessed) whenever the
-       evaluation is not evaluable at all (see ``_NOT_EVALUABLE``) or returns
-       ``True``.
+       model has no world 0, the evaluation is not evaluable at all (see
+       ``_NOT_EVALUABLE``) or it returns ``True``.
     """
     worlds = _safe_sorted(model.worlds)
     sentences: List[str] = [
@@ -209,7 +210,7 @@ def _explain_kripke(model: KripkeModel, formula: Optional[Node],
         else:
             sentences.append(f"At world {_s(w)}, no atoms are true.")
 
-    if formula is not None:
+    if formula is not None and 0 in model.worlds:
         try:
             value = satisfies_modal(formula, model, 0)
         except _NOT_EVALUABLE:

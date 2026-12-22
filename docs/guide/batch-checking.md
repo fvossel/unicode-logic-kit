@@ -186,8 +186,9 @@ print(len(first.rows), len(second.rows), second.skipped)
 pairs the resume passed over, so the difference between the call and the file is
 never silent. Pass `resume=False` to redo everything.
 
-A truncated final line — the normal shape of an interrupted run — is ignored
-rather than raising: the pair it described simply gets redone.
+A truncated final line — the normal shape of an interrupted run — is cut off
+before the first new row is written: the pair it described simply gets redone. A
+definition that did not parse is recorded once, however often the run is resumed.
 
 ## A summary, not a row dump
 
