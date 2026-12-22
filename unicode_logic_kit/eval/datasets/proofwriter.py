@@ -205,12 +205,13 @@ import re
 from pathlib import Path
 from typing import Dict, FrozenSet, Iterator, List, Optional, Tuple, Union
 
+from ...fol._identifiers import is_bare_constant, is_predicate_name
 from ...fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Variable, Constant, substitute,
 )
 from ...fol._msfl_nodes import key_text
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, NameTable, _register_dataset_info
 from . import _proofwriter_proof as _proof
 
 __all__ = [
@@ -368,7 +369,10 @@ def load_proofwriter(path: Union[str, Path], *,
 #   * the placeholder words something/someone/somebody are RULE VARIABLES:
 #     every rule quantifies universally over each distinct placeholder it
 #     uses — ∀x (Young(x) → White(x)); a rule without placeholders stays a
-#     ground implication;
+#     ground implication. In a bare triple, a fact or a question, they are
+#     existential: "Something is white" is ∃x White(x);
+#   * two different words of one theory never become one name: "Bob" next to "bob"
+#     is refused (recorded in meta["fol_conversion_error"]);
 #   * a rule ((c1 … cn) -> d) becomes (c1 ∧ … ∧ cn) → d under those
 #     quantifiers.
 #
@@ -399,9 +403,6 @@ _REPR_TOKEN_RE = re.compile(r'\(|\)|->|"[^"]*"')
 #: rule triple). Every DISTINCT placeholder in one rule gets its own
 #: universally quantified variable, in order of first appearance: x, y, z.
 _PLACEHOLDER_WORDS = ("something", "someone", "somebody")
-
-_KIT_PRED_RE = re.compile(r"[A-Z][a-zA-Z0-9]*\Z")
-_KIT_CONST_RE = re.compile(r"[a-z][a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*\Z")
 
 
 def _tokenise_representation(rep: str) -> List[str]:
@@ -441,47 +442,58 @@ def _camel(words: List[str]) -> str:
     return words[0] + "".join(w[0].upper() + w[1:] for w in words[1:] if w)
 
 
-def _to_predicate_name(word: str) -> str:
+def _words(word: str, what: str) -> List[str]:
     parts = [p for p in re.split(r"[\s\-]+", word.strip()) if p]
     if not parts:
-        raise ValueError("proofwriter: empty predicate word")
-    joined = _camel(parts)
+        raise ValueError(f"proofwriter: empty {what} word")
+    return parts
+
+
+def _to_predicate_name(word: str, names: NameTable) -> str:
+    joined = _camel(_words(word, "predicate"))
     name = joined[0].upper() + joined[1:]
-    if not _KIT_PRED_RE.match(name):
+    if not is_predicate_name(name):
         raise ValueError(
             f"proofwriter: {word!r} does not map to a legal kit predicate "
             f"(got {name!r})")
-    return name
+    return names.claim("predicate", " ".join(word.split()), name)
 
 
-def _to_constant_name(word: str) -> str:
-    parts = [p for p in re.split(r"[\s\-]+", word.strip()) if p]
-    if not parts:
-        raise ValueError("proofwriter: empty entity word")
-    joined = _camel(parts)
+def _to_constant_name(word: str, names: NameTable) -> str:
+    joined = _camel(_words(word, "entity"))
     name = joined[0].lower() + joined[1:]
-    if not _KIT_CONST_RE.match(name):
+    if not is_bare_constant(name):
         raise ValueError(
             f"proofwriter: entity {word!r} does not map to a legal kit "
             f"constant (got {name!r} — single-letter entities would lex as "
             "variables and are refused)")
-    return name
+    return names.claim("entity", " ".join(word.split()), name)
 
 
-def _term_for(word: str, variables: "Dict[str, Variable]") -> Node:
-    lowered = word.strip().lower()
-    if lowered in _PLACEHOLDER_WORDS:
-        if lowered not in variables:
+def _is_placeholder(word: str) -> bool:
+    return word.strip().lower() in _PLACEHOLDER_WORDS
+
+
+def _term_for(word: str, variables: "Dict[str, Variable]", names: NameTable,
+              occurrence: str = "") -> Node:
+    """The term of one entity word. A placeholder word is the variable of that word, or of
+    the word and its ``occurrence`` where each occurrence speaks of an individual of its own."""
+    if _is_placeholder(word):
+        key = word.strip().lower() + occurrence
+        if key not in variables:
             if len(variables) >= 3:
                 raise ValueError(
                     "proofwriter: more than three distinct placeholder "
                     "words in one rule — outside the documented convention")
-            variables[lowered] = Variable("xyz"[len(variables)])
-        return variables[lowered]
-    return Constant(_to_constant_name(word))
+            variables[key] = Variable("xyz"[len(variables)])
+        return variables[key]
+    return Constant(_to_constant_name(word, names))
 
 
-def _triple_to_node(parsed, variables: "Dict[str, Variable]") -> Node:
+def _triple_to_node(parsed, variables: "Dict[str, Variable]", names: NameTable,
+                    apart: bool = False) -> Node:
+    """One triple as a literal. ``apart`` gives a placeholder word in object position a variable
+    other than the one it has in subject position."""
     if (not isinstance(parsed, list) or len(parsed) != 4
             or any(not isinstance(p, str) for p in parsed)):
         raise ValueError(
@@ -491,25 +503,35 @@ def _triple_to_node(parsed, variables: "Dict[str, Variable]") -> Node:
     if polarity not in ("+", "-", "~"):
         raise ValueError(f"proofwriter: unknown polarity {polarity!r}")
     if predicate.strip().lower() == "is":
-        atom = Atom(_to_predicate_name(obj), (_term_for(subject, variables),))
+        atom = Atom(_to_predicate_name(obj, names), (_term_for(subject, variables, names),))
     else:
-        atom = Atom(_to_predicate_name(predicate),
-                    (_term_for(subject, variables), _term_for(obj, variables)))
+        atom = Atom(_to_predicate_name(predicate, names),
+                    (_term_for(subject, variables, names),
+                     _term_for(obj, variables, names, "/object" if apart else "")))
     return Not(atom) if polarity in ("-", "~") else atom
 
 
-def parse_proofwriter_representation(rep: str) -> Node:
+def parse_proofwriter_representation(rep: str, *, names: Optional[NameTable] = None) -> Node:
     """One ProofWriter ``representation`` string → a closed kit formula.
 
     Accepts both shapes the OWA distribution uses: a bare triple (fact or
     question) and a rule ``((cond …) -> conclusion)``. See the comment block
-    above for the exact translation convention; every distinct placeholder
-    word in a rule is universally quantified, so the result is always closed.
+    above for the exact translation convention. The result is always closed: every distinct
+    placeholder word in a rule is universally quantified, and a placeholder in a bare triple says
+    that there is such an individual, so it is existentially quantified ("Something is white"
+    is ``∃x White(x)``, "Something is not white" ``∃x ¬White(x)``), each occurrence on its own
+    ("Something chases something" is ``∃x ∃y Chases(x, y)``).
+
+    ``names`` holds the names of the example the string belongs to; pass one table for all strings of
+    an example, as the loader does, to have two different words never become one name.
 
     Raises:
-        ValueError: the string is not a well-formed representation, or a
-            name in it has no legal kit rendering.
+        ValueError: the string is not a well-formed representation, a
+            name in it has no legal kit rendering, or two different words of the example (``Bob``
+            and ``bob``) would be one name.
     """
+    if names is None:
+        names = NameTable("proofwriter")
     tokens = _tokenise_representation(rep)
     if not tokens:
         raise ValueError("proofwriter: empty representation")
@@ -524,15 +546,18 @@ def parse_proofwriter_representation(rep: str) -> Node:
         if not isinstance(conditions, list) or not conditions:
             raise ValueError(
                 f"proofwriter: rule without conditions: {rep!r}")
-        cond_nodes = [_triple_to_node(c, variables) for c in conditions]
+        cond_nodes = [_triple_to_node(c, variables, names) for c in conditions]
         body = cond_nodes[0]
         for extra in cond_nodes[1:]:
             body = And(body, extra)
-        node: Node = Implies(body, _triple_to_node(conclusion, variables))
+        node: Node = Implies(body, _triple_to_node(conclusion, variables, names))
         for var in reversed(list(variables.values())):
             node = Quantifier("∀", var, node)
         return node
-    return _triple_to_node(parsed, variables)
+    node = _triple_to_node(parsed, variables, names, apart=True)
+    for var in reversed(list(variables.values())):
+        node = Quantifier("∃", var, node)
+    return node
 
 
 def _named_entries(section: Optional[dict], prefix: str) -> "List[Tuple[str, dict]]":
@@ -614,10 +639,11 @@ def load_proofwriter_structured(
 
             fol_premises: "Tuple[str, ...]" = ()
             conversion_error: Optional[str] = None
+            theory_names = NameTable("proofwriter")
             if convert_fol:
                 try:
                     fol_premises = tuple(
-                        parse_proofwriter_representation(rep).to_unicode_str()
+                        parse_proofwriter_representation(rep, names=theory_names).to_unicode_str()
                         for rep in premise_reps)
                 except ValueError as exc:
                     conversion_error = f"{type(exc).__name__}: {exc}"
@@ -629,8 +655,10 @@ def load_proofwriter_structured(
                 q_error = conversion_error
                 if convert_fol and q_error is None:
                     try:
+                        # An example is the theory and ONE question, so no question sees the
+                        # names of another.
                         fol_conclusion = parse_proofwriter_representation(
-                            q_rep).to_unicode_str()
+                            q_rep, names=theory_names.copy()).to_unicode_str()
                     except ValueError as exc:
                         q_error = f"{type(exc).__name__}: {exc}"
 

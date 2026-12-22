@@ -320,27 +320,29 @@ def test_default_audit_leaves_only_the_genuine_arity_defect():
     assert not_ok == ["willow:7"]
 
 
-def test_repair_willow_formula_transliterates_accented_predicates():
-    """The other real naming-failure class (row_idx 15071's 'Café'): NFKD
-    folds é → e, first letter is already uppercase, result parses."""
+def test_repair_willow_formula_keeps_accented_predicates():
+    """row_idx 15071's 'Café' is a predicate name to the kit's grammar (it
+    was none when the corpus was measured), so the repair keeps it."""
     from unicode_logic_kit import api
     from unicode_logic_kit.eval.datasets.willow import repair_willow_formula
 
     node, mapping = repair_willow_formula("∃y (Café(y) ∧ Nice(y))")
     rendered = node.to_unicode_str()
-    assert rendered == "∃y (Cafe(y) ∧ Nice(y))"
-    assert mapping == {"predicates": {"Café": "Cafe"}, "terms": {}}
+    assert rendered == "∃y (Café(y) ∧ Nice(y))"
+    assert mapping == {"predicates": {}, "terms": {}}
     assert api.parse_any(rendered).ok
 
 
 def test_repair_willow_formula_refuses_name_collision():
-    """Injectivity guard: a formula using BOTH 'Café' and 'Cafe' as
-    predicates cannot be repaired — folding é→e would merge two distinct
-    source predicates."""
+    """Injectivity guard: a formula using BOTH 'iOS' and 'IOS' as
+    predicates cannot be repaired — upcasing the first letter would merge two
+    distinct source predicates. 'Café' and 'Cafe' are two legal names."""
     from unicode_logic_kit.eval.datasets.willow import repair_willow_formula
 
     with pytest.raises(ValueError, match="injective"):
-        repair_willow_formula("∃y (Café(y) ∧ Cafe(y))")
+        repair_willow_formula("∃y (iOS(y) ∧ IOS(y))")
+    node, _ = repair_willow_formula("∃y (Café(y) ∧ Cafe(y))")
+    assert node.to_unicode_str() == "∃y (Café(y) ∧ Cafe(y))"
 
 
 def test_repair_willow_formula_refuses_free_variables():

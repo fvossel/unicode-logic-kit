@@ -135,6 +135,11 @@ def _iter_sbn_paths(paths: Union[str, Path, Iterable[Union[str, Path]]]) -> Iter
         yield Path(p)
 
 
+def _language(path: Path) -> Optional[str]:
+    """The language code of ``<lang>.drs.sbn``, ``None`` for a file of another name."""
+    return path.name[: -len(".drs.sbn")] if path.name.endswith(".drs.sbn") else None
+
+
 def _doc_id(path: Path) -> Tuple[str, str, str]:
     """PMB's own ``p<NN>/d<NNNN>`` document identifier, read off ``path``'s two parent
     directories (the DOCUMENT directory, then the PART directory it sits in) — the
@@ -149,10 +154,9 @@ def _sibling_raw_text(sbn_path: Path) -> Optional[str]:
     file PMB ships alongside every ``<lang>.drs.sbn`` — BEST-EFFORT: ``None`` if that
     file is missing or empty (never raised; a missing raw sibling says nothing about
     whether the SBN itself, which is what this adapter is really reading, is usable)."""
-    name = sbn_path.name
-    if not name.endswith(".drs.sbn"):
+    lang = _language(sbn_path)
+    if lang is None:
         return None
-    lang = name[: -len(".drs.sbn")]
     raw_path = sbn_path.with_name(f"{lang}.raw")
     if not raw_path.is_file():
         return None
@@ -166,7 +170,9 @@ def load_pmb(paths: Union[str, Path, Iterable[Union[str, Path]]], *,
     """Read PMB SBN documents into :class:`DatasetExample` objects, one per document.
 
     Field mapping: ``id`` = the ``p<NN>/d<NNNN>`` fragment PMB itself addresses the
-    document by; ``nl_premises``/``fol_premises`` are always ``()`` (PMB annotates
+    document by, and ``p<NN>/d<NNNN>/<lang>`` when the files are of more than one language
+    (PMB is a PARALLEL corpus: a document and its translations share the fragment);
+    ``nl_premises``/``fol_premises`` are always ``()`` (PMB annotates
     single documents, not premise/conclusion pairs); ``nl_conclusion`` = the sibling
     ``<lang>.raw`` text (best-effort — see :func:`_sibling_raw_text` — ``None`` if
     absent); ``fol_conclusion`` = ``drs_to_fol(parse_sbn(text)[0]).to_unicode_str()``;
@@ -195,28 +201,34 @@ def load_pmb(paths: Union[str, Path, Iterable[Union[str, Path]]], *,
             iterable of local ``.drs.sbn`` file paths the caller already obtained.
             Nothing here downloads anything, matching every other adapter in this
             package.
-        known_bad_ids: ids (in the ``"pNN/dNNNN"`` form) to flag as ``known_bad`` — the
+        known_bad_ids: ids to flag as ``known_bad`` — the
             same caller-curated mechanic every adapter has; independent of, and not
-            inferred from, a document's own ``parse_error``.
+            inferred from, a document's own ``parse_error``. ``"pNN/dNNNN"`` flags the
+            document in every language, ``"pNN/dNNNN/<lang>"`` in that one, whichever
+            form the ``id`` has.
 
     Raises:
         ValueError: ``paths`` is a single path that is not a directory, or the same
-            document id is produced twice (a caller data-integrity problem — e.g. two
-            different release trees passed together — named rather than silently
+            document is produced twice in one language (a caller data-integrity problem —
+            e.g. two different release trees passed together — named rather than silently
             merged).
     """
     known_bad = frozenset(known_bad_ids) if known_bad_ids else frozenset()
     seen: set = set()
 
-    for sbn_path in _iter_sbn_paths(paths):
-        example_id, part, doc = _doc_id(sbn_path)
-        if example_id in seen:
+    sbn_paths = list(_iter_sbn_paths(paths))
+    several_languages = len({_language(sbn_path) for sbn_path in sbn_paths}) > 1
+    for sbn_path in sbn_paths:
+        document, part, doc = _doc_id(sbn_path)
+        lang = _language(sbn_path)
+        qualified = f"{document}/{lang}"
+        if qualified in seen:
             raise ValueError(
-                f"pmb: duplicate document id {example_id!r} (from {sbn_path}) — "
-                f"the same p<NN>/d<NNNN> was produced twice")
-        seen.add(example_id)
+                f"pmb: duplicate document id {document!r} (from {sbn_path}) — "
+                f"the same p<NN>/d<NNNN> was produced twice in the language {lang!r}")
+        seen.add(qualified)
+        example_id = qualified if several_languages else document
 
-        lang = sbn_path.name[: -len(".drs.sbn")] if sbn_path.name.endswith(".drs.sbn") else None
         text = sbn_path.read_text(encoding="utf-8")
         nl_conclusion = _sibling_raw_text(sbn_path)
 
@@ -237,6 +249,6 @@ def load_pmb(paths: Union[str, Path, Iterable[Union[str, Path]]], *,
             nl_conclusion=nl_conclusion,
             fol_conclusion=fol_conclusion,
             label=None,
-            known_bad=example_id in known_bad,
+            known_bad=document in known_bad or qualified in known_bad,
             meta=meta,
         )

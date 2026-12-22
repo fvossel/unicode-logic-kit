@@ -388,6 +388,12 @@ def _compiled(which: str):
     return re.compile(builder())
 
 
+def is_predicate_name(text) -> bool:
+    """Whether the PREDICATE terminal accepts ``text`` as one whole token (``Human``, ``Café``,
+    ``Has_part``)."""
+    return isinstance(text, str) and bool(_compiled("predicate").fullmatch(text))
+
+
 def is_variable_name(text) -> bool:
     """Whether the VARIABLE terminal accepts ``text`` as one whole token.
 

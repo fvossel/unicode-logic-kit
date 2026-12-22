@@ -362,6 +362,14 @@ _SECTION_RE = re.compile(r"@(\d+):")
 _ALLPROOFS_ENTRY_RE = re.compile(r"\s*(?P<text>.+?\.)\[(?P<term>[^\[\]]*)\]")
 
 
+def _either(one: "ProofNode", other: "ProofNode") -> "ProofNode":
+    """The alternatives of ``one`` and of ``other``, each once, as one node."""
+    alternatives = [alternative for node in (one, other)
+                    for alternative in (node.alts if isinstance(node, Or) else (node,))]
+    distinct = tuple(dict.fromkeys(alternatives))
+    return distinct[0] if len(distinct) == 1 else Or(distinct)
+
+
 def parse_all_proofs(text: str) -> "Dict[int, Dict[str, ProofNode]]":
     """The theory-wide ``allProofs`` string → ``{depth: {fact_text: node}}``.
 
@@ -381,10 +389,14 @@ def parse_all_proofs(text: str) -> "Dict[int, Dict[str, ProofNode]]":
     ``question["proofs"]`` from the structured route against the kit's own
     forward-chaining fixpoint.
 
+    A stratum whose header occurs again goes on where it stopped, and a fact that a
+    stratum lists more than once has all its derivations, as the alternatives of one
+    :class:`Or` in the order of the text (a derivation that is repeated is one alternative).
+
     Raises:
         ValueError: ``text`` contains material outside the
-            ``"@N: fact.[term] fact.[term] …"`` shape, naming the
-            unrecognised fragment and its stratum.
+            ``"@N: fact.[term] fact.[term] …"`` shape, in front of the first
+            header too, naming the unrecognised fragment and its stratum.
     """
     result: "Dict[int, Dict[str, ProofNode]]" = {}
     sections = list(_SECTION_RE.finditer(text))
@@ -392,12 +404,16 @@ def parse_all_proofs(text: str) -> "Dict[int, Dict[str, ProofNode]]":
         raise ValueError(
             f"proofwriter: allProofs string has no '@N:' section header at "
             f"all: {text!r}")
+    if text[:sections[0].start()].strip():
+        raise ValueError(
+            f"proofwriter: unrecognised material {text[:sections[0].start()]!r} in front of the "
+            f"first '@N:' section header of an allProofs string")
     for index, marker in enumerate(sections):
         depth = int(marker.group(1))
         start = marker.end()
         end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
         section = text[start:end]
-        entries: "Dict[str, ProofNode]" = {}
+        entries = result.setdefault(depth, {})
         pos = 0
         for entry in _ALLPROOFS_ENTRY_RE.finditer(section):
             if entry.start() != pos:
@@ -412,11 +428,12 @@ def parse_all_proofs(text: str) -> "Dict[int, Dict[str, ProofNode]]":
                     f"proofwriter: allProofs entry for {fact_text!r} at "
                     f"@{depth} looks like a failure witness ({term!r}), "
                     "which allProofs is not documented to ever contain")
-            entries[fact_text] = _parse_derivation_string(term)
+            derivation = _parse_derivation_string(term)
+            known = entries.get(fact_text)
+            entries[fact_text] = derivation if known is None else _either(known, derivation)
             pos = entry.end()
         if section[pos:].strip():
             raise ValueError(
                 f"proofwriter: unrecognised trailing material "
                 f"{section[pos:]!r} in allProofs @{depth} section")
-        result[depth] = entries
     return result

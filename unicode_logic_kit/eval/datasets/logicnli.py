@@ -180,7 +180,7 @@ import json
 from pathlib import Path
 from typing import FrozenSet, Iterator, Union
 
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, _register_dataset_info, string_list
 
 __all__ = ["load_logicnli"]
 
@@ -232,7 +232,7 @@ def _resolve_id(record: dict, line_no: int) -> str:
 
 def _example_from_record(record: dict, line_no: int,
                          known_bad_ids: FrozenSet[str]) -> DatasetExample:
-    premises_nl = tuple(record.get("premises_nl") or ())
+    premises_nl = string_list(record, "premises_nl", f"logicnli: line {line_no}")
     hypothesis_nl = record.get("hypothesis_nl")
     label = record.get("label")
     example_id = _resolve_id(record, line_no)
@@ -292,6 +292,7 @@ def load_logicnli(path: Union[str, Path], *,
         FileNotFoundError: ``path`` does not exist.
         json.JSONDecodeError: a non-blank line is not valid JSON — raised,
             not swallowed (a malformed dataset file must fail loudly).
+        ValueError: ``premises_nl`` is not a list of strings.
     """
     path = Path(path)
     with path.open("r", encoding="utf-8") as fh:

@@ -155,7 +155,7 @@ from ...semantics.model_eval import (
     evaluate_detailed, UninterpretedSymbol, UnsupportedNode,
 )
 from ...semantics.structures import FiniteStructure
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, _register_dataset_info, not_first_order, string_list
 
 __all__ = ["load_c3po", "DefinitionScore", "score_definition"]
 
@@ -188,15 +188,16 @@ def _example_from_record(record: dict, line_no: int,
     chebi_id = record.get("id")
     example_id = str(chebi_id) if chebi_id is not None else f"c3po:{line_no}"
     definition = record.get("definition")
-    positive_smiles = tuple(record.get("all_positive_examples") or ())
+    where = f"c3po: line {line_no}"
+    positive_smiles = string_list(record, "all_positive_examples", where)
 
     meta = {
         "chebi_id": chebi_id,
         "name": record.get("name"),
         "positive_smiles": positive_smiles,
-        "parents": tuple(record.get("parents") or ()),
+        "parents": string_list(record, "parents", where),
         "parents_count": record.get("parents_count"),
-        "xrefs": tuple(record.get("xrefs") or ()),
+        "xrefs": string_list(record, "xrefs", where),
         "xrefs_count": record.get("xrefs_count"),
         "all_positive_examples_count": record.get("all_positive_examples_count"),
     }
@@ -248,6 +249,9 @@ def load_c3po(path: Union[str, Path], *,
         FileNotFoundError: ``path`` does not exist.
         json.JSONDecodeError: a non-blank line is not valid JSON -- raised,
             not swallowed (a malformed dataset file must fail loudly).
+        ValueError: ``parents``, ``xrefs`` or ``all_positive_examples`` is not a
+            list of strings (a CSV cell that was not decoded is one string, and
+            ``"CCO"`` is not three molecules).
     """
     path = Path(path)
     with path.open("r", encoding="utf-8") as fh:
@@ -348,7 +352,7 @@ def _structure_for(
     """``cache[(smiles, naming, aromatic, computed)]``, building and inserting
     it first if absent.
 
-    The cache key is the FULL triple, not the bare SMILES string, because
+    The cache key (:data:`_CacheKey`) is not the bare SMILES string, because
     ``aromatic``/``computed`` are STRUCTURE-DETERMINING parameters, not
     incidental ones: :func:`unicode_logic_kit.chem.mol_to_structure` builds a
     genuinely different :class:`FiniteStructure` for the same SMILES
@@ -435,7 +439,8 @@ def _resolve_formula(formula: Union[Node, str], dialect: str) -> Node:
     Raises:
         TypeError: ``formula`` is neither a :class:`Node` nor a ``str``.
         ValueError: ``dialect`` is neither ``"tptp"`` nor ``"unicode"``; OR
-            the text does not parse AT ALL under the chosen dialect -- this
+            the text does not parse AT ALL under the chosen dialect, or parses
+            as something other than first-order logic -- this
             is a HARD, IMMEDIATE failure (there is nothing any molecule
             could be evaluated against), deliberately NOT reported as a
             per-molecule error the way an :class:`~unicode_logic_kit.
@@ -474,6 +479,11 @@ def _resolve_formula(formula: Union[Node, str], dialect: str) -> Node:
             raise ValueError(
                 "c3po.score_definition: formula did not parse under "
                 f"dialect='unicode' ({detail}): {formula!r}")
+        misread = not_first_order(parsed.formula)
+        if misread is not None:
+            raise ValueError(
+                "c3po.score_definition: a molecule is a first-order structure, and "
+                f"{formula!r} is no first-order formula: {misread}")
         return to_chemlog_names(parsed.formula)
 
     raise ValueError(
@@ -595,9 +605,11 @@ def score_definition(
         aromatic / computed: forwarded to
             :func:`~unicode_logic_kit.chem.mol_to_structure` for every
             molecule this call builds a structure for.
-        structure_cache: a caller-owned, mutable
-            ``{(smiles, aromatic, computed): structure}`` dict, extended IN
-            PLACE -- the key is the FULL triple, not the bare SMILES, because
+        structure_cache: a caller-owned, mutable dict, extended IN PLACE, or a
+            :class:`~unicode_logic_kit.chem.cache.StructureCache`. Its keys are
+            those of :data:`unicode_logic_kit.chem.cache.CacheKey`,
+            ``(smiles, naming, aromatic, computed)`` with ``naming="chemlog"``
+            here -- not the bare SMILES, because
             ``aromatic``/``computed`` are structure-determining parameters
             (see :func:`_structure_for`'s own docstring): a SMILES cached
             under one ``aromatic=``/``computed=`` combination is never
