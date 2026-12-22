@@ -140,6 +140,7 @@ import z3
 from ..fol.nodes import And, Node
 from .nilsson import (
     ProbConstraint,
+    _check,
     _eval,
     _infeasible_error,
     _to_z3_bool,
@@ -328,7 +329,7 @@ def _solve_dual(rows: Sequence[_Row], columns: Sequence[_World],
         if row.rhs != 0:
             objective = objective + z3.RealVal(row.rhs) * yi
     opt.maximize(objective)
-    if opt.check() != z3.sat:
+    if _check(opt) != z3.sat:
         raise _unverified_error("the restricted dual LP was reported unsatisfiable, "
                                 "although y = 0, lambda = 0 satisfies it")
     model = opt.model()
@@ -373,7 +374,7 @@ def _propose_world(atom_list: Sequence[str], rows: Sequence[_Row], y: Sequence[F
     atom_vars = {a: z3.Bool(f"nilsson_cg!atom_{i}") for i, a in enumerate(atom_list)}
     opt = z3.Optimize()
     opt.maximize(_z3_reduced_cost(atom_vars, rows, y, lam, cost_z3_of))
-    if opt.check() != z3.sat:
+    if _check(opt) != z3.sat:
         return None
     return _world_of(opt.model(), atom_list, atom_vars)
 
@@ -390,7 +391,7 @@ def _find_violating_world(atom_list: Sequence[str], rows: Sequence[_Row], y: Seq
     atom_vars = {a: z3.Bool(f"nilsson_cg!atom_{i}") for i, a in enumerate(atom_list)}
     solver = z3.Solver()
     solver.add(_z3_reduced_cost(atom_vars, rows, y, lam, cost_z3_of) > 0)
-    result = solver.check()
+    result = _check(solver)
     if result == z3.unsat:
         return None
     if result != z3.sat:
@@ -478,7 +479,7 @@ def _solve_restricted_primal(rows: Sequence[_Row], columns: Sequence[_World],
     obj_terms = [z3.RealVal(cost_of(w)) * pi for w, pi in zip(columns, p) if cost_of(w) != 0]
     objective = z3.Sum(obj_terms) if obj_terms else z3.RealVal(0)
     opt.minimize(objective)
-    if opt.check() != z3.sat:
+    if _check(opt) != z3.sat:
         raise _unverified_error("the restricted primal LP was reported infeasible although "
                                 "phase 1 had exhibited a feasible distribution over these columns")
     model = opt.model()
@@ -515,7 +516,7 @@ def _has_feasible_distribution(rows: Sequence[_Row], columns: Sequence[_World]) 
         terms = [z3.RealVal(row.coeff_of(w)) * pi for w, pi in zip(columns, p) if row.coeff_of(w) != 0]
         lhs = z3.Sum(terms) if terms else z3.RealVal(0)
         solver.add(lhs >= z3.RealVal(row.rhs))
-    if solver.check() != z3.sat:
+    if _check(solver) != z3.sat:
         return False
     model = solver.model()
     weights = [_z3_to_fraction(model.eval(pi, model_completion=True)) for pi in p]

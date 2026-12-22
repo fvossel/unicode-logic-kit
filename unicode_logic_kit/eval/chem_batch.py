@@ -58,9 +58,10 @@ from typing import (
 )
 
 from ..chem.cache import StructureBuildError, StructureCache
-from ..fol.nodes import Atom, Node
+from ..fol.nodes import Node
+from ._jsonl import append_rows, finish_last_line
 from ..semantics.model_eval import (
-    evaluate_detailed, UninterpretedSymbol, UnsupportedNode,
+    _requirements, evaluate_detailed, UninterpretedSymbol, UnsupportedNode,
 )
 
 __all__ = ["ChemBatchResult", "check_definitions"]
@@ -143,6 +144,10 @@ def _resolve(formula: Union[Node, str], dialect: str) -> Node:
 def _unknown_predicates(formula: Node, structure) -> List[str]:
     """Predicates the formula uses that this structure does not interpret.
 
+    Exactly the ones the evaluator would refuse the formula for (it is asked what the formula
+    needs): a truth constant, an identity or a comparison with a cardinality is no predicate of
+    the structure.
+
     Informational, never fatal. A ChEBI class definition legitimately names
     OTHER class predicates (``carboxylicAcid``, ``lipid``) that no molecule
     structure can decide — they have to be unfolded first — and refusing the
@@ -150,19 +155,16 @@ def _unknown_predicates(formula: Node, structure) -> List[str]:
     per definition turns a wall of identical per-row ``eval_error``s into one
     actionable line.
     """
-    unknown = set()
-    for part in formula.walk():
-        if isinstance(part, Atom) and part.predicate not in ("=", "≠"):
-            if not structure.interprets(part.predicate, len(part.args)):
-                unknown.add(f"{part.predicate}/{len(part.args)}")
-    return sorted(unknown)
+    return sorted(f"{name}/{arity}" for kind, name, arity in _requirements(formula)
+                  if kind == "predicate" and not structure.interprets(name, arity))
 
 
 def _existing_pairs(path: str) -> set:
     """``(def_id, smiles)`` pairs already in the results file.
 
     A truncated final line (the normal shape of an interrupted run) is
-    ignored rather than raising: the pair it described simply gets redone.
+    ignored rather than raising: the pair it described simply gets redone. A
+    definition that did not parse is there as ``(def_id, None)``.
     """
     pairs = set()
     if not os.path.exists(path):
@@ -222,7 +224,8 @@ def check_definitions(
             One is created if omitted; pass your own to share it across calls
             (that is where the speed-up lives).
         resume: skip ``(def_id, smiles)`` pairs already present in
-            ``results_path``.
+            ``results_path``, and a definition that does not parse whose
+            ``parse_error`` row is there already.
         progress: called as ``(def_id, index, total)`` after each definition.
 
     Returns:
@@ -276,6 +279,8 @@ def check_definitions(
         except ValueError:
             pass    # a bad FIRST molecule is data; it gets its own row below
 
+    if results_path:
+        finish_last_line(results_path)      # what an interrupted run left
     done = _existing_pairs(results_path) if (resume and results_path) else set()
     rows: List[dict] = []
     counts: Dict[str, int] = {status: 0 for status in _STATUSES}
@@ -290,13 +295,16 @@ def check_definitions(
         try:
             formula = _resolve(raw_formula, dialect)
         except Exception as exc:   # noqa: BLE001 — every parser has its own
-            row = {"def_id": def_id, "smiles": None, "status": "parse_error",
-                   "holds": None, "steps": None, "exhausted": None,
-                   "witness": None, "error_kind": type(exc).__name__,
-                   "error_msg": str(exc)[:400], "ms": None, "cached": None}
-            record(row)
-            slab.append(row)
-            _flush(results_path, slab)
+            if (def_id, None) in done:
+                skipped += 1
+            else:
+                row = {"def_id": def_id, "smiles": None, "status": "parse_error",
+                       "holds": None, "steps": None, "exhausted": None,
+                       "witness": None, "error_kind": type(exc).__name__,
+                       "error_msg": str(exc)[:400], "ms": None, "cached": None}
+                record(row)
+                slab.append(row)
+                _flush(results_path, slab)
             if progress:
                 progress(def_id, index, len(prepared))
             continue
@@ -365,9 +373,7 @@ def _flush(results_path: Optional[str], slab: List[dict]) -> None:
     """
     if not results_path or not slab:
         return
-    with io.open(results_path, "a", encoding="utf-8", newline="\n") as handle:
-        for row in slab:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    append_rows(results_path, slab)
 
 
 # ---------------------------------------------------------------------------

@@ -109,6 +109,10 @@ class FiniteStructure:
 
     def __post_init__(self):
         object.__setattr__(self, "domain", tuple(self.domain))
+        if not self.domain:
+            raise ValueError(
+                "FiniteStructure: the domain is empty — a first-order structure has at least "
+                "one individual, and over none every universal sentence would hold")
         if len(set(self.domain)) != len(self.domain):
             raise ValueError("FiniteStructure: domain has duplicate individuals")
         object.__setattr__(self, "extensions", _freeze(dict(self.extensions)))

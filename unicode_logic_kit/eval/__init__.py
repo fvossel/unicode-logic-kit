@@ -48,7 +48,7 @@ from .explain import explain_countermodel, explain_proof
 from .metric_hf import compute_fol_metrics
 from .converses import ConverseDeclaration, validate_converses, converse_axioms
 from .theory_check import (
-    Definitions, CyclicDefinition, UnfoldDepthExceeded,
+    Definitions, CyclicDefinition, UnfoldDepthExceeded, UnfoldSizeExceeded,
     dependency_graph, find_cycles, unfold,
     SatisfiabilityResult, check_satisfiable,
     SubsumptionResult, check_subsumption,
@@ -85,7 +85,7 @@ __all__ = [
     # Deductive checks over a set of predicate DEFINITIONS: cycles, dead
     # (unsatisfiable) definitions, subclass ⊨ superclass — with a
     # countermodel whenever the answer is "no", not just "not proved".
-    "Definitions", "CyclicDefinition", "UnfoldDepthExceeded",
+    "Definitions", "CyclicDefinition", "UnfoldDepthExceeded", "UnfoldSizeExceeded",
     "dependency_graph", "find_cycles", "unfold",
     "SatisfiabilityResult", "check_satisfiable",
     "SubsumptionResult", "check_subsumption",

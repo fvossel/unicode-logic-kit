@@ -331,8 +331,8 @@ class TestOrderComparisonNumericFallback:
     """Regression for the C24 review finding: an order comparison
     (``< > ≤ ≥``) with NO declared extension over a NUMERIC domain must fall
     back to the real numeric relation (tarski._order_value's rule 3), not to
-    "no extension declared means empty" -- see asp_models._AspEncoder's
-    _order_numeric_extension and its callers' docstrings for the fix.
+    "no extension declared means empty" -- see Structure.extension, the
+    accessor every reader of a structure shares.
     """
 
     def test_forall_block_over_undeclared_less_than(self):
@@ -367,7 +367,7 @@ class TestOrderComparisonNumericFallback:
         # Unlike the cases above (the order comparison sits OUTSIDE the SO
         # predicate's own occurrence), this puts '<' genuinely inside the
         # quantified body: P(x) is chosen to hold only where x < b also
-        # holds -- exercises _order_numeric_extension on a body the SO
+        # holds -- exercises the numeric reading on a body the SO
         # choice rule and the order-comparison pinning coexist in.
         f = SecondOrderQuantifier(
             "∃", "P", 1,

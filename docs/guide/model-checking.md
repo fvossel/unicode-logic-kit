@@ -95,7 +95,8 @@ This is deliberate. A structure is a *complete* description of its domain, so a
 symbol it does not interpret is a bug in the query, not a fact about the world.
 Reading it as `False` — the tempting default — turns a typo into a confident wrong
 answer, and in a scoring run that wrong answer looks exactly like a correct
-negative.
+negative. The whole formula is checked before any of it is evaluated, so the symbol
+is reported also where a false conjunct before it already settles the answer.
 
 ## Explanations, budgets and honest UNKNOWN
 
@@ -124,7 +125,9 @@ print(bad.failing_conjunct.to_unicode_str())  # → ∃x (O(x) ∧ ∃y (O(y) �
 
 `witness` is only ever set when the answer is `True`, `failing_conjunct` only when
 it is `False`; both are best-effort — a conjunction pins the conjunct that broke,
-a bare universal can only point at itself.
+a bare universal can only point at itself. Two quantifiers that use one variable name
+are two variables, and the witness keeps their values apart: `∃x P(x) ∧ ∃x Q(x)` is
+witnessed by `{'x': …, 'x_2': …}`, numbered in the order of the formula.
 
 A `budget` caps the number of evaluation steps. When it runs out the result is
 `holds=None` with `exhausted=True` — UNKNOWN, never `False`:

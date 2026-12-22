@@ -307,7 +307,9 @@ argument that bridges a declared argument-permutation relationship — e.g.
 guess (guessing converses from lexical similarity alone would just as
 happily "forgive" a genuine subject/object-swap translation error; see
 {mod}`unicode_logic_kit.eval.converses`'s module docstring for the full
-reasoning). Only the SOLVER level of `equivalence` ever honours it, and the
+reasoning). The two declared predicates are not matched with each other by
+name either: with this declaration `Loves(alice, bob)` and `LovedBy(alice, bob)`
+come out not equivalent. Only the SOLVER level of `equivalence` ever honours it, and the
 result is tagged with its own `method_used` value,
 `"solver_modulo_converses"`, so it never gets silently merged into a plain
 `"solver"` verdict. Each declaration is

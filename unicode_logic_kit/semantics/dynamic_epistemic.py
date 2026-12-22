@@ -56,18 +56,12 @@ def announce(model: KripkeModel, formula: Node) -> KripkeModel:
 
     The result keeps exactly the worlds where ``formula`` is true (under
     :func:`satisfies_modal`); every relation is restricted to those survivors and the
-    valuation (and per-world object domains, if any) likewise. Inputs are not mutated.
+    valuation (and per-world object domains, if any) likewise. A nominal keeps its world if
+    that world survives; one whose world is deleted names nothing any more, and evaluating a
+    formula that needs it raises. Inputs are not mutated.
     """
-    survivors = frozenset(w for w in model.worlds if satisfies_modal(formula, model, w))
-    relations = {
-        name: {(a, b) for (a, b) in edges if a in survivors and b in survivors}
-        for name, edges in model.relations.items()
-    }
-    valuation = {w: set(model.atoms_true_at(w)) for w in survivors}
-    domains = None
-    if model.domains is not None:
-        domains = {w: set(model.domains.get(w, frozenset())) for w in survivors}
-    return KripkeModel(survivors, relations, valuation, domains=domains)
+    return model.replaced(
+        worlds=[w for w in model.worlds if satisfies_modal(formula, model, w)])
 
 
 def box_announce(model: KripkeModel, world: Any, announcement: Node, post: Node) -> bool:

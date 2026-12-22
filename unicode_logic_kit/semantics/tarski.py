@@ -151,6 +151,19 @@ def _table_key_problems(constants: Mapping[Any, Any], functions: Mapping[Any, An
     return problems
 
 
+def _distinct(values: Iterable[Any]) -> Tuple[Any, ...]:
+    """``values`` as a tuple in their order, each one once (by equality).
+
+    A domain and a sort are sets, given as any iterable: a repeated element is one
+    individual, and nothing that counts may see it twice.
+    """
+    seen: List[Any] = []
+    for value in values:
+        if value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
+
 class Structure:
     """A first-order structure (model / "world") over a non-empty domain.
 
@@ -176,7 +189,8 @@ class Structure:
             ``< > ≤ ≥``, which fall back to arithmetic when both operands
             evaluate to numbers — see :func:`_order_value`.
         sorts: maps a sort name (str) to its universe — a NON-EMPTY subset of
-            the domain. Used by :class:`SortedQuantifier`, the sorted counting
+            the domain (stored like the domain: in the order given, duplicates
+            dropped). Used by :class:`SortedQuantifier`, the sorted counting
             quantifiers and cardinality terms to restrict the range, and read
             by an atom ``S(t)`` over a name ``S`` that is a sort and has no
             predicate table of its own: a sort and the unary predicate of the
@@ -222,13 +236,9 @@ class Structure:
                 message names each offending key and what to write instead.
         """
         # Deduplicate while preserving order; reject an empty domain.
-        seen = []
-        for d in domain:
-            if d not in seen:
-                seen.append(d)
-        if not seen:
+        self.domain: Tuple[Any, ...] = _distinct(domain)
+        if not self.domain:
             raise ValueError("Structure domain must be non-empty.")
-        self.domain: Tuple[Any, ...] = tuple(seen)
 
         problems = _table_key_problems(constants or {}, functions or {},
                                        predicates or {}, sorts or {})
@@ -239,7 +249,7 @@ class Structure:
         self.functions: Dict[Tuple[str, int], Union[Callable, Mapping]] = dict(functions or {})
         self.predicates: Dict[Tuple[str, int], Any] = dict(predicates or {})
         self.sorts: Dict[str, Tuple[Any, ...]] = {
-            name: tuple(universe) for name, universe in (sorts or {}).items()
+            name: _distinct(universe) for name, universe in (sorts or {}).items()
         }
         # sort name -> the objects (universe, predicate table, domain) the laws
         # on that sort were last verified against; see sort_universe.
@@ -316,11 +326,47 @@ class Structure:
         verified = self._verified_sorts.get(sort)
         if (verified is None or verified[0] is not universe
                 or verified[1] is not predicate or verified[2] is not self.domain):
+            # A universe assigned after the structure was built is a set too.
+            universe = self.sorts[sort] = _distinct(universe)
             problems = _sort_problems(self, sort)
             if problems:
                 raise IllegalStructureError("; ".join(problems))
             self._verified_sorts[sort] = (universe, predicate, self.domain)
         return universe
+
+    def extension(self, name: str, arity: int) -> Any:
+        """The relation the predicate ``name/arity`` denotes: a container of argument tuples.
+
+        The one place that says what a predicate means here, for every reader of a
+        structure. In this order:
+
+        1. the declared table ``predicates[(name, arity)]`` (for a nullary predicate, whose
+           table is a truth value, ``{()}`` for true and the empty relation for false);
+        2. for a unary name that is a sort of the structure, the sort's universe, one
+           1-tuple per member: a sort and the unary predicate of its name are one symbol (a
+           structure that has both must give them one extension);
+        3. for a binary order comparison ``< > ≤ ≥``, the numeric order between the numbers
+           of the domain (see :func:`_order_value`);
+        4. the empty relation.
+
+        Raises:
+            IllegalStructureError: ``name`` is a sort that breaks a law of
+                :meth:`sort_universe`.
+        """
+        table = self.predicates.get((name, arity))
+        if arity == 0:
+            return frozenset({()}) if table else frozenset()
+        if arity == 1 and name in self.sorts:
+            universe = self.sort_universe(name)
+            if table is None:
+                return frozenset((d,) for d in universe)
+        if table is not None:
+            return table
+        if arity == 2 and name in _ORDER_COMPARISONS:
+            holds = _ORDER_OPS[name]
+            numbers = [d for d in self.domain if _is_number(d)]
+            return frozenset((a, b) for a in numbers for b in numbers if holds(a, b))
+        return frozenset()
 
 
 def _sort_problems(structure: Structure, name: str) -> List[str]:
@@ -658,24 +704,52 @@ def term_value(term: Node, structure: Structure, assignment: Mapping[str, Any]) 
     )
 
 
+#: What evaluates the formula inside a term: ``(formula, structure, assignment) -> bool``.
+#: A cardinality term holds a formula, so an evaluator that delegates an atom hands on its own
+#: way to evaluate one. The second- and third-order evaluators bind predicates, and a
+#: predicate bound around ``|{x : P(x)}|`` is bound inside it.
+Evaluate = Callable[[Node, Structure, Mapping[str, Any]], bool]
+
+
 def _witnesses(
     binder: Node,
     structure: Structure,
     assignment: Mapping[str, Any],
+    evaluate: Evaluate,
 ) -> Iterable[Any]:
     """Yield the individuals in ``binder``'s range that satisfy its matrix.
 
     Shared by the counting quantifiers and the cardinality terms: both bind one
     variable over a matrix and differ only in what they do with the witnesses. A
     sorted binder ranges over its sort's universe, an unsorted one over the domain.
+    ``evaluate`` is the caller's own evaluation of the matrix (see :data:`Evaluate`).
     """
     universe = (structure.sort_universe(binder.sort)
                 if isinstance(binder, (SortedCount, SortedCardinality))
                 else structure.domain)
     name = binder.variable.name
     for d in universe:
-        if _evaluate(binder.formula, structure, _extend(assignment, name, d)):
+        if evaluate(binder.formula, structure, _extend(assignment, name, d)):
             yield d
+
+
+def _count_value(formula: Node, structure: Structure, assignment: Mapping[str, Any],
+                 evaluate: Evaluate) -> bool:
+    """Truth value of a counting quantifier ``∃≥n`` / ``∃≤n`` / ``∃=n``, sorted or not.
+
+    Counts the witnesses and compares against the bound. The whole (finite) universe is
+    walked — ``le`` and ``eq`` need the exact count anyway, and the universes here are the
+    small ones the model search enumerates.
+    """
+    witnesses = sum(1 for _ in _witnesses(formula, structure, assignment, evaluate))
+    n = formula.n.value
+    if formula.op == "ge":
+        return witnesses >= n
+    if formula.op == "le":
+        return witnesses <= n
+    if formula.op == "eq":
+        return witnesses == n
+    raise ValueError(f"Unknown counting-quantifier op: {formula.op!r}")
 
 
 def _is_number(value: Any) -> bool:
@@ -694,7 +768,7 @@ def _compares_a_cardinality(atom: Atom) -> bool:
 
 
 def _operand_value(term: Node, structure: Structure, assignment: Mapping[str, Any],
-                   numeric: bool) -> Any:
+                   numeric: bool, evaluate: Evaluate) -> Any:
     """Evaluate one operand of a comparison.
 
     Next to a cardinality (``numeric``), a :class:`Number` is the numeral it
@@ -717,12 +791,13 @@ def _operand_value(term: Node, structure: Structure, assignment: Mapping[str, An
         if isinstance(term, Number):
             return term.value
         if isinstance(term, (Cardinality, SortedCardinality)):
-            return sum(1 for _ in _witnesses(term, structure, assignment))
+            return sum(1 for _ in _witnesses(term, structure, assignment, evaluate))
         raise _cardinality_vs_individual("semantics.tarski", "a comparison", term)
     return term_value(term, structure, assignment)
 
 
-def _order_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any]) -> bool:
+def _order_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any],
+                 evaluate: Evaluate) -> bool:
     """Truth value of a binary order comparison ``< > ≤ ≥``.
 
     Three readings apply, in this order of precedence:
@@ -750,7 +825,8 @@ def _order_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any]
     whatever the structure says they are.
     """
     numeric = _compares_a_cardinality(atom)
-    left, right = (_operand_value(a, structure, assignment, numeric) for a in atom.args)
+    left, right = (_operand_value(a, structure, assignment, numeric, evaluate)
+                   for a in atom.args)
 
     if numeric:
         for value in (left, right):
@@ -772,8 +848,12 @@ def _order_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any]
     return False
 
 
-def _atom_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any]) -> bool:
+def _atom_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any],
+                evaluate: Optional[Evaluate] = None) -> bool:
     """Compute the truth value of an atomic formula.
+
+    ``evaluate`` evaluates the formula inside a cardinality term (see :data:`Evaluate`); the
+    first-order evaluation is the default.
 
     Equality ``=`` is identity of the two term values; ``≠`` is non-identity. When
     one side is a cardinality, a :class:`Number` on the other is read as the
@@ -787,9 +867,12 @@ def _atom_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any])
     when the structure lists a predicate table for ``S`` as well, it must agree
     with the sort — :meth:`Structure.sort_universe` checks that).
     """
+    if evaluate is None:
+        evaluate = _evaluate
     if atom.predicate in ("=", "≠") and len(atom.args) == 2:
         numeric = _compares_a_cardinality(atom)
-        left, right = (_operand_value(a, structure, assignment, numeric) for a in atom.args)
+        left, right = (_operand_value(a, structure, assignment, numeric, evaluate)
+                       for a in atom.args)
         return (left == right) if atom.predicate == "=" else (left != right)
 
     if not atom.args:
@@ -798,7 +881,7 @@ def _atom_value(atom: Atom, structure: Structure, assignment: Mapping[str, Any])
         return bool(structure.predicates.get((atom.predicate, 0), False))
 
     if atom.predicate in _ORDER_COMPARISONS and len(atom.args) == 2:
-        return _order_value(atom, structure, assignment)
+        return _order_value(atom, structure, assignment, evaluate)
 
     values = tuple(term_value(a, structure, assignment) for a in atom.args)
     arity = len(atom.args)
@@ -909,18 +992,7 @@ def _evaluate(formula: Node, structure: Structure, assignment: Mapping[str, Any]
         )
 
     if isinstance(formula, (Count, SortedCount)):
-        # ∃≥n / ∃≤n / ∃=n: count the witnesses, compare against the bound. The whole
-        # (finite) universe is walked — ``le`` and ``eq`` need the exact count anyway,
-        # and the universes here are the small ones the model search enumerates.
-        witnesses = sum(1 for _ in _witnesses(formula, structure, assignment))
-        n = formula.n.value
-        if formula.op == "ge":
-            return witnesses >= n
-        if formula.op == "le":
-            return witnesses <= n
-        if formula.op == "eq":
-            return witnesses == n
-        raise ValueError(f"Unknown counting-quantifier op: {formula.op!r}")
+        return _count_value(formula, structure, assignment, _evaluate)
 
     if isinstance(formula, _FUZZY_TYPES):
         raise ValueError(

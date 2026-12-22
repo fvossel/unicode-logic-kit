@@ -218,7 +218,7 @@ def test_kripke_the_guard_of_a_sorted_constant_is_found_in_either_spelling():
 def test_kripke_control_a_lookup_by_the_key_alone_reads_the_text_keyed_model_as_false(monkeypatch):
     model = box_model({LIKES.to_unicode_str()})
     assert satisfies_modal(Box(LIKES), model, 0) is True
-    monkeypatch.setattr(kripke_module, "find_key", bare_lookup)
+    monkeypatch.setattr(kripke_module.EvaluationNames, "find", bare_find)
     assert satisfies_modal(Box(LIKES), model, 0) is False
     # the same lookup still finds a model keyed by the key
     assert satisfies_modal(Box(LIKES), box_model({LIKES_KEY}), 0) is True
@@ -379,7 +379,7 @@ def test_intuitionistic_two_entries_with_different_worlds_are_refused():
 def test_intuitionistic_control_a_lookup_by_the_key_alone_misses_the_text_keyed_model(monkeypatch):
     model = IntKripkeModel(UPSET, {LIKES.to_unicode_str(): frozenset({1})})
     assert model.forces(1, LIKES) is True
-    monkeypatch.setattr(intuitionistic_module, "find_key", bare_lookup)
+    monkeypatch.setattr(intuitionistic_module.EvaluationNames, "find", bare_find)
     assert model.forces(1, LIKES) is False
 
 
@@ -449,7 +449,7 @@ def test_fuzzy_kripke_two_entries_with_different_degrees_are_refused():
 def test_fuzzy_kripke_control_a_lookup_by_the_key_alone_misses_the_text_keyed_model(monkeypatch):
     model = graded_model({LIKES.to_unicode_str(): 0.5})
     assert satisfies_fuzzy_modal(LIKES, model, "w1") == 0.5
-    monkeypatch.setattr(fuzzy_kripke_module, "find_key", bare_lookup)
+    monkeypatch.setattr(fuzzy_kripke_module.EvaluationNames, "find", bare_find)
     assert satisfies_fuzzy_modal(LIKES, model, "w1") == 0.0
 
 

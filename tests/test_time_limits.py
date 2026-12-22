@@ -10,16 +10,19 @@ for every search without one of its own.
 * Real searches, each on an input measured to run far longer than its limit (each ran past
   15 s when measured on 2026-11-19; the limit here is 300 ms).
 * The guard: every public function that looks like a search (a size, depth or step bound
-  among its parameters, or a decision word in its name) takes a time limit, or is listed in
-  :data:`NOT_SEARCHES` with the reason it is not a search.
+  among its parameters, or a decision word in its name), or that calls a search with a time
+  limit, takes a time limit, or is listed in :data:`NOT_SEARCHES` or
+  :data:`CALLS_A_SEARCH` with the reason it takes none.
 """
 
+import dis
 import importlib
 import inspect
 import math
 import pkgutil
 import re
 import time
+import types
 
 import pytest
 
@@ -233,9 +236,23 @@ def _asp_case():
     return lambda: asp_minimal_models(premises, set(), size=3, timeout=LIMIT_MS)
 
 
-@pytest.mark.parametrize("case", [_truth_table_case, _model_finder_case, _tableau_case,
-                                  _sphere_case, _asp_case],
-                         ids=["truth-table", "model-finder", "alc-tableau", "spheres", "clingo"])
+def _contradiction_case():
+    from unicode_logic_kit.fol.nodes import Not
+    from unicode_logic_kit.semantics.truthtable import is_contradiction
+
+    return lambda: is_contradiction(Not(_tautology(22)), timeout=LIMIT_MS)
+
+
+def _whole_table_case():
+    from unicode_logic_kit.semantics.truthtable import truth_table
+
+    return lambda: truth_table(_tautology(22), timeout=LIMIT_MS)
+
+
+@pytest.mark.parametrize("case", [_truth_table_case, _contradiction_case, _whole_table_case,
+                                  _model_finder_case, _tableau_case, _sphere_case, _asp_case],
+                         ids=["truth-table", "contradiction", "whole-table", "model-finder",
+                              "alc-tableau", "spheres", "clingo"])
 def test_a_real_search_ends_at_its_limit(case):
     _ends_in_time(case())
 
@@ -294,7 +311,8 @@ NOT_SEARCHES = {
     "eval.predicate_match.aligned_exact_match": "matches symbol names (polynomial)",
     "eval.predicate_match.formulas_are_matched_identical": "matches symbol names (polynomial)",
     "eval.predicate_match.match_predicates": "matches symbol names (polynomial)",
-    "eval.theory_check.unfold": "unfolds definitions to at most max_depth levels",
+    "eval.theory_check.unfold":
+        "unfolds definitions to at most max_depth levels and max_nodes nodes",
     "eval.validate.validate": "checks well-formedness",
     "eval.validate.validate_text": "checks well-formedness",
     "fol.derivation.reduction_derivation": "at most limit rewriting steps",
@@ -322,6 +340,41 @@ NOT_SEARCHES = {
     "semantics.nonmonotonic.circumscription_entails_so": "writes a second-order sentence",
     "semantics.tarski.models": "evaluates one formula in one given structure",
 }
+
+
+#: Public functions that call a search with a time limit and take none themselves, and why. The
+#: limit of an enclosing call bounds the search inside all the same. An entry goes when the
+#: function takes a limit of its own.
+CALLS_A_SEARCH = {
+    "hol.isabelle_substructural.to_isabelle_lambek":
+        "writes a theory around the derivation that the Lambek search finds",
+    "hol.manyvalued.to_isabelle_matrix":
+        "writes a theory; its emit-time check visits at most MAX_MODELS valuations",
+}
+
+
+def _names_used(code):
+    """The global names a function reads and the names it imports itself, nested code included."""
+    for instruction in dis.get_instructions(code):
+        if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME", "IMPORT_FROM"):
+            yield instruction.opname, instruction.argval
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            yield from _names_used(constant)
+
+
+def _searches_called(function):
+    """The time-limited functions that ``function`` refers to in its own code."""
+    limited = {search.__name__ for search in TIME_LIMITED}
+    called = set()
+    for how, name in _names_used(function.__code__):
+        if how == "IMPORT_FROM":
+            if name in limited:
+                called.add(name)
+        elif inspect.isfunction(function.__globals__.get(name)) \
+                and function.__globals__[name] in TIME_LIMITED:
+            called.add(name)
+    return called
 
 
 def _public_functions():
@@ -360,6 +413,31 @@ def test_every_public_search_has_a_time_limit():
         "these look like searches and take no time limit: decorate them with "
         "unicode_logic_kit._deadline.time_limited, or list them in NOT_SEARCHES with the "
         f"reason they are none: {missing}")
+
+
+def test_every_public_function_that_calls_a_limited_search_has_a_time_limit():
+    # A name says little: ``truth_table`` looks like no search and visits 2**n rows. What a
+    # function calls says it.
+    missing = {name: sorted(called) for name, function in _public_functions()
+               if not _has_a_time_limit(function) and name not in NOT_SEARCHES
+               and name not in CALLS_A_SEARCH and (called := _searches_called(function))}
+    assert missing == {}, (
+        "these call a search that takes a time limit and take none: decorate them with "
+        "unicode_logic_kit._deadline.time_limited, or list them in CALLS_A_SEARCH with the "
+        f"reason: {missing}")
+
+
+def test_the_guard_sees_a_call_through_a_global_and_through_an_import_of_the_function():
+    def by_import(formula):
+        from unicode_logic_kit.semantics.truthtable import is_tautology
+        return [is_tautology(part) for part in formula]
+
+    def by_global():
+        return _count(1)
+
+    assert _searches_called(by_import) == {"is_tautology"}
+    assert _searches_called(by_global) == {"_count"}
+    assert _searches_called(_tautology) == set()
 
 
 def test_the_list_of_non_searches_is_current():

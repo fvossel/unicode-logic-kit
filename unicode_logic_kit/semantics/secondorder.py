@@ -54,20 +54,22 @@ conjunct and a bound one in its second.
 """
 
 from itertools import product
-from typing import Any, FrozenSet, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 
 from ..fol._free_parameters import parameterize
 from ..fol.nodes import (
     Node,
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
-    SortedQuantifier,
+    SortedQuantifier, SortedConstant, Count, SortedCount, SortedCardinality,
     SecondOrderQuantifier,
 )
 from .tarski import (
-    Structure, term_value, _atom_value, _extend,
+    Structure, term_value, _atom_value, _count_value, _extend,
     _FORALL, _EXISTS, _FUZZY_TYPES, _LAMBDA_TYPES, _refuse_cardinality_as_individual,
+    _refuse_numeral_constant_pair,
 )
 from .._deadline import time_limited
+from ._sizes import power, size_text
 
 # A relation interpretation for a bound predicate variable: a (frozen)set of
 # argument tuples of domain individuals. Mapping name -> relation.
@@ -81,6 +83,61 @@ PredBinding = Mapping[str, Relation]
 MAX_RELATIONS = 1 << 22  # ~4.2 million
 
 
+def _refuse_bound_sort(formula: Node, where: str) -> None:
+    """Refuse a formula in which a second-order quantifier binds the name of one of its sorts.
+
+    Raises:
+        NotImplementedError: such a quantifier occurs. ``where`` names the caller.
+    """
+    bound = _so_bound_predicate_names(formula)
+    if not bound:
+        return
+    sorts = {node.sort for node in formula.walk()
+             if isinstance(node, (SortedQuantifier, SortedConstant, SortedCount,
+                                  SortedCardinality))}
+    clash = sorted(bound & sorts)
+    if clash:
+        raise NotImplementedError(
+            f"{where}: the predicate variable {clash[0]!r} that a second-order "
+            f"quantifier binds has the name of a sort of the formula. A sort and the unary "
+            f"predicate of its name are ONE symbol, so a quantifier over it would rebind "
+            f"the predicate but not the sort; rename the bound predicate variable.")
+
+
+def check_higher_order_formula(formula: Node, where: str) -> None:
+    """The checks of a formula as a whole that every second- and third-order evaluator makes.
+
+    They concern symbols that a structure or a binding cannot tell apart, so a truth value
+    would be one of another formula, and evaluation may never come to the place where it
+    shows: a numeral next to the constant of its spelling, a cardinality that stands for an
+    individual, and a predicate quantifier over the name of a sort.
+
+    Raises:
+        NotImplementedError: naming ``where`` and the symbols.
+    """
+    _refuse_numeral_constant_pair([formula], where)
+    _refuse_cardinality_as_individual([formula], where)
+    _refuse_bound_sort(formula, where)
+
+
+#: The formulas :func:`_check_once` has passed, by identity; the formula is kept in the table so
+#: that its identity cannot be reused while the entry stands.
+_CHECKED: Dict[int, Node] = {}
+_CHECKED_MAX = 1024
+
+
+def _check_once(formula: Node) -> None:
+    """:func:`check_higher_order_formula`, once per formula: a search evaluates the same one in
+    every candidate structure."""
+    if id(formula) in _CHECKED:
+        return
+    check_higher_order_formula(formula, "semantics.secondorder")
+    if len(_CHECKED) >= _CHECKED_MAX:
+        _CHECKED.clear()
+    _CHECKED[id(formula)] = formula
+
+
+@time_limited
 def satisfies_so(
     formula: Node,
     structure: Structure,
@@ -105,6 +162,9 @@ def satisfies_so(
     - **Not/And/Or/Xor/Implies/Iff**: the classical truth tables.
     - **Quantifier / SortedQuantifier** (object-level): range over the domain
       (or the named sort), threading the same ``pred_binding``.
+    - **Count / SortedCount** and a cardinality term ``|{x : φ}|`` in a comparison:
+      count the individuals that satisfy the matrix, evaluated with the same
+      ``pred_binding``, so a predicate bound outside is bound inside.
     - **SecondOrderQuantifier** ``∀P/k φ`` / ``∃P/k φ``: range ``P`` over every
       relation ``R ⊆ domain ** k`` (the powerset of all ``k``-tuples). ``∀``
       holds iff ``φ`` holds for all such ``R``; ``∃`` iff for some. See the
@@ -117,38 +177,44 @@ def satisfies_so(
             hang — see the module docstring for the ``2 ** (n ** k)`` cost).
         NotImplementedError: on a lambda or modal node — these are out of scope
             for second-order predicate semantics (lambda: beta-reduce and
-            lambda-eliminate first).
+            lambda-eliminate first). Also for a formula that would be read as another
+            one, whatever the structure: a numeral next to a constant of the same
+            spelling, a cardinality that stands for an individual, or a second-order
+            quantifier over the name of a sort of the formula.
     """
-    if assignment is None:
-        assignment = {}
-    if pred_binding is None:
-        pred_binding = {}
+    _check_once(formula)
+    return _evaluate_so(formula, structure, {} if assignment is None else assignment,
+                        {} if pred_binding is None else pred_binding)
 
+
+def _evaluate_so(formula: Node, structure: Structure, assignment: Mapping[str, Any],
+                 pred_binding: PredBinding) -> bool:
+    """:func:`satisfies_so` without the checks of the formula as a whole, which its entry made."""
     if isinstance(formula, Atom):
         return _so_atom_value(formula, structure, assignment, pred_binding)
 
     if isinstance(formula, Not):
-        return not satisfies_so(formula.formula, structure, assignment, pred_binding)
+        return not _evaluate_so(formula.formula, structure, assignment, pred_binding)
 
     if isinstance(formula, And):
-        return (satisfies_so(formula.left, structure, assignment, pred_binding)
-                and satisfies_so(formula.right, structure, assignment, pred_binding))
+        return (_evaluate_so(formula.left, structure, assignment, pred_binding)
+                and _evaluate_so(formula.right, structure, assignment, pred_binding))
 
     if isinstance(formula, Or):
-        return (satisfies_so(formula.left, structure, assignment, pred_binding)
-                or satisfies_so(formula.right, structure, assignment, pred_binding))
+        return (_evaluate_so(formula.left, structure, assignment, pred_binding)
+                or _evaluate_so(formula.right, structure, assignment, pred_binding))
 
     if isinstance(formula, Xor):
-        return (satisfies_so(formula.left, structure, assignment, pred_binding)
-                != satisfies_so(formula.right, structure, assignment, pred_binding))
+        return (_evaluate_so(formula.left, structure, assignment, pred_binding)
+                != _evaluate_so(formula.right, structure, assignment, pred_binding))
 
     if isinstance(formula, Implies):
-        return ((not satisfies_so(formula.left, structure, assignment, pred_binding))
-                or satisfies_so(formula.right, structure, assignment, pred_binding))
+        return ((not _evaluate_so(formula.left, structure, assignment, pred_binding))
+                or _evaluate_so(formula.right, structure, assignment, pred_binding))
 
     if isinstance(formula, Iff):
-        return (satisfies_so(formula.left, structure, assignment, pred_binding)
-                == satisfies_so(formula.right, structure, assignment, pred_binding))
+        return (_evaluate_so(formula.left, structure, assignment, pred_binding)
+                == _evaluate_so(formula.right, structure, assignment, pred_binding))
 
     if isinstance(formula, Quantifier):
         return _eval_object_quantifier(
@@ -167,6 +233,9 @@ def satisfies_so(
         return _eval_second_order_quantifier(
             formula, structure, assignment, pred_binding,
         )
+
+    if isinstance(formula, (Count, SortedCount)):
+        return _count_value(formula, structure, assignment, _with_binding(pred_binding))
 
     if isinstance(formula, _FUZZY_TYPES):
         raise ValueError(
@@ -196,6 +265,13 @@ def satisfies_so(
     )
 
 
+def _with_binding(pred_binding: PredBinding):
+    """The evaluation of a formula inside a counting construct, under this predicate binding."""
+    def evaluate(formula: Node, structure: Structure, assignment: Mapping[str, Any]) -> bool:
+        return _evaluate_so(formula, structure, assignment, pred_binding)
+    return evaluate
+
+
 def _so_atom_value(
     atom: Atom,
     structure: Structure,
@@ -209,7 +285,8 @@ def _so_atom_value(
     arity-0 bound predicate the relevant tuple is the empty tuple ``()``.)
     Otherwise satisfaction is delegated to the first-order
     :func:`semantics.tarski._atom_value`, which handles ``=`` / ``≠`` and the
-    structure's predicate tables. The ``=`` / ``≠`` builtins are never treated
+    structure's predicate tables, and which evaluates the matrix of a cardinality term
+    with this same binding. The ``=`` / ``≠`` builtins are never treated
     as bindable predicate variables.
     """
     if atom.predicate in pred_binding and atom.predicate not in ("=", "≠"):
@@ -218,7 +295,7 @@ def _so_atom_value(
             term_value(a, structure, assignment) for a in atom.args
         )
         return values in relation
-    return _atom_value(atom, structure, assignment)
+    return _atom_value(atom, structure, assignment, _with_binding(pred_binding))
 
 
 def _eval_object_quantifier(
@@ -233,16 +310,16 @@ def _eval_object_quantifier(
     """Evaluate an object-level ∀/∃ over a universe, threading ``pred_binding``.
 
     Mirrors :func:`semantics.tarski._eval_quantifier` but recurses through
-    :func:`satisfies_so` so the predicate binding survives object quantifiers.
+    :func:`_evaluate_so` so the predicate binding survives object quantifiers.
     """
     if qtype in _FORALL:
         return all(
-            satisfies_so(body, structure, _extend(assignment, var_name, d), pred_binding)
+            _evaluate_so(body, structure, _extend(assignment, var_name, d), pred_binding)
             for d in universe
         )
     if qtype in _EXISTS:
         return any(
-            satisfies_so(body, structure, _extend(assignment, var_name, d), pred_binding)
+            _evaluate_so(body, structure, _extend(assignment, var_name, d), pred_binding)
             for d in universe
         )
     raise ValueError(f"Unknown quantifier type: {qtype!r}")
@@ -285,8 +362,7 @@ def _eval_second_order_quantifier(
     :data:`MAX_RELATIONS`, rather than enumerating a hopelessly large space.
     """
     num_tuples = len(structure.domain) ** node.arity
-    num_relations = 1 << num_tuples  # 2 ** (n ** k)
-    if num_relations > MAX_RELATIONS:
+    if power(2, num_tuples) > MAX_RELATIONS:  # 2 ** (n ** k) relations
         raise ValueError(
             f"Second-order quantifier {node.type}{node.predicate}/{node.arity} "
             f"over a {len(structure.domain)}-element domain would enumerate "
@@ -297,7 +373,7 @@ def _eval_second_order_quantifier(
     relations = _all_relations(structure.domain, node.arity)
     if node.type in _FORALL:
         return all(
-            satisfies_so(
+            _evaluate_so(
                 node.formula, structure, assignment,
                 _extend(pred_binding, node.predicate, relation),
             )
@@ -305,7 +381,7 @@ def _eval_second_order_quantifier(
         )
     if node.type in _EXISTS:
         return any(
-            satisfies_so(
+            _evaluate_so(
                 node.formula, structure, assignment,
                 _extend(pred_binding, node.predicate, relation),
             )
@@ -341,7 +417,7 @@ def holds(formula: Node, structure: Structure, fast: bool = False) -> bool:
     if fast:
         from .asp_models import asp_holds_so
         return asp_holds_so(formula, structure)
-    return satisfies_so(formula, structure, {}, {})
+    return satisfies_so(formula, structure)
 
 
 # ---------------------------------------------------------------------------
@@ -395,16 +471,9 @@ def _so_signature(sentence: Node):
             rebind half of it).
     """
     from .modelfinder import _Signature
-    bound = _so_bound_predicate_names(sentence)
+    _refuse_bound_sort(sentence, "semantics.secondorder")
     sig = _Signature()
     sig.scan(sentence)
-    clash = sorted(bound & sig.sorts)
-    if clash:
-        raise NotImplementedError(
-            f"semantics.secondorder: the predicate variable {clash[0]!r} that a second-order "
-            f"quantifier binds has the name of a sort of the formula. A sort and the unary "
-            f"predicate of its name are ONE symbol, so a quantifier over it would rebind "
-            f"the predicate but not the sort; rename the bound predicate variable.")
     free = _so_free_predicates(sentence)
     sig.predicates = {(name, ar) for (name, ar) in sig.predicates if (name, ar) in free}
     return sig
@@ -420,10 +489,13 @@ def _describe_symbols(sig) -> str:
 
 
 class CandidateBoundExceeded(ValueError):
-    """A bounded second-order search reached a domain size it does not enumerate.
+    """A bounded search reached a domain size it does not enumerate.
 
     :func:`so_find_model`, :func:`so_find_countermodel`, :func:`so_is_satisfiable_finite` and
-    :func:`so_is_valid_finite` answer "no model" (or "valid") for the domain sizes
+    :func:`so_is_valid_finite` (and, for the same reason,
+    :func:`~unicode_logic_kit.semantics.nonmonotonic.minimal_models` and
+    :func:`~unicode_logic_kit.semantics.nonmonotonic.minimal_entails`) answer "no model" (or
+    "valid") for the domain sizes
     ``1 .. max_size``, which is only true if every one of them was searched. A size whose
     number of candidate interpretations of the free symbols exceeds ``max_candidates`` is not
     searched, and an answer that leaves it out would be an answer about structures the search
@@ -432,27 +504,28 @@ class CandidateBoundExceeded(ValueError):
     it is a witness whatever the larger sizes hold.
 
     The instance carries ``size`` (the first size that was not searched), ``candidates`` (how
-    many interpretations of the free symbols it has: an upper bound for a many-sorted formula)
+    many interpretations of the free symbols it has: an upper bound for a many-sorted formula,
+    and ``math.inf`` for a number too large to be written down)
     and ``max_candidates`` (the bound that was exceeded). The message names the two ways out:
     raise ``max_candidates``, or lower ``max_size`` below ``size``.
     """
 
     size: int = 0
-    candidates: int = 0
+    candidates: float = 0
     max_candidates: int = 0
 
 
-def _bound_exceeded(where: str, sig, size: int, candidates: int,
+def _bound_exceeded(where: str, sig, size: int, candidates: float,
                     max_candidates: int) -> CandidateBoundExceeded:
     """The :class:`CandidateBoundExceeded` that the search ``where`` raises at ``size``."""
     way_out = (f"lower max_size to {size - 1}, which asks only about the sizes that were searched"
                if size > 1 else "there is no smaller size to ask about")
     error = CandidateBoundExceeded(
-        f"{where}: domain size {size} has {'at most ' if sig.sorts else ''}{candidates} "
+        f"{where}: domain size {size} has {'at most ' if sig.sorts else ''}{size_text(candidates)} "
         f"candidate interpretations of the free symbols ({_describe_symbols(sig)}), more than "
         f"max_candidates = {max_candidates}, so that size is not searched and the search gives "
         f"no answer for it (leaving it out would report 'no model' or 'valid' for structures "
-        f"never looked at). Either raise max_candidates to at least {candidates}, or {way_out}.")
+        f"never looked at). Either raise max_candidates to at least {size_text(candidates)}, or {way_out}.")
     error.size = size
     error.candidates = candidates
     error.max_candidates = max_candidates

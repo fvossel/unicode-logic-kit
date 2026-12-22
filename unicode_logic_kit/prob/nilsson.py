@@ -52,7 +52,11 @@ anywhere in a constraint or the conclusion raises ``ValueError`` rather than
 being silently skolemised or ground over some implicit domain — the kit's
 standing rule (see :mod:`unicode_logic_kit.semantics.truthtable`) is that a
 formula outside a module's decidable fragment is refused loudly, never
-approximated quietly. The world count is ``2^n`` in the number of distinct
+approximated quietly. An identity atom (``a = b``, ``a ≠ b``) and an atom that
+holds a cardinality term are refused with ``ValueError`` too: a world here is a
+truth assignment to letters and interprets no term, so ``a = a`` would get
+the bounds ``[0, 1]`` and ``a ≠ b`` a probability unrelated to that of ``a = b``.
+The world count is ``2^n`` in the number of distinct
 atoms, so ``max_atoms`` (default 12, i.e. up to 4096 worlds) is a deliberate,
 overridable brake on that exponential — raise it explicitly if a larger
 problem is intended.
@@ -77,16 +81,20 @@ Public API: :class:`ProbConstraint`, :class:`ProbBounds`,
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from typing import Literal, Optional, Sequence
+from typing import List, Literal, Optional, Sequence
 
 import z3
 
 from ..fol.nodes import Node, Atom, Not, And, Or, Xor, Implies, Iff
 from ..fol._atom_keys import AtomKeys, atom_key
 from ..fol._truth_constants import truth_value
-from .._deadline import time_limited
+from ..semantics._modal_reject import reject_cardinality, reject_equality
+from .._deadline import SearchTimeout, check_deadline, current_deadline, remaining_ms, time_limited
 
 __all__ = ["ProbConstraint", "ProbBounds", "entailment_bounds"]
+
+#: How this route reads an atom, for the shared refusal of an identity or cardinality atom.
+_ROUTE = "the propositional probability bounds"
 
 
 # ---------------------------------------------------------------------------
@@ -202,12 +210,23 @@ def _collect_atoms(formula: Node, atoms: set, keys: Optional[AtomKeys] = None) -
     ``keys`` records the atom behind every key of one problem: two different atoms that print
     alike (the numeral ``1`` and a constant named ``1``) would be one world bit and the
     probabilities another problem, and a sorted constant has no probability of membership to
-    go with it, so both are refused with ``ValueError``.
+    go with it, so both are refused with ``ValueError``. So are an identity atom and an atom
+    with a cardinality term, which are no letters.
 
     Raises ``ValueError`` on anything other than Atom/¬/∧/∨/→/↔/⊕ — in
     particular on any quantifier, loudly, per the module's scope contract.
     """
     if isinstance(formula, Atom):
+        reject_cardinality(formula, "entailment_bounds", _ROUTE, error=ValueError)
+        reject_equality(
+            formula, "entailment_bounds", _ROUTE, error=ValueError,
+            atom_reading="a possible world is a truth value for each atom, and an atom is a "
+                         "letter named by its text",
+            consequence="so 'a = a' would get the bounds [0, 1], and 'a ≠ b' a probability "
+                        "unrelated to that of 'a = b'",
+            instead="In a probabilistic program (prob.distribution.query) every constant is an "
+                    "individual of its own and '=' is decided; here, name the fact by an "
+                    "ordinary atom of your own.")
         if truth_value(formula) is None:
             atoms.add(atom_key(formula) if keys is None else keys.key(formula))
         return
@@ -317,19 +336,56 @@ def _infeasible_error(constraints: Sequence["ProbConstraint"]) -> ValueError:
     )
 
 
+def _check(solver) -> "z3.CheckSatResult":
+    """``solver.check()`` of a :class:`z3.Solver` or :class:`z3.Optimize`, within the time limit.
+
+    Z3's search is one call into C, which the interruption of a time-limited search cannot
+    end, so the time left goes to Z3 as its own timeout. A check that Z3 gave up at that
+    limit is no answer about the problem and ends the search with ``SearchTimeout``;
+    ``unknown`` for any other reason is returned, and is ``unsat`` for no caller.
+    """
+    left = remaining_ms(current_deadline())
+    if left is not None:
+        if left < 1:
+            raise SearchTimeout("entailment_bounds: no answer within the time limit")
+        solver.set("timeout", int(left))
+    result = solver.check()
+    if result == z3.unknown and left is not None:
+        raise SearchTimeout("entailment_bounds: no answer within the time limit "
+                            f"(z3: {solver.reason_unknown()})")
+    return result
+
+
 def _solve(base_constraints, objective, minimize: bool, constraints: Sequence[ProbConstraint]) -> Fraction:
     """Minimize or maximize ``objective`` subject to ``base_constraints`` (a fresh Optimize)."""
     opt = z3.Optimize()
     for c in base_constraints:
         opt.add(c)
     handle = opt.minimize(objective) if minimize else opt.maximize(objective)
-    if opt.check() != z3.sat:
+    result = _check(opt)
+    if result == z3.unsat:
         raise _infeasible_error(constraints)
+    if result != z3.sat:
+        raise ValueError("entailment_bounds: the optimiser gave no answer "
+                         f"({opt.reason_unknown()}); no bound is returned that it did not reach.")
     value = opt.lower(handle) if minimize else opt.upper(handle)
     return _z3_to_fraction(value)
 
 
-@time_limited
+def _where(formula: Node, valuations: Sequence[dict]) -> List[int]:
+    """The indices of the ``valuations`` that make ``formula`` true, looking at the time limit."""
+    found = []
+    for i, valuation in enumerate(valuations):
+        if i % 1024 == 0:
+            check_deadline("entailment_bounds")
+        if _eval(formula, valuation):
+            found.append(i)
+    return found
+
+
+# cooperative: the time goes into Z3, whose calls no exception raised in this thread can end.
+# ``_check`` hands Z3 the time left, and the enumeration of the worlds looks at the clock itself.
+@time_limited(cooperative=True)
 def entailment_bounds(constraints: Sequence[ProbConstraint], conclusion: Node,
                       *, max_atoms: int = 12,
                       strategy: Literal["direct", "column_generation"] = "direct",
@@ -380,7 +436,8 @@ def entailment_bounds(constraints: Sequence[ProbConstraint], conclusion: Node,
             distribution satisfies every constraint at once); or if two
             different atoms of the problem print alike (the numeral ``1`` and a
             constant named ``1``, which would be ONE world bit and so another
-            problem), or an atom holds a sorted constant.
+            problem), an atom holds a sorted constant or a cardinality term, or an atom
+            is an identity (``=`` / ``≠``).
     """
     if strategy not in ("direct", "column_generation"):
         raise ValueError(
@@ -418,7 +475,7 @@ def entailment_bounds(constraints: Sequence[ProbConstraint], conclusion: Node,
     base.append(z3.Sum(p) == z3.RealVal(1))
 
     def indicator_sum(formula: Node):
-        idxs = [i for i, val in enumerate(valuations) if _eval(formula, val)]
+        idxs = _where(formula, valuations)
         if not idxs:
             return z3.RealVal(0)
         return z3.Sum([p[i] for i in idxs])
@@ -429,7 +486,7 @@ def entailment_bounds(constraints: Sequence[ProbConstraint], conclusion: Node,
             base.append(p_phi >= z3.RealVal(c.lower))
             base.append(p_phi <= z3.RealVal(c.upper))
         else:
-            idxs_given = [i for i, val in enumerate(valuations) if _eval(c.given, val)]
+            idxs_given = _where(c.given, valuations)
             idxs_both = [i for i in idxs_given if _eval(c.formula, valuations[i])]
             p_given = z3.Sum([p[i] for i in idxs_given]) if idxs_given else z3.RealVal(0)
             p_both = z3.Sum([p[i] for i in idxs_both]) if idxs_both else z3.RealVal(0)

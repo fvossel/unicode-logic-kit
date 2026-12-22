@@ -34,10 +34,10 @@ third-party dependency.
 
 import re
 from dataclasses import replace
-from typing import Dict, FrozenSet, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Set, Tuple
 
 from unicode_logic_kit.fol.nodes import (
-    Node, Atom, Function, Constant, SortedConstant,
+    Node, Atom, Function, Constant, SortedConstant, PredicateTerm, SecondOrderQuantifier,
 )
 # The lenient (non-raising) symbol classification walk itself — including
 # which symbols are built-in operators rather than user vocabulary (=, ≠, <,
@@ -151,8 +151,10 @@ def match_predicates(
 
     Every symbol that appears immediately before a ``(`` in ``prediction`` is
     realigned to the lexically-closest such symbol in ``reference`` (see
-    :func:`_map_predicates`), and the rewrite is applied to the surface string
-    as a ``"<old>(" → "<new>("`` substitution. Symbols with no sufficiently
+    :func:`_map_predicates`), and all of them are rewritten in one pass over the
+    surface string, each as a whole word: the end of a longer name (``Win(`` in
+    ``BigWin(``) is no occurrence, and a name that was just written is not
+    rewritten again. Symbols with no sufficiently
     close reference counterpart (normalised distance above ``max_norm_distance``)
     are left as they are. If either side has no parenthesised symbols, the
     prediction is returned unchanged.
@@ -160,20 +162,13 @@ def match_predicates(
     The result is a string in the same surface syntax as the input, suitable for
     a subsequent :func:`formulas_are_identical` comparison or for re-parsing.
     """
-    matched_formula = prediction
     prediction_symbols = _SYMBOL_BEFORE_PAREN.findall(prediction)
     reference_symbols = _SYMBOL_BEFORE_PAREN.findall(reference)
-
-    if prediction_symbols and reference_symbols:
-        mapped_symbols = _map_predicates(
-            prediction_symbols, reference_symbols, max_norm_distance
-        )
-        for old_symbol, new_symbol in zip(prediction_symbols, mapped_symbols):
-            matched_formula = matched_formula.replace(
-                old_symbol + "(", new_symbol + "("
-            )
-
-    return matched_formula
+    if not prediction_symbols or not reference_symbols:
+        return prediction
+    renamed = dict(zip(prediction_symbols, _map_predicates(
+        prediction_symbols, reference_symbols, max_norm_distance)))
+    return _SYMBOL_BEFORE_PAREN.sub(lambda found: renamed[found.group()], prediction)
 
 
 def formulas_are_matched_identical(
@@ -230,8 +225,49 @@ _SymKey = Tuple[str, int]
 _symbol_inventory = inventory_of
 
 
+def _on_free_predicates(node: Node, rename: Callable[[Node], Node],
+                        bound: FrozenSet[str] = frozenset()) -> Node:
+    """``node`` with ``rename`` applied at every free occurrence of a predicate.
+
+    A predicate occurs where it is applied (an ``Atom``) and where it stands as an argument (a
+    ``PredicateTerm``, the property itself). An occurrence under a ``∀P`` / ``∃P`` of its name is
+    a variable of that quantifier, no symbol of the vocabulary, and is left alone.
+    """
+    if isinstance(node, SecondOrderQuantifier):
+        bound = bound | {node.predicate}
+    node = node.map_children(lambda child: _on_free_predicates(child, rename, bound))
+    if isinstance(node, Atom) and node.predicate not in bound:
+        return rename(node)
+    if isinstance(node, PredicateTerm) and node.name not in bound:
+        return rename(node)
+    return node
+
+
+def _predicate_vocabulary(node: Node) -> Set[_SymKey]:
+    """The ``(name, arity)`` keys of the predicates that are free in ``node``.
+
+    A predicate that is only named as an argument has no arity of its own and gets the key
+    ``(name, -1)``, which pairs with nothing but another such predicate.
+    """
+    applied: Set[_SymKey] = set()
+    named: Set[str] = set()
+
+    def note(occurrence: Node) -> Node:
+        if isinstance(occurrence, Atom):
+            applied.add((occurrence.predicate, len(occurrence.args)))
+        else:
+            assert isinstance(occurrence, PredicateTerm)
+            named.add(occurrence.name)
+        return occurrence
+
+    _on_free_predicates(node, note)
+    user = _symbol_inventory(node)[0]           # no comparison and no truth constant
+    applied &= user
+    return applied | {(name, -1) for name in named - {name for name, _arity in applied}}
+
+
 def _greedy_injective(pred_keys, ref_keys, taken_names: FrozenSet[str],
-                      max_norm_distance: float) -> Dict:
+                      max_norm_distance: float, fixed: FrozenSet = frozenset()) -> Dict:
     """Best-first injective assignment prediction-key → reference-key.
 
     Candidate pairs are restricted to EQUAL ARITY (for ``(name, arity)`` keys;
@@ -247,7 +283,8 @@ def _greedy_injective(pred_keys, ref_keys, taken_names: FrozenSet[str],
     namespace: a key is never renamed INTO one of them (identity excepted) —
     otherwise the rewrite could manufacture a name clash the prediction never
     had (e.g. renaming ``Foo/2`` to ``Fo`` while the prediction already uses
-    ``Fo/1`` would create a mixed-arity symbol out of thin air).
+    ``Fo/1`` would create a mixed-arity symbol out of thin air). ``fixed`` are keys that
+    stand for themselves: they are neither renamed nor a target.
     """
     def name_of(key):
         return key if isinstance(key, str) else key[0]
@@ -260,7 +297,7 @@ def _greedy_injective(pred_keys, ref_keys, taken_names: FrozenSet[str],
         for r in ref_keys:
             if arity_of(p) != arity_of(r):
                 continue
-            if name_of(r) in taken_names and r != p:
+            if r != p and (name_of(r) in taken_names or p in fixed or r in fixed):
                 continue
             d = _normalised_distance(name_of(p), name_of(r))
             if d <= max_norm_distance:
@@ -279,7 +316,8 @@ def _greedy_injective(pred_keys, ref_keys, taken_names: FrozenSet[str],
 
 
 def align_symbols(prediction: Node, reference: Node,
-                  max_norm_distance: float = 0.6) -> Node:
+                  max_norm_distance: float = 0.6, *,
+                  fixed: Iterable[_SymKey] = ()) -> Node:
     """Rename ``prediction``'s vocabulary toward ``reference``, AST-safely.
 
     The parsed-AST counterpart of :func:`match_predicates` with three
@@ -297,26 +335,44 @@ def align_symbols(prediction: Node, reference: Node,
       content is preserved up to that renaming — the alignment can make a
       formula *equal* to the reference, never *more true*.
 
-    Bound variables are untouched (α-renaming is ``canonicalize``'s job).
+    A predicate is renamed at every occurrence, where it is applied and where it is
+    an argument of another predicate, or at none. Bound variables are untouched
+    (α-renaming is ``canonicalize``'s job), and so is a predicate bound by ``∀P`` /
+    ``∃P``: it is a variable, no vocabulary, and no symbol is renamed to its name.
+    ``fixed`` are the ``(name, arity)`` keys of predicates that the caller knows to be
+    different relations (the two sides of a declared converse): they are not renamed,
+    and nothing is renamed to them.
     The distance measure and default threshold match :func:`match_predicates`.
     """
-    p_preds, p_funcs, p_consts = _symbol_inventory(prediction)
-    r_preds, r_funcs, r_consts = _symbol_inventory(reference)
+    _preds, p_funcs, p_consts = _symbol_inventory(prediction)
+    _preds, r_funcs, r_consts = _symbol_inventory(reference)
+    p_preds, r_preds = _predicate_vocabulary(prediction), _predicate_vocabulary(reference)
 
-    pred_map = _greedy_injective(
-        p_preds, r_preds, frozenset(n for n, _a in p_preds), max_norm_distance)
+    taken = {name for name, _arity in p_preds} | {
+        n.predicate for n in prediction.walk() if isinstance(n, SecondOrderQuantifier)}
+    pred_map = _greedy_injective(p_preds, r_preds, frozenset(taken), max_norm_distance,
+                                 frozenset(fixed))
+    # An argument position names a predicate without its arity, so a name that stands there and
+    # is applied at two arities cannot be renamed at one of them.
+    ambiguous = {n.name for n in prediction.walk() if isinstance(n, PredicateTerm)
+                 and sum(name == n.name for name, _arity in p_preds) > 1}
+    pred_map = {key: new for key, new in pred_map.items() if key[0] not in ambiguous}
+    by_name = {old: new for (old, _arity), (new, _a) in pred_map.items()}
     func_map = _greedy_injective(
         p_funcs, r_funcs, frozenset(n for n, _a in p_funcs), max_norm_distance)
     const_map = _greedy_injective(
         p_consts, r_consts, frozenset(p_consts), max_norm_distance)
 
-    def rec(n: Node) -> Node:
-        n = n.map_children(rec)
+    def rename_predicate(n: Node) -> Node:
         if isinstance(n, Atom):
             key = (n.predicate, len(n.args))
-            if key in pred_map:
-                return replace(n, predicate=pred_map[key][0])
-        elif isinstance(n, Function):
+            return replace(n, predicate=pred_map[key][0]) if key in pred_map else n
+        assert isinstance(n, PredicateTerm)
+        return replace(n, name=by_name[n.name]) if n.name in by_name else n
+
+    def rec(n: Node) -> Node:
+        n = n.map_children(rec)
+        if isinstance(n, Function):
             key = (n.name, len(n.args))
             if key in func_map:
                 return replace(n, name=func_map[key][0])
@@ -325,19 +381,21 @@ def align_symbols(prediction: Node, reference: Node,
                 return replace(n, name=const_map[n.name])
         return n
 
-    return rec(prediction)
+    return _on_free_predicates(rec(prediction), rename_predicate)
 
 
 def aligned_exact_match(prediction: Node, reference: Node,
-                        max_norm_distance: float = 0.6) -> bool:
+                        max_norm_distance: float = 0.6, *,
+                        fixed: Iterable[_SymKey] = ()) -> bool:
     """Canonical exact match after AST-level symbol alignment.
 
     Combines the two orthogonal quotients: :func:`align_symbols` forgives
     lexical vocabulary differences (namespace- and arity-aware), then
     :func:`unicode_logic_kit.eval.canonical.exact_match` forgives α-renaming,
     commutativity/associativity, operand duplication, and double negation.
+    ``fixed`` is that of :func:`align_symbols`.
     """
     from .canonical import exact_match
 
-    return exact_match(align_symbols(prediction, reference, max_norm_distance),
+    return exact_match(align_symbols(prediction, reference, max_norm_distance, fixed=fixed),
                        reference)

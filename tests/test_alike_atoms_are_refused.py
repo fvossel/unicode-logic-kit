@@ -107,9 +107,10 @@ ROUTES = {
 @pytest.mark.parametrize("route", list(ROUTES))
 @pairs
 def test_a_route_refuses_two_atoms_that_print_alike(route, left, right):
-    # The probabilistic fact of a program is a ground atom: a variable is refused by the program itself.
-    if route == "prob query" and isinstance(left, Variable):
-        pytest.skip("a probabilistic program holds ground atoms only")
+    # The atoms of a program are over constants and numerals: a free variable and a compound term
+    # are refused by the program itself.
+    if route == "prob query" and isinstance(left, (Variable, Function)):
+        pytest.skip("a probabilistic program holds ground atoms over constants and numerals only")
     message = refused(lambda: ROUTES[route](left, right))
     # either the atoms that print alike are named, or (the sphere semantics, which has always
     # refused an atom with a free variable) the free variable is

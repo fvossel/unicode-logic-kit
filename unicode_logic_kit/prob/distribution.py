@@ -34,10 +34,25 @@ two shapes (ground atom, or ∀-quantified definite clause) — they differ from
 ``rules`` only in being unconditionally available in EVERY total choice's
 program, never gated by a probabilistic fact's inclusion.
 
-**Grounding.** Rules are grounded over the FINITE set of constants occurring
-anywhere in the program (facts, rules, hard_facts) and the goal — the
-"Herbrand universe" is deliberately this finite, program-derived set, not an
-open-ended one, so grounding always terminates.
+**Grounding.** Rules are grounded over the FINITE set of constants and numerals
+occurring anywhere in the program (facts, rules, hard_facts) and the goal (a
+numeral is a constant identified by its value) — the "Herbrand universe" is
+deliberately this finite, program-derived set, not an open-ended one, so
+grounding always terminates. A term of any other kind is refused by name with
+``ValueError`` where the program or the goal is read: a function term would make
+the universe infinite, and a cardinality, a measure or a predicate in argument
+position is no individual of it. A ``∀`` whose variable does not occur in its
+clause binds nothing (the universe is never empty), so ``∀x (Rain → Wet)`` is
+``Rain → Wet``.
+
+**Identity.** The individuals of a Herbrand universe are its terms, so a ground
+``a = b`` holds iff both sides are the same term, and ``a ≠ b`` iff they are not,
+in every total choice: ``P(alice = alice) = 1``, and in a rule body ``x ≠ y``
+keeps exactly the instances with two different individuals. An identity atom is
+therefore decided, never looked up among the derived atoms, and it is refused as
+a :class:`ProbFact` and as the head of a clause. ``< > ≤ ≥`` are uninterpreted
+predicates here as everywhere outside the arithmetic routes: such an atom holds
+where the program derives it.
 
 **Goal language and CLOSED-WORLD NEGATION.** A goal is a ground literal, or a
 conjunction/disjunction/negation of such — **NEGATION IS EVALUATED AGAINST THE
@@ -47,8 +62,9 @@ forward-chained) least fixpoint. This is the standard ProbLog convention, not
 a general negation-as-failure over a possibly-non-stratified program (definite
 programs need none of that machinery — the least model is unique regardless of
 which atoms end up outside it). ``∀``/``∃`` in the goal are expanded, before
-evaluation, into a finite ``∧``/``∨`` over the same finite constant domain
-used for grounding rules.
+evaluation, into a finite ``∧``/``∨`` over the same finite universe used for
+grounding rules. A goal with a free variable is no ground formula and is refused
+with ``ValueError``.
 
 **Truth constants.** ``⊤`` (``$true``) and ``⊥`` (``$false``) are the constants
 true and false, not atoms that a rule has to derive: they have that value in
@@ -107,14 +123,16 @@ Public API: :class:`ProbFact`, :class:`ProbProgram`, :func:`query`.
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from typing import Dict, List, Literal, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 
 from ..fol.nodes import (
-    Node, Atom, Not, And, Or, Implies, Quantifier, Variable, Constant, substitute,
+    Node, Atom, Not, And, Or, Implies, Quantifier, Variable, Constant, Number,
+    SortedConstant, substitute,
 )
 from ..fol._atom_keys import AtomKeys
-from ..fol._msfl_nodes import key_text
-from ..fol._truth_constants import truth_value
+from ..fol._msfl_nodes import free_variables, key_text
+from ..fol._truth_constants import FALSE, TRUE, truth_value
+from ..semantics._modal_reject import is_equality_atom
 from ._bdd import BDDManager, weighted_model_count, FALSE as _BDD_FALSE, TRUE as _BDD_TRUE
 from .._deadline import time_limited
 
@@ -138,6 +156,44 @@ def _as_exact_prob(value, label: str) -> Fraction:
     if not (Fraction(0) <= p <= Fraction(1)):
         raise ValueError(f"ProbFact: {label} must satisfy 0 <= {label} <= 1; got {p}.")
     return p
+
+
+# ---------------------------------------------------------------------------
+# Terms and identity
+# ---------------------------------------------------------------------------
+
+def _check_terms(atom: Atom, where: str) -> None:
+    """Refuse an atom with an argument that is no variable and no individual of the universe.
+
+    The individuals are constants and numerals. A sorted constant passes here because
+    :class:`~unicode_logic_kit.fol._atom_keys.AtomKeys` refuses it with its own reason.
+    """
+    for argument in atom.args:
+        if not isinstance(argument, (Variable, Constant, Number, SortedConstant)):
+            raise ValueError(
+                f"{where}: the atom {atom.to_unicode_str()!r} has the {type(argument).__name__} "
+                f"term {argument.to_unicode_str()!r} as an argument; an atom of a program is "
+                "over variables, constants and numerals only. The program is grounded over the "
+                "finite set of the constants and numerals it mentions, which has no other term "
+                "in it. Name the individual by a constant of its own."
+            )
+
+
+def _identity_value(atom: Node) -> Optional[bool]:
+    """The value of a ground identity atom over the Herbrand universe; ``None`` for any other atom.
+
+    Two individuals of the universe are identical iff they are the same term. A numeral is
+    identified by its value, so ``1 = 1.0`` is one term twice.
+    """
+    if not is_equality_atom(atom):
+        return None
+    if len(atom.args) != 2:
+        raise ValueError(
+            f"query: the identity atom {atom.to_unicode_str()!r} has {len(atom.args)} "
+            "argument(s); identity relates two individuals."
+        )
+    same = atom.args[0] == atom.args[1]
+    return same if atom.predicate == "=" else not same
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +225,14 @@ class ProbFact:
                 "true (or false) in every total choice and so has no probability of its own; "
                 "a probabilistic fact is a ground atom of the program."
             )
+        if is_equality_atom(self.atom):
+            raise ValueError(
+                f"ProbFact: {self.atom.to_unicode_str()!r} is an identity atom, which is true "
+                "(or false) in every total choice, because every constant of a program is an "
+                "individual of its own, and so has no probability of its own; a probabilistic "
+                "fact is a ground atom of the program."
+            )
+        _check_terms(self.atom, "ProbFact")
         if self.atom.variables():
             names = sorted(v.name for v in self.atom.variables())
             raise ValueError(
@@ -216,16 +280,25 @@ class ProbProgram:
 # Definite-clause validation
 # ---------------------------------------------------------------------------
 
-def _refuse_truth_constant_head(atom: Atom, kind: str) -> None:
-    """Refuse a clause whose head (or whose bare fact) is a truth constant, by name.
+def _refuse_decided_head(atom: Atom, kind: str) -> None:
+    """Refuse a clause whose head (or whose bare fact) is a truth constant or an identity, by name.
 
     A definite clause derives an atom. ``⊤`` is true in every total choice, so
     deriving it adds nothing, and ``⊥`` as a head is an integrity constraint
     (``Body → ⊥`` says the body never holds), which a definite program has no
     least model for: this module has no conditioning on evidence, so it refuses
-    both rather than read one as an atom named ``⊥``. A truth constant in a
-    BODY is fine: it is read as the value it is (see :func:`_ground_definite_clauses`).
+    both rather than read one as an atom named ``⊥``. An identity atom is decided by
+    the universe in the same way, so it is no atom a clause could derive either. Both
+    are fine in a BODY: they are read as the value they have (see
+    :func:`_ground_definite_clauses`).
     """
+    if is_equality_atom(atom):
+        raise ValueError(
+            f"ProbProgram: {kind} has the identity atom {atom.to_unicode_str()!r} as its head "
+            "(or is that atom): every constant of a program is an individual of its own, so an "
+            "identity is true (or false) in every total choice and no clause can derive it. "
+            "Write one constant for one individual, or use the identity only in a body."
+        )
     if truth_value(atom) is not None:
         raise ValueError(
             f"ProbProgram: {kind} has the truth constant {atom.to_unicode_str()!r} as its "
@@ -249,7 +322,8 @@ def _decompose_rule(node: Node, kind: str) -> Tuple[Tuple[Atom, ...], Atom, Tupl
     chain — raises ``ValueError`` naming ``kind`` (``"rule"`` / ``"hard fact"``).
     """
     if isinstance(node, Atom):
-        _refuse_truth_constant_head(node, kind)
+        _refuse_decided_head(node, kind)
+        _check_terms(node, f"ProbProgram: {kind}")
         if node.variables():
             names = sorted(v.name for v in node.variables())
             raise ValueError(
@@ -285,7 +359,7 @@ def _decompose_rule(node: Node, kind: str) -> Tuple[Tuple[Atom, ...], Atom, Tupl
             f"{type(head).__name__} — negation or disjunction in the head is not a "
             "definite clause."
         )
-    _refuse_truth_constant_head(head, kind)
+    _refuse_decided_head(head, kind)
 
     body_atoms: List[Atom] = []
 
@@ -307,6 +381,7 @@ def _decompose_rule(node: Node, kind: str) -> Tuple[Tuple[Atom, ...], Atom, Tupl
 
     used: Set[str] = set()
     for a in body_atoms + [head]:
+        _check_terms(a, f"ProbProgram: {kind}")
         used |= {v.name for v in a.variables()}
     free = used - bound
     if free:
@@ -315,45 +390,62 @@ def _decompose_rule(node: Node, kind: str) -> Tuple[Tuple[Atom, ...], Atom, Tupl
             "enclosing ∀."
         )
 
-    return tuple(body_atoms), head, tuple(sorted(bound))
+    # A variable that is bound but does not occur has nothing to be grounded: the universe is
+    # never empty, so ∀x (Rain → Wet) is Rain → Wet also in a program without a constant.
+    return tuple(body_atoms), head, tuple(sorted(bound & used))
 
 
 # ---------------------------------------------------------------------------
-# Constants, grounding, goal expansion
+# The universe, grounding, goal expansion
 # ---------------------------------------------------------------------------
 
-def _constants_in(node: Node, out: Set[str]) -> None:
-    """Collect every Constant name occurring anywhere in ``node`` into ``out``."""
+def _individuals_in(node: Node, out: Set[Node]) -> None:
+    """Collect every individual (constant or numeral) occurring anywhere in ``node`` into ``out``."""
     for n in node.walk():
-        if isinstance(n, Constant):
-            out.add(n.name)
+        if isinstance(n, (Constant, Number)):
+            out.add(n)
+
+
+def _universe(nodes: Iterable[Node]) -> Tuple[Node, ...]:
+    """The Herbrand universe of a problem: its constants and numerals, in a fixed order."""
+    individuals: Set[Node] = set()
+    for node in nodes:
+        _individuals_in(node, individuals)
+    return tuple(sorted(individuals, key=lambda n: (isinstance(n, Number), key_text(n))))
 
 
 def _ground_clause(body_atoms: Tuple[Atom, ...], head: Atom, bound_vars: Tuple[str, ...],
-                   constants: Tuple[str, ...]):
-    """Yield every ``(ground_body, ground_head)`` instance of a clause over ``constants``.
+                   universe: Tuple[Node, ...]):
+    """Yield every ``(ground_body, ground_head)`` instance of a clause over ``universe``.
 
     With no bound variables the clause is already ground and yields once
-    unchanged. Otherwise every combination of constants for ``bound_vars`` is
+    unchanged. Otherwise every combination of individuals for ``bound_vars`` is
     substituted in (capture-avoiding, via :func:`~unicode_logic_kit.fol.nodes.substitute`);
-    with an empty ``constants`` domain and at least one bound variable this
-    yields NOTHING (an empty-domain clause has no ground instances).
+    a clause with a variable yields NOTHING when the program and goal mention no
+    individual at all: no atom of the program is about an individual then, so an
+    instance could derive nothing the goal asks for.
     """
     if not bound_vars:
         yield body_atoms, head
         return
-    for combo in product(constants, repeat=len(bound_vars)):
+    for combo in product(universe, repeat=len(bound_vars)):
         mapping = dict(zip(bound_vars, combo))
 
         def sub(term: Node) -> Node:
-            for vname, cname in mapping.items():
-                term = substitute(term, Variable(vname), Constant(cname))
+            for vname, individual in mapping.items():
+                term = substitute(term, Variable(vname), individual)
             return term
 
         yield tuple(sub(a) for a in body_atoms), sub(head)
 
 
-def _ground_definite_clauses(nodes: Sequence[Node], kind: str, constants: Tuple[str, ...]):
+def _decided_value(atom: Node) -> Optional[bool]:
+    """The value a ground atom has in every total choice, or ``None`` if the program decides it."""
+    constant = truth_value(atom)
+    return _identity_value(atom) if constant is None else constant
+
+
+def _ground_definite_clauses(nodes: Sequence[Node], kind: str, universe: Tuple[Node, ...]):
     """Validate+ground every clause in ``nodes``; split into always-true seeds and body-gated rules.
 
     A grounding whose body comes out empty (a bare fact, or a clause whose
@@ -364,16 +456,18 @@ def _ground_definite_clauses(nodes: Sequence[Node], kind: str, constants: Tuple[
     A truth constant in a body is read as the value it is, not as an atom that
     some rule has to derive: ``⊤`` holds in every total choice, so it is dropped
     from the body, and a body that holds ``⊥`` holds in none, so the grounded
-    clause is dropped.
+    clause is dropped. A ground identity atom is decided by the universe and is
+    read in the same way.
     """
     seeds: List[Atom] = []
     grounded: List[Tuple[Tuple[Atom, ...], Atom]] = []
     for node in nodes:
         body_atoms, head, bound_vars = _decompose_rule(node, kind)
-        for g_body, g_head in _ground_clause(body_atoms, head, bound_vars, constants):
-            if any(truth_value(a) is False for a in g_body):
+        for g_body, g_head in _ground_clause(body_atoms, head, bound_vars, universe):
+            values = [_decided_value(a) for a in g_body]
+            if False in values:
                 continue
-            g_body = tuple(a for a in g_body if truth_value(a) is None)
+            g_body = tuple(a for a, value in zip(g_body, values) if value is None)
             if g_body:
                 grounded.append((g_body, g_head))
             else:
@@ -389,32 +483,50 @@ _GOAL_LANGUAGE = (
 )
 
 
-def _expand_goal(node: Node, constants: Tuple[str, ...]) -> Node:
-    """Expand every ∀/∃ in ``node`` into a finite ∧/∨ over ``constants``; validate the rest.
+def _expand_goal(node: Node, universe: Tuple[Node, ...]) -> Node:
+    """Expand every ∀/∃ in ``node`` into a finite ∧/∨ over ``universe``; validate the rest.
 
-    Recurses through Atom/Not/And/Or unchanged (validating shape); a
+    Recurses through Not/And/Or unchanged (validating shape); a
     Quantifier is expanded via :func:`~unicode_logic_kit.fol.nodes.substitute`
     into the conjunction (∀) or disjunction (∃) of its body over every
-    constant, each branch recursively expanded (so nested quantifiers work).
-    Raises ``ValueError`` on an empty constant domain under a quantifier, or
-    on any node type outside the goal language.
+    individual, each branch recursively expanded (so nested quantifiers work). An
+    atom reached this way has every quantified variable replaced, so a variable
+    still in it is free in the goal and is refused; a ground identity atom becomes
+    the truth constant of its value.
+    Raises ``ValueError`` on an empty universe under a quantifier, on a free
+    variable, on a term the universe does not hold, or on any node type outside
+    the goal language.
     """
     if isinstance(node, Atom):
+        _check_terms(node, "query")
+        if node.variables():
+            names = sorted(v.name for v in node.variables())
+            raise ValueError(
+                f"query: the goal has the free variable(s) {names} in "
+                f"{node.to_unicode_str()!r}; a goal is a ground formula. Bind the variable with "
+                "∀ or ∃, or write a constant for it."
+            )
+        identity = _identity_value(node)
+        if identity is not None:
+            return TRUE if identity else FALSE
         return node
     if isinstance(node, Not):
-        return Not(_expand_goal(node.formula, constants))
+        return Not(_expand_goal(node.formula, universe))
     if isinstance(node, And):
-        return And(_expand_goal(node.left, constants), _expand_goal(node.right, constants))
+        return And(_expand_goal(node.left, universe), _expand_goal(node.right, universe))
     if isinstance(node, Or):
-        return Or(_expand_goal(node.left, constants), _expand_goal(node.right, constants))
+        return Or(_expand_goal(node.left, universe), _expand_goal(node.right, universe))
     if isinstance(node, Quantifier):
-        if not constants:
+        if node.variable.name not in {v.name for v in free_variables(node.formula)}:
+            if node.type in ("forall", "∀", "exists", "∃"):
+                return _expand_goal(node.formula, universe)     # binds nothing
+        elif not universe:
             raise ValueError(
                 "query: cannot expand a ∀/∃ in the goal over an empty constant domain "
                 "(the program and goal mention no constants at all)."
             )
-        branches = [_expand_goal(substitute(node.formula, node.variable, Constant(c)), constants)
-                    for c in constants]
+        branches = [_expand_goal(substitute(node.formula, node.variable, individual), universe)
+                    for individual in universe] or [node.formula]
         if node.type in ("forall", "∀"):
             result = branches[0]
             for b in branches[1:]:
@@ -619,22 +731,16 @@ def query(program: ProbProgram, goal: Node, *, max_choice_facts: int = 16,
             construction time, before ``query`` is ever called); or if two different
             ground atoms of the program and goal print alike (the numeral ``1`` and a
             constant named ``1``, which would be ONE probabilistic variable), or an atom
-            holds a sorted constant.
+            holds a sorted constant; or if ``goal`` has a free variable, or a term that is
+            no variable, constant or numeral.
     """
-    constant_names: Set[str] = set()
-    for f in program.facts:
-        _constants_in(f.atom, constant_names)
-    for r in program.rules:
-        _constants_in(r, constant_names)
-    for hf in program.hard_facts:
-        _constants_in(hf, constant_names)
-    _constants_in(goal, constant_names)
-    constants = tuple(sorted(constant_names))
+    universe = _universe([*(f.atom for f in program.facts), *program.rules,
+                          *program.hard_facts, goal])
 
-    ground_goal = _expand_goal(goal, constants)
+    ground_goal = _expand_goal(goal, universe)
 
-    rule_seeds, grounded_rules = _ground_definite_clauses(program.rules, "rule", constants)
-    hard_seeds, hard_grounded = _ground_definite_clauses(program.hard_facts, "hard fact", constants)
+    rule_seeds, grounded_rules = _ground_definite_clauses(program.rules, "rule", universe)
+    hard_seeds, hard_grounded = _ground_definite_clauses(program.hard_facts, "hard fact", universe)
     always_true = {key_text(a) for a in rule_seeds + hard_seeds}
     all_grounded_rules = grounded_rules + hard_grounded
 

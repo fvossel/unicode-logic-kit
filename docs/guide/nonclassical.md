@@ -92,7 +92,11 @@ free_holds(Or(Px(e), Not(Qx(e))), m_2gaps, policy="supervaluation")  # → False
 Since `free_satisfies` always returns a plain `bool`, a gap is reported as `False` —
 the same value `"negative"` already returns for a lone gappy atom; `free_is_valid` /
 `free_countermodel` / `free_find_model` / `free_entails` accept `policy="supervaluation"`
-exactly like the other two policies. Quantifiers are unaffected — `∃`/`∀` still range
+exactly like the other two policies. A countermodel is a model in which the formula is not true,
+so one in which it is a gap counts: where `c` denotes nothing, `¬(c = c)` is true and `P(c)` a gap,
+and `free_entails([¬(c = c)], P(c))` is `False`. An atom is identified by the objects its terms
+denote and by the term itself where it denotes nothing, so a bound variable and a constant with one
+object are one occurrence. Quantifiers are unaffected — `∃`/`∀` still range
 only over `model.existing`, precisification only ever touches non-denoting *ground*
 atoms:
 
@@ -451,7 +455,7 @@ reduce_announcements(mp.parse("[P!]ⒼQ"))
 # unicode_logic_kit.semantics.kripke.satisfies_modal ...
 ```
 
-A **hybrid-logic nominal** under an announcement is refused for the same reason, in the other direction: a nominal names exactly one world, and the announcement might delete that very world — `satisfies_modal` again has no such restriction, since it evaluates the announcement against the model directly rather than rewriting the formula.
+A **hybrid-logic nominal** under an announcement is refused for the same reason, in the other direction: a nominal names exactly one world, and the announcement might delete that very world — `satisfies_modal` again evaluates the announcement against the model directly rather than rewriting the formula. The announced model keeps every nominal whose world survives; a formula that needs a nominal whose world the announcement deleted has no value there, and `satisfies_modal` raises a `ValueError` that says so.
 
 ## Counterfactual conditionals
 
@@ -696,7 +700,9 @@ would(CF, 0, Quantifier("∀", Variable("x"), A), B)   # raises TypeError: must 
 
 Classical entailment is monotonic: adding premises never retracts a conclusion. Circumscription (McCarthy) captures defeasible reasoning by believing only what holds in the minimal models of a theory — those making the circumscribed predicates as small as possible. `minimal_entails(premises, conclusion, circumscribed=…)` is `True` iff the conclusion holds in every ≤-minimal model. With `circumscribed=None` *all* predicates are minimised, giving closed-world-style semantics.
 
-The search reuses the finite model finder, so it is **bounded** (domains up to `max_size`): `True` means minimal-model entailment over models within the bound, not a proof over all models.
+The search reuses the finite model finder, so it is **bounded** (domains up to `max_size`): `True` means minimal-model entailment over models within the bound, not a proof over all models. Every size `1 .. max_size` is searched, or the call raises: a size with more than `max_candidates` interpretations (default 2 ** 20) is not skipped but ends in `CandidateBoundExceeded`, with the attributes `size`, `candidates` and `max_candidates` and the two ways out in the message. `minimal_entails` still returns `False` when a smaller size refutes the entailment.
+
+Many-sorted premises are read as everywhere in the kit: a sort is a non-empty subset of the domain and the same symbol as the unary predicate of its name. A sort is therefore minimised like any predicate, among its non-empty extensions, by `minimal_entails` and by `circumscription_formula` alike. A predicate is its name together with its arity: a bare name in `circumscribed` stands for every arity it is used at (and is refused as ambiguous by `circumscription_formula`), a pair such as `("P", 1)` for that one predicate.
 
 ```python
 from unicode_logic_kit.fol.nodes import Atom, Not, Implies, Constant

@@ -136,6 +136,12 @@ r = check_satisfiable("Impossible", impossible)
 print(r.status, r.backend)   # → unsatisfiable z3
 ```
 
+A definition that uses an earlier one twice copies it twice, so a short chain can
+unfold to an exponentially large formula. `unfold` refuses to write out more than
+`max_nodes` nodes (`UnfoldSizeExceeded`); the two checks then hand each definition
+to the provers once, as a premise `name ↔ body`, and answer the same question
+(`r.unfolded` is `None` in that case).
+
 `check_subsumption` decides whether one class's body entails another's — and when
 it does not, it returns the countermodel rather than a bare "not proved":
 

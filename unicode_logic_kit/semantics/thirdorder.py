@@ -34,21 +34,25 @@ still has no reading.
 """
 
 from itertools import product
-from typing import Any, FrozenSet, Iterable, List, Mapping, Optional, Tuple
+from typing import (
+    Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Tuple, Union)
 
 from ..fol.nodes import (
     Node,
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
-    SortedQuantifier, SecondOrderQuantifier,
+    SortedQuantifier, SecondOrderQuantifier, Count, SortedCount,
     Lambda, LambdaVar, PredicateTerm, Variable,
     analyse_signatures,
 )
 from ..fol._ho_nodes import INDIVIDUAL, Signatures
+from ..fol._so_nodes import ConflictingArityError
+from .secondorder import check_higher_order_formula
 from .tarski import (
-    Structure, term_value, _atom_value, _extend,
+    Structure, term_value, _atom_value, _count_value, _extend,
     _FORALL, _EXISTS, _FUZZY_TYPES,
 )
 from .._deadline import time_limited
+from ._sizes import power, size_text, times
 
 #: A relation: a (frozen)set of argument tuples. A component of one of those
 #: tuples is an individual at first/second order, and may be another relation at
@@ -95,19 +99,21 @@ def all_interpretations(signature: Tuple[Any, ...],
         yield frozenset(base[i] for i in range(len(base)) if (mask >> i) & 1)
 
 
-def interpretation_count(signature: Tuple[Any, ...], domain_size: int) -> int:
+def interpretation_count(signature: Tuple[Any, ...], domain_size: int) -> Union[int, float]:
     """How many interpretations :func:`all_interpretations` would yield.
 
     Computed without enumerating anything, so a caller (and the evaluator's own
-    guard) can refuse an impossible enumeration before starting it.
+    guard) can refuse an impossible enumeration before starting it. The count is an
+    exact ``int`` up to 2 ** 16384 and ``math.inf`` above that: a monadic third-order
+    predicate over 45 elements has ``2 ** (2 ** 45)`` interpretations, a number that
+    does not fit in memory, and it still compares as larger than any bound.
     """
-    width = 1
-    for kind in signature:
-        width *= (domain_size if kind == INDIVIDUAL
-                  else 1 << (domain_size ** kind[1]))
-    return 1 << width
+    width = times(domain_size if kind == INDIVIDUAL else power(2, domain_size ** kind[1])
+                  for kind in signature)
+    return power(2, width)
 
 
+@time_limited
 def satisfies_to(formula: Node,
                  structure: Structure,
                  assignment: Optional[Mapping[str, Any]] = None,
@@ -116,10 +122,13 @@ def satisfies_to(formula: Node,
     """Return whether ``structure`` satisfies ``formula`` (third-order Tarski).
 
     ``assignment`` maps object-variable names to individuals; ``pred_binding``
-    maps a bound predicate name to its current interpretation. ``signatures``
-    is the argument-slot analysis; it is computed from ``formula`` when omitted,
-    and threaded unchanged through the recursion so every occurrence of a symbol
-    is read at the same type.
+    maps a FREE predicate name of ``formula`` to its interpretation. ``signatures``
+    is the argument-slot analysis, threaded unchanged through the recursion so every
+    occurrence of a symbol is read at the same type. When it is omitted it is computed
+    from ``formula`` with the bound predicate variables renamed apart: a bound name
+    belongs to its quantifier, so two quantifiers that bind ``P`` are two variables, each
+    with its own type, as they are for the higher-order exporters. A caller that passes
+    ``signatures`` has typed the names of ``formula`` as they are written.
 
     The recursion differs from :func:`semantics.secondorder.satisfies_so` in
     exactly two places, both about arguments:
@@ -134,42 +143,94 @@ def satisfies_to(formula: Node,
       rather than its arity, which is what makes ``∀Positive`` range over
       predicates of properties instead of over relations on the domain.
 
+    ``=`` between two properties is identity of their extensions (coextension), which is
+    what identity is in this extensional, two-valued semantics.
+
     Raises:
         ValueError: on a Łukasiewicz node, an unknown quantifier or node type,
             or when a quantifier's enumeration would exceed
             :data:`MAX_INTERPRETATIONS`.
         NotImplementedError: on a modal node (use the Kripke evaluator, or
             export a third-order modal formula with ``hol.ho_modal``), or on a
-            λ outside argument position.
+            λ outside argument position. Also on an identity whose sides are not two
+            individuals or two properties of one arity, and for the formulas that
+            :func:`~unicode_logic_kit.semantics.secondorder.satisfies_so` refuses as a whole
+            (a numeral next to a constant of the same spelling, a cardinality that
+            stands for an individual, a quantifier over the name of a sort).
+        ConflictingArityError: a predicate variable is applied at another arity than its
+            quantifier declares, or a free predicate at two arities.
     """
-    if assignment is None:
-        assignment = {}
-    if pred_binding is None:
-        pred_binding = {}
     if signatures is None:
-        signatures = analyse_signatures([formula])
+        formula, reading = _read(formula)
+    else:
+        check_higher_order_formula(formula, "semantics.thirdorder")
+        reading = _Reading(signatures, {})
+    return _evaluate_to(formula, structure, {} if assignment is None else assignment,
+                        {} if pred_binding is None else pred_binding, reading)
 
+
+class _Reading(NamedTuple):
+    """How the predicate names of a formula are read: the type of each, and the name the user
+    gave a bound one that was renamed apart (for messages)."""
+
+    signatures: Signatures
+    written: Mapping[str, str]
+
+
+#: What :func:`_read` made of a formula, by the identity of the formula, which is kept in the
+#: entry so that the identity cannot be reused while the entry stands: a search evaluates one
+#: formula in every candidate structure.
+_READ: Dict[int, Tuple[Node, Node, _Reading]] = {}
+_READ_MAX = 256
+
+
+def _read(formula: Node) -> Tuple[Node, _Reading]:
+    """Check ``formula`` as a whole, rename its bound predicates apart, and type its names."""
+    known = _READ.get(id(formula))
+    if known is not None:
+        return known[1], known[2]
+    check_higher_order_formula(formula, "semantics.thirdorder")
+    # The step the higher-order exporters take before the same analysis, for the same reason.
+    from ..hol._ho_common import rename_apart
+    (apart,), written = rename_apart([formula])
+    signatures = analyse_signatures([apart])
+    for node in apart.walk():
+        if isinstance(node, SecondOrderQuantifier):
+            used = signatures.slots.get(node.predicate)
+            if used is not None and len(used) != node.arity:
+                raise ConflictingArityError(written.get(node.predicate, node.predicate),
+                                            sorted({node.arity, len(used)}))
+    reading = _Reading(signatures, written)
+    if len(_READ) >= _READ_MAX:
+        _READ.clear()
+    _READ[id(formula)] = (formula, apart, reading)
+    return apart, reading
+
+
+def _evaluate_to(formula: Node, structure: Structure, assignment: Mapping[str, Any],
+                 pred_binding: PredBinding, signatures: _Reading) -> bool:
+    """:func:`satisfies_to` on a formula that :func:`_read` has checked and typed."""
     if isinstance(formula, Atom):
         return _atom_truth(formula, structure, assignment, pred_binding, signatures)
 
     if isinstance(formula, Not):
-        return not satisfies_to(formula.formula, structure, assignment,
+        return not _evaluate_to(formula.formula, structure, assignment,
                                 pred_binding, signatures)
     if isinstance(formula, And):
-        return (satisfies_to(formula.left, structure, assignment, pred_binding, signatures)
-                and satisfies_to(formula.right, structure, assignment, pred_binding, signatures))
+        return (_evaluate_to(formula.left, structure, assignment, pred_binding, signatures)
+                and _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
     if isinstance(formula, Or):
-        return (satisfies_to(formula.left, structure, assignment, pred_binding, signatures)
-                or satisfies_to(formula.right, structure, assignment, pred_binding, signatures))
+        return (_evaluate_to(formula.left, structure, assignment, pred_binding, signatures)
+                or _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
     if isinstance(formula, Xor):
-        return (satisfies_to(formula.left, structure, assignment, pred_binding, signatures)
-                != satisfies_to(formula.right, structure, assignment, pred_binding, signatures))
+        return (_evaluate_to(formula.left, structure, assignment, pred_binding, signatures)
+                != _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
     if isinstance(formula, Implies):
-        return ((not satisfies_to(formula.left, structure, assignment, pred_binding, signatures))
-                or satisfies_to(formula.right, structure, assignment, pred_binding, signatures))
+        return ((not _evaluate_to(formula.left, structure, assignment, pred_binding, signatures))
+                or _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
     if isinstance(formula, Iff):
-        return (satisfies_to(formula.left, structure, assignment, pred_binding, signatures)
-                == satisfies_to(formula.right, structure, assignment, pred_binding, signatures))
+        return (_evaluate_to(formula.left, structure, assignment, pred_binding, signatures)
+                == _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
 
     if isinstance(formula, Quantifier):
         return _object_quantifier(formula.type, formula.variable.name,
@@ -183,6 +244,10 @@ def satisfies_to(formula: Node,
     if isinstance(formula, SecondOrderQuantifier):
         return _predicate_quantifier(formula, structure, assignment,
                                      pred_binding, signatures)
+
+    if isinstance(formula, (Count, SortedCount)):
+        return _count_value(formula, structure, assignment,
+                            _with_binding(pred_binding, signatures))
 
     if isinstance(formula, _FUZZY_TYPES):
         raise ValueError(
@@ -200,46 +265,46 @@ def satisfies_to(formula: Node,
     raise ValueError(f"satisfies_to: unsupported node type {type(formula).__name__}.")
 
 
-def _extension_in(structure: Structure, name: str, arity: int) -> Iterable[Tuple[Any, ...]]:
-    """The extension of the predicate ``name/arity`` in ``structure``.
+def _with_binding(pred_binding: PredBinding, signatures: _Reading):
+    """The evaluation of a formula inside a counting construct, under this predicate binding."""
+    def evaluate(formula: Node, structure: Structure, assignment: Mapping[str, Any]) -> bool:
+        return _evaluate_to(formula, structure, assignment, pred_binding, signatures)
+    return evaluate
 
-    The structure's table for it. A missing table is the empty relation, matching
-    the first-order convention -- unless the name is a SORT of the structure: a sort
-    and the unary predicate of that name are one symbol, so a unary ``name`` that
-    the structure knows only as a sort is that sort's universe, one 1-tuple per
-    member. This is the reading :func:`semantics.tarski._atom_value` gives an atom
-    ``S(t)``, and the laws a sort must satisfy are checked here as they are there
-    (an :class:`~unicode_logic_kit.semantics.tarski.IllegalStructureError` for an
-    empty sort, or one that disagrees with the predicate table of its name).
-    """
-    extension = structure.predicates.get((name, arity))
-    if arity == 1 and name in structure.sorts:
-        universe = structure.sort_universe(name)
-        if extension is None:
-            return {(d,) for d in universe}
-    return extension if extension is not None else ()
+
+def _property_arity(node: Node, signatures: Signatures) -> int:
+    """The arity of the property that ``node`` (a predicate name or a λ) denotes."""
+    if isinstance(node, PredicateTerm):
+        return signatures.arity.get(node.name, 1)
+    arity = 0
+    while isinstance(node, Lambda):
+        arity += 1
+        node = node.body
+    return arity
 
 
 def argument_value(node: Node, structure: Structure,
                    assignment: Mapping[str, Any],
                    pred_binding: PredBinding,
-                   signatures: Signatures) -> Any:
+                   signatures: Union[Signatures, _Reading]) -> Any:
     """Evaluate a node in ARGUMENT position — to an individual or to a relation.
 
     A :class:`~unicode_logic_kit.fol.nodes.PredicateTerm` denotes the relation its
     name stands for: the current binding if the name is bound, otherwise the
     structure's table for it (a missing table is the empty relation, matching
     the first-order convention, except that a unary name the structure knows as
-    a sort denotes that sort -- see :func:`_extension_in`). A λ-abstraction
+    a sort denotes that sort -- see
+    :meth:`~unicode_logic_kit.semantics.tarski.Structure.extension`). A λ-abstraction
     denotes its EXTENSION, computed
     by evaluating the body at every tuple of individuals its binders range over.
     Anything else is an ordinary term.
     """
+    reading = signatures if isinstance(signatures, _Reading) else _Reading(signatures, {})
     if isinstance(node, PredicateTerm):
         if node.name in pred_binding:
             return pred_binding[node.name]
-        arity = signatures.arity.get(node.name, 1)
-        return frozenset(_extension_in(structure, node.name, arity))
+        return frozenset(structure.extension(node.name,
+                                             _property_arity(node, reading.signatures)))
     if isinstance(node, Lambda):
         names: List[str] = []
         body: Node = node
@@ -251,7 +316,7 @@ def argument_value(node: Node, structure: Structure,
         for values in product(structure.domain, repeat=len(names)):
             local = dict(assignment)
             local.update(zip(names, values))
-            if satisfies_to(body, structure, local, pred_binding, signatures):
+            if _evaluate_to(body, structure, local, pred_binding, reading):
                 extension.append(values)
         return frozenset(extension)
     return term_value(node, structure, assignment)
@@ -276,38 +341,64 @@ def _lambda_vars_as_variables(node: Node) -> Node:
 
 def _atom_truth(atom: Atom, structure: Structure,
                 assignment: Mapping[str, Any], pred_binding: PredBinding,
-                signatures: Signatures) -> bool:
+                signatures: _Reading) -> bool:
     """Truth of an atom, consulting ``pred_binding`` and allowing property arguments.
 
     An atom whose arguments are all ordinary terms and whose predicate is not
     currently bound is delegated to the first-order
-    :func:`semantics.tarski._atom_value` verbatim — so nothing about first-order
+    :func:`semantics.tarski._atom_value` — so nothing about first-order
     satisfaction is re-implemented, and ``=`` / ``≠`` are never treated as
-    bindable.
+    bindable. An identity between properties compares the two relations; it never
+    reaches a predicate table, which holds no identity.
     """
     higher_order = any(isinstance(a, (PredicateTerm, Lambda)) for a in atom.args)
-    if atom.predicate in pred_binding and atom.predicate not in ("=", "≠"):
+    if atom.predicate in ("=", "≠"):
+        if higher_order:
+            return _property_identity(atom, structure, assignment, pred_binding, signatures)
+    elif atom.predicate in pred_binding:
         values = tuple(argument_value(a, structure, assignment, pred_binding, signatures)
                        for a in atom.args)
         return values in pred_binding[atom.predicate]
     if not higher_order:
-        return _atom_value(atom, structure, assignment)
+        return _atom_value(atom, structure, assignment,
+                           _with_binding(pred_binding, signatures))
     values = tuple(argument_value(a, structure, assignment, pred_binding, signatures)
                    for a in atom.args)
-    extension = _extension_in(structure, atom.predicate, len(atom.args))
-    return values in extension
+    return values in structure.extension(atom.predicate, len(atom.args))
+
+
+def _property_identity(atom: Atom, structure: Structure, assignment: Mapping[str, Any],
+                       pred_binding: PredBinding, signatures: _Reading) -> bool:
+    """``F = G`` / ``F ≠ G`` with a property on a side: the same extension, or not.
+
+    Raises:
+        NotImplementedError: the sides are not two properties of one arity. Such an identity
+            is no formula of the typed logic (``=`` has one type), and comparing the values
+            would answer it by accident: the empty unary and the empty binary relation are
+            the same set.
+    """
+    properties = [a for a in atom.args if isinstance(a, (PredicateTerm, Lambda))]
+    if len(atom.args) != 2 or len(properties) != 2 or len(
+            {_property_arity(a, signatures.signatures) for a in properties}) != 1:
+        raise NotImplementedError(
+            f"satisfies_to: the identity atom with the arguments "
+            f"{', '.join(repr(a) for a in atom.args)} is refused by name: identity relates two "
+            "individuals or two properties of one arity.")
+    left, right = (argument_value(a, structure, assignment, pred_binding, signatures)
+                   for a in atom.args)
+    return (left == right) if atom.predicate == "=" else (left != right)
 
 
 def _object_quantifier(qtype: str, var_name: str, universe: Iterable[Any],
                        body: Node, structure: Structure,
                        assignment: Mapping[str, Any], pred_binding: PredBinding,
-                       signatures: Signatures) -> bool:
+                       signatures: _Reading) -> bool:
     """Evaluate an object-level ∀/∃, threading the predicate binding and signatures."""
     if qtype in _FORALL:
-        return all(satisfies_to(body, structure, _extend(assignment, var_name, d),
+        return all(_evaluate_to(body, structure, _extend(assignment, var_name, d),
                                 pred_binding, signatures) for d in universe)
     if qtype in _EXISTS:
-        return any(satisfies_to(body, structure, _extend(assignment, var_name, d),
+        return any(_evaluate_to(body, structure, _extend(assignment, var_name, d),
                                 pred_binding, signatures) for d in universe)
     raise ValueError(f"Unknown quantifier type: {qtype!r}")
 
@@ -315,7 +406,7 @@ def _object_quantifier(qtype: str, var_name: str, universe: Iterable[Any],
 def _predicate_quantifier(node: SecondOrderQuantifier, structure: Structure,
                           assignment: Mapping[str, Any],
                           pred_binding: PredBinding,
-                          signatures: Signatures) -> bool:
+                          signatures: _Reading) -> bool:
     """Evaluate ∀P / ∃P by enumerating every interpretation of P's SIGNATURE.
 
     The signature — not the arity — is what decides the range: an arity-1 ``P``
@@ -324,25 +415,26 @@ def _predicate_quantifier(node: SecondOrderQuantifier, structure: Structure,
     monadic property ranges over the ``2 ** (2 ** n)`` sets of such properties.
     Both fall out of the same enumeration.
     """
-    signature = signatures.slots.get(node.predicate)
+    signature = signatures.signatures.slots.get(node.predicate)
     if signature is None:
         signature = tuple(INDIVIDUAL for _ in range(node.arity))
     count = interpretation_count(signature, len(structure.domain))
     if count > MAX_INTERPRETATIONS:
         raise ValueError(
-            f"Predicate quantifier {node.type}{node.predicate} with signature "
+            f"Predicate quantifier {node.type}"
+            f"{signatures.written.get(node.predicate, node.predicate)} with signature "
             f"{signature} over a {len(structure.domain)}-element domain would "
-            f"enumerate {count} interpretations, above MAX_INTERPRETATIONS = "
+            f"enumerate {size_text(count)} interpretations, above MAX_INTERPRETATIONS = "
             f"{MAX_INTERPRETATIONS}. Shrink the domain (or raise "
             "thirdorder.MAX_INTERPRETATIONS).")
     candidates = all_interpretations(signature, structure.domain)
     if node.type in _FORALL:
-        return all(satisfies_to(node.formula, structure, assignment,
+        return all(_evaluate_to(node.formula, structure, assignment,
                                 _extend(pred_binding, node.predicate, candidate),
                                 signatures)
                    for candidate in candidates)
     if node.type in _EXISTS:
-        return any(satisfies_to(node.formula, structure, assignment,
+        return any(_evaluate_to(node.formula, structure, assignment,
                                 _extend(pred_binding, node.predicate, candidate),
                                 signatures)
                    for candidate in candidates)

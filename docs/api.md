@@ -934,6 +934,7 @@ and `find_model` already return. See {doc}`guide/finite-domain`.
    dependency_graph
    unfold
    UnfoldDepthExceeded
+   UnfoldSizeExceeded
    minimal_model_size
    MinimalModelResult
    generality_report

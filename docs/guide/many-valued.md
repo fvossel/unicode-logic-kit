@@ -131,7 +131,7 @@ kleene_value(p.parse("∀x (P(x) → Q(x))"),
 
 ### Common errors
 
-`kleene_value` is strict about its inputs, which catches typos early. A missing atom key raises `KeyError`; a quantifier without a domain, or a valuation entry that is not one of `{0.0, 0.5, 1.0}`, raises `ValueError`; and a Łukasiewicz/sorted/lambda/modal node — which has no strong-Kleene reading — raises `NotImplementedError`.
+`kleene_value` is strict about its inputs, which catches typos early. A missing atom key raises `KeyError`; a quantifier without a domain, or a valuation entry that is not one of `{0.0, 0.5, 1.0}`, raises `ValueError`; and a Łukasiewicz/sorted/lambda/modal node — which has no strong-Kleene reading — raises `NotImplementedError`. So does an identity (`a = b`, `a ≠ b`) or an atom over a cardinality term, here and in every decision procedure of this page: a valuation gives each atom a value of its own, no term is interpreted, and `a = a` would come out not valid. Decide identity with `api.prove`.
 
 ```python
 kleene_value(p.parse("P ∧ Q"), {"P": 1.0})    # raises KeyError: no value for 'Q'
@@ -348,7 +348,7 @@ kleene_value(p.parse("P(x)"), {"P(x)": 0.5})                           # → 0.5
 
 ## Finite matrices: `semantics.matrix`
 
-New in 0.9.0, `unicode_logic_kit.semantics.matrix` makes the matrix schema first-class, so *any* finite many-valued logic can be evaluated and decided — not just the hard-wired `{0, ½, 1}`. A `TruthMatrix` is a set of values, a designated subset, and a table per connective. The decision procedures mirror the three-valued ones: `matrix_value`, `matrix_is_valid`, `matrix_is_satisfiable`, `matrix_entails`. All of these — and the shipped matrices below — are also re-exported at the package top level.
+New in 0.9.0, `unicode_logic_kit.semantics.matrix` makes the matrix schema first-class, so *any* finite many-valued logic can be evaluated and decided — not just the hard-wired `{0, ½, 1}`. A `TruthMatrix` is a set of values, a designated subset, and a table per connective. The decision procedures mirror the three-valued ones: `matrix_value`, `matrix_is_valid`, `matrix_is_satisfiable`, `matrix_entails`; each takes a `TruthMatrix` or the name of a shipped one (`matrix_is_valid(formula, "LP")`). All of these — and the shipped matrices below — are also re-exported at the package top level.
 
 `TruthMatrix.from_functions` materialises a matrix from value-level operations. `impl` defaults to the material conditional `¬a ∨ b`; the biconditional is `(a→b) ∧ (b→a)` and exclusive-or is `¬(a↔b)`. Every operation is checked to land back in the value set, so a malformed table is caught at build time. `∀` / `∃` fold `conj` / `disj` over a finite `domain` (a generalised min / max), so no separate quantifier tables are needed.
 

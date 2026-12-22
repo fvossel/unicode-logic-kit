@@ -371,7 +371,9 @@ def test_the_propositional_routes_all_refuse_from_one_shared_check():
     from unicode_logic_kit.atp import modal_tableau
     from unicode_logic_kit.hol import intuitionistic
     assert kripke.reject_equality is _modal_reject.reject_equality
-    assert kripke.reject_equality_in is _modal_reject.reject_equality_in
+    # (the evaluator counts a cardinality, so it scans with the check of one node and asks the
+    # shared helper which comparisons are arithmetic)
+    assert kripke.holds_cardinality is _modal_reject.holds_cardinality
     assert modal_tableau.reject_equality_in is _modal_reject.reject_equality_in
     assert intuitionistic.reject_equality is _modal_reject.reject_equality
     # and each one says, by name, which construct it is refusing
