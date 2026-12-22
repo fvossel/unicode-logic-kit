@@ -92,7 +92,11 @@ free_holds(Or(Px(e), Not(Qx(e))), m_2gaps, policy="supervaluation")  # → False
 Since `free_satisfies` always returns a plain `bool`, a gap is reported as `False` —
 the same value `"negative"` already returns for a lone gappy atom; `free_is_valid` /
 `free_countermodel` / `free_find_model` / `free_entails` accept `policy="supervaluation"`
-exactly like the other two policies. Quantifiers are unaffected — `∃`/`∀` still range
+exactly like the other two policies. A countermodel is a model in which the formula is not true,
+so one in which it is a gap counts: where `c` denotes nothing, `¬(c = c)` is true and `P(c)` a gap,
+and `free_entails([¬(c = c)], P(c))` is `False`. An atom is identified by the objects its terms
+denote and by the term itself where it denotes nothing, so a bound variable and a constant with one
+object are one occurrence. Quantifiers are unaffected — `∃`/`∀` still range
 only over `model.existing`, precisification only ever touches non-denoting *ground*
 atoms:
 

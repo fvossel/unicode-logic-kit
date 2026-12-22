@@ -234,8 +234,9 @@ def free_holds(formula: Node, model: FreeModel, policy: str = "negative") -> boo
 # regardless of policy: identity/existence are not treated as an additional locus
 # of gap here) that has a non-denoting argument. A *precisification* assigns each
 # distinct gap atom a classical truth value, consistently everywhere it recurs in
-# the formula (the same ground atom under a quantifier, e.g. one instantiated at
-# the same domain element from two different sub-formulas, gets the same value).
+# the formula. Two occurrences are one ground atom when their arguments are the same
+# OBJECTS where they denote, however they are written (a constant, or a variable whose
+# value is the constant's object), and the same TERMS where they do not.
 # The formula is supertrue / superfalse / a gap according to whether every, no, or
 # some-but-not-all of the 2**n precisifications make it true — see the module
 # docstring for the running P(e) ∨ ¬P(e) example.
@@ -247,25 +248,23 @@ def free_holds(formula: Node, model: FreeModel, policy: str = "negative") -> boo
 SUPERVALUATION_MAX_GAPS = 16
 
 
-def _term_repr(term: Node, assignment: Mapping[str, Any]) -> Tuple[Any, ...]:
-    """A hashable structural key identifying ``term`` under ``assignment``.
+def _term_key(term: Node, model: FreeModel, assignment: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """A hashable key for what ``term`` stands for: its object, or itself when it denotes none.
 
-    Unlike :func:`_term_value`, this never collapses to :data:`NONDENOTING` — two
-    syntactically different non-denoting terms (e.g. two different constants
-    absent from ``model.constants``) get different keys, so they can be
-    precisified independently, while the same term recurring (e.g. under a
-    quantifier, once per bound variable) gets the same key both times, so
-    :func:`_supervaluate` can hold it to a single consistent precisified value.
+    A term that denotes is keyed by its value alone, so a constant and a bound variable
+    with the same object give one ground atom, which a precisification then gives one
+    truth value. A term that denotes nothing is keyed by the term (a function application
+    by what its arguments stand for): two different non-denoting terms are precisified
+    independently, the same one recurring is not.
     """
-    if isinstance(term, Variable):
-        return ("var", assignment.get(term.name))
-    if isinstance(term, Constant):
-        return ("const", term.name)
+    value = _term_value(term, model, assignment)
+    if value is not NONDENOTING:
+        return ("val", value)
+    if isinstance(term, Function):
+        return ("fn", term.name, tuple(_term_key(a, model, assignment) for a in term.args))
     if isinstance(term, Number):
         return ("num", numeral_key(term.value))
-    if isinstance(term, Function):
-        return ("fn", term.name, tuple(_term_repr(a, assignment) for a in term.args))
-    raise TypeError(f"free_logic: not a term: {type(term).__name__}")
+    return (type(term).__name__, term.name)         # a constant, or a free variable without a value
 
 
 def _is_gap_candidate(atom: Atom) -> bool:
@@ -279,9 +278,9 @@ def _is_gap_candidate(atom: Atom) -> bool:
     return True
 
 
-def _gap_key(atom: Atom, assignment: Mapping[str, Any]) -> Tuple[Any, ...]:
+def _gap_key(atom: Atom, model: FreeModel, assignment: Mapping[str, Any]) -> Tuple[Any, ...]:
     """The precisification-dict key for a gappy occurrence of ``atom``."""
-    return (atom.predicate, tuple(_term_repr(a, assignment) for a in atom.args))
+    return (atom.predicate, tuple(_term_key(a, model, assignment) for a in atom.args))
 
 
 def _collect_gap_atoms(formula: Node, model: FreeModel,
@@ -293,7 +292,7 @@ def _collect_gap_atoms(formula: Node, model: FreeModel,
             return
         values = tuple(_term_value(a, model, assignment) for a in formula.args)
         if any(v is NONDENOTING for v in values):
-            gaps.add(_gap_key(formula, assignment))
+            gaps.add(_gap_key(formula, model, assignment))
         return
     if isinstance(formula, Quantifier):
         var = formula.variable.name
@@ -311,7 +310,7 @@ def _atom_precisified(atom: Atom, model: FreeModel, assignment: Mapping[str, Any
         return _atom(atom, model, assignment, "negative")
     values = tuple(_term_value(a, model, assignment) for a in atom.args)
     if any(v is NONDENOTING for v in values):
-        return precisification[_gap_key(atom, assignment)]
+        return precisification[_gap_key(atom, model, assignment)]
     relation = model.predicates.get((atom.predicate, len(atom.args)), frozenset())
     return values in relation
 
@@ -715,11 +714,17 @@ def _with_parameters(formulas: Sequence[Node]) -> Tuple[List[Node], List[Node]]:
 
 
 def _search(formulas: Sequence[Node], max_size: int, policy: str, domain_split: str,
-           max_candidates: int, symmetry_breaking: bool = True) -> Optional[FreeModel]:
+           max_candidates: int, symmetry_breaking: bool = True,
+           unsatisfied: Optional[Node] = None) -> Optional[FreeModel]:
     """Return the first FreeModel making every one of ``formulas`` true, or None.
 
+    With ``unsatisfied`` (the conclusion of a countermodel search) the model must also NOT
+    satisfy that formula. This is asked of the evaluator as it stands and never written as
+    a further formula ``¬unsatisfied``: under ``"supervaluation"`` a formula that is a gap is
+    not true, and its negation is not true either.
+
     ``formulas`` must not have a free variable: the callers read each one as a parameter
-    first (:func:`_with_parameters`), before any formula is negated. The signature
+    first (:func:`_with_parameters`). The signature
     (constants/functions/predicates) is collected from the formulas jointly, and every
     domain size ``1..max_size`` is tried in turn.
 
@@ -753,12 +758,17 @@ def _search(formulas: Sequence[Node], max_size: int, policy: str, domain_split: 
             f"free_logic model search: unknown policy {policy!r} "
             "(negative / positive / supervaluation).")
     closed = list(formulas)
-    _refuse_numeral_constant_pair(closed, "semantics.free_logic")
+    problem = closed if unsatisfied is None else [*closed, unsatisfied]
+    _refuse_numeral_constant_pair(problem, "semantics.free_logic")
+
+    def wanted(model: FreeModel) -> bool:
+        return (all(_satisfies(f, model, {}, policy) for f in closed)
+                and (unsatisfied is None or not _satisfies(unsatisfied, model, {}, policy)))
 
     constants: set = set()
     functions: set = set()
     predicates: set = set()
-    for f in closed:
+    for f in problem:
         c, fn, p = _signature(f)
         constants |= c
         functions |= fn
@@ -787,14 +797,14 @@ def _search(formulas: Sequence[Node], max_size: int, policy: str, domain_split: 
             tried_any_size = True
             for model in _canonical_candidate_models(domain, const_names, func_sig,
                                                       pred_sig, domain_split):
-                if all(_satisfies(f, model, {}, policy) for f in closed):
+                if wanted(model):
                     return model
             continue
         if _candidate_count(len(const_names), functions, predicates, k, domain_split) > max_candidates:
             continue
         tried_any_size = True
         for model in _candidate_models(domain, const_names, func_sig, pred_sig, domain_split):
-            if all(_satisfies(f, model, {}, policy) for f in closed):
+            if wanted(model):
                 return model
     if not tried_any_size:
         raise ValueError(
@@ -849,28 +859,28 @@ def free_countermodel(formula: Node, max_size: int = 3, *, policy: str = "negati
                       domain_split: str = "any",
                       max_candidates: int = MAX_CANDIDATES,
                       symmetry_breaking: bool = True) -> Optional[FreeModel]:
-    """Return a FreeModel where ``formula`` is FALSE (a witness against its validity), or None.
+    """Return a FreeModel that does not satisfy ``formula`` (a witness against its validity), or None.
 
-    Searches for a model of ``¬formula`` exactly like :func:`free_find_model`
-    (including its ``symmetry_breaking``); the search's success check
-    (``free_satisfies`` of the negation) already verifies the returned model, so a
-    non-None result is a definitive refutation of validity — the same
+    Searches exactly like :func:`free_find_model` (including its ``symmetry_breaking``)
+    for a model in which ``formula`` is not true: false under ``"negative"`` and
+    ``"positive"``, false or a truth-value gap under ``"supervaluation"``. The search's
+    success check (``not free_satisfies(formula, model)``) already verifies the returned
+    model, so a non-None result is a definitive refutation of validity — the same
     verify-before-return discipline as
     :func:`~unicode_logic_kit.semantics.relevant.rel_countermodel` /
     :func:`~unicode_logic_kit.semantics.conditional.cf_countermodel`.
 
-    A free variable is a parameter (see the module docstring) that is read BEFORE the
-    formula is negated: the countermodel falsifies ``formula`` under one assignment of
-    existing objects, reported in ``constants`` under the variables' names. (Negating
-    first would close ``¬formula`` as ``∀x ¬formula``, which an empty ``existing``
-    domain satisfies for every formula.)
+    A free variable is a parameter (see the module docstring): the countermodel fails
+    ``formula`` under one assignment of existing objects, reported in ``constants`` under
+    the variables' names. (Closing ``¬formula`` as ``∀x ¬formula`` instead would let an
+    empty ``existing`` domain refute every formula.)
 
     Raises:
         NotImplementedError: a free variable has the spelling of a constant of ``formula``.
     """
     closed, guards = _with_parameters([formula])
-    return _search([Not(closed[0])] + guards, max_size, policy, domain_split, max_candidates,
-                   symmetry_breaking)
+    return _search(guards, max_size, policy, domain_split, max_candidates,
+                   symmetry_breaking, unsatisfied=closed[0])
 
 
 @time_limited
@@ -903,17 +913,18 @@ def free_entails(premises: Sequence[Node], conclusion: Node, max_size: int = 3, 
     """Return True iff no bounded FreeModel satisfies every premise but not ``conclusion``.
 
     Same honest contract as :func:`free_is_valid`: a ``False`` is backed by a
-    verified countermodel (every premise true there, ``conclusion`` false there, under
-    one assignment); ``True`` means only "none found within the bounds".
+    verified countermodel (every premise true there and ``conclusion`` not true, that is
+    false or, under ``"supervaluation"``, a truth-value gap, under one assignment); ``True``
+    means only "none found within the bounds".
     A free variable is a PARAMETER shared by every premise and the conclusion
     (see the module docstring), as in
     :func:`~unicode_logic_kit.semantics.modelfinder.find_countermodel`: ``P(x) ⊢ P(x)`` and
     ``P(x) ⊢ ∃y P(y)`` are valid, ``P(x) ⊢ P(alpha)`` is not, and a premise is never
-    closed universally. The variables are read before the conclusion is negated.
+    closed universally.
 
     Raises:
         NotImplementedError: a free variable has the spelling of a constant of the formulas.
     """
     closed, guards = _with_parameters(list(premises) + [conclusion])
-    return _search(closed[:-1] + [Not(closed[-1])] + guards, max_size, policy, domain_split,
-                   max_candidates, symmetry_breaking) is None
+    return _search(closed[:-1] + guards, max_size, policy, domain_split,
+                   max_candidates, symmetry_breaking, unsatisfied=closed[-1]) is None
