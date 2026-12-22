@@ -84,9 +84,10 @@ AST's connectives.
 """
 
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterator, Optional
 
-from .datatypes import DataRange, Literal, _paren_range
+from ._folding import FLAT_CHAIN_LIMIT, balanced_fold, flat_operands, operands
+from .datatypes import DataRange, Literal, _paren_range, canonical_datatype_name
 
 
 class Concept:
@@ -137,6 +138,25 @@ class Atomic(Concept):
     """A primitive concept name, e.g. ``Atomic("Person")``."""
 
     name: str
+
+
+def builtin_class(name: str) -> Optional[Concept]:
+    """The concept OWL 2 fixes for a class NAME: :class:`Top` for ``owl:Thing`` and
+    :class:`Bottom` for ``owl:Nothing``, in either spelling of the namespace, bracketed or
+    not, and ``None`` for every other name.
+
+    The one table the readers build ``⊤`` and ``⊥`` from and the guards refuse a
+    hand-built ``Atomic("owl:Thing")`` by: a name whose meaning is fixed is never an
+    ordinary class.
+    """
+    if not isinstance(name, str):
+        return None
+    canonical = canonical_datatype_name(name)
+    if canonical == "owl:Thing":
+        return Top()
+    if canonical == "owl:Nothing":
+        return Bottom()
+    return None
 
 
 @dataclass(frozen=True)
@@ -398,6 +418,21 @@ class DataAtMost(Concept):
 DATA_CONCEPTS = (DataExists, DataForAll, DataHasValue, DataAtLeast, DataAtMost)
 
 
+def subconcepts(concept: Concept) -> Iterator[Concept]:
+    """``concept`` and every concept inside it, each before its parts and the left part
+    before the right one. An explicit stack holds what is still to come, so a walk needs
+    no more of the interpreter's stack for a deep concept than for a flat one."""
+    stack = [concept]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (And, Or)):
+            stack.append(node.right)
+            stack.append(node.left)
+        elif isinstance(node, (Not, Exists, ForAll, AtLeast, AtMost)):
+            stack.append(node.concept)
+
+
 def _refuse_data_concept(concept: Concept) -> None:
     """Raise the loud ``TypeError`` :func:`nnf` gives a data restriction."""
     raise TypeError(
@@ -456,10 +491,11 @@ def nnf(concept: Concept) -> Concept:
         return concept
     if isinstance(concept, DATA_CONCEPTS):
         _refuse_data_concept(concept)
-    if isinstance(concept, And):
-        return And(nnf(concept.left), nnf(concept.right))
-    if isinstance(concept, Or):
-        return Or(nnf(concept.left), nnf(concept.right))
+    if isinstance(concept, (And, Or)):
+        long_chain = _long_chain(concept)
+        if long_chain is not None:
+            return balanced_fold(type(concept), [nnf(part) for part in long_chain])
+        return type(concept)(nnf(concept.left), nnf(concept.right))
     if isinstance(concept, Exists):
         return Exists(concept.role, nnf(concept.concept))
     if isinstance(concept, ForAll):
@@ -482,10 +518,12 @@ def nnf(concept: Concept) -> Concept:
             _refuse_data_concept(inner)
         if isinstance(inner, Not):
             return nnf(inner.concept)
-        if isinstance(inner, And):
-            return Or(nnf(Not(inner.left)), nnf(Not(inner.right)))
-        if isinstance(inner, Or):
-            return And(nnf(Not(inner.left)), nnf(Not(inner.right)))
+        if isinstance(inner, (And, Or)):
+            dual = Or if isinstance(inner, And) else And
+            long_chain = _long_chain(inner)
+            if long_chain is not None:
+                return balanced_fold(dual, [nnf(Not(part)) for part in long_chain])
+            return dual(nnf(Not(inner.left)), nnf(Not(inner.right)))
         if isinstance(inner, Exists):
             return ForAll(inner.role, nnf(Not(inner.concept)))
         if isinstance(inner, ForAll):
@@ -497,6 +535,19 @@ def nnf(concept: Concept) -> Concept:
         if isinstance(inner, AtMost):
             return AtLeast(inner.n + 1, inner.role, nnf(inner.concept))
     raise TypeError(f"nnf: unsupported concept {type(concept).__name__}")
+
+
+def _long_chain(concept: Concept) -> Optional[list]:
+    """The operands of a chain of ``⊓`` (of ``⊔``) with more of them than a flat text is
+    folded to the left for, or ``None`` for a shorter one.
+
+    :func:`nnf` rebuilds such a chain balanced: the connective is associative, so it is
+    the same concept, and a chain somebody built operand by operand (a ``reduce`` over a
+    list of names) is then no deeper than the same list read from a text. A shorter
+    chain keeps the shape it was given.
+    """
+    parts = operands(concept, type(concept))
+    return parts if len(parts) > FLAT_CHAIN_LIMIT else None
 
 
 _PREC = {Or: 1, And: 2, Not: 3, Exists: 3, ForAll: 3, AtLeast: 3, AtMost: 3,
@@ -535,15 +586,14 @@ def _render(c: Concept) -> str:
         return f"∃{_render_role(c.role)}.{{{c.individual}}}"
     if isinstance(c, Not):
         return "¬" + _paren(c.concept, 3)
-    # The reader folds a flat chain of one connective to the LEFT (``A ⊓ B ⊓ C``
-    # is ``(A ⊓ B) ⊓ C``), so only a LEFT operand of the same connective may go
-    # unparenthesised: the right operand is written one level tighter, and an
-    # ``⊓`` inside an ``⊓`` (an ``⊔`` inside an ``⊔``) on the right keeps its
-    # parentheses.
+    # The reader folds a flat chain of one connective into ONE tree (``A ⊓ B ⊓ C`` is
+    # ``(A ⊓ B) ⊓ C``, see _folding.fold_chain), so exactly the operands of that tree
+    # may go without parentheses: every other ``⊓`` inside an ``⊓`` (``⊔`` inside an
+    # ``⊔``), a right operand first of all, keeps its own.
     if isinstance(c, And):
-        return f"{_paren(c.left, 2)} ⊓ {_paren(c.right, 3)}"
+        return " ⊓ ".join(_paren(part, 3) for part in flat_operands(c, And))
     if isinstance(c, Or):
-        return f"{_paren(c.left, 1)} ⊔ {_paren(c.right, 2)}"
+        return " ⊔ ".join(_paren(part, 2) for part in flat_operands(c, Or))
     if isinstance(c, Exists):
         return f"∃{_render_role(c.role)}.{_paren(c.concept, 3)}"
     if isinstance(c, ForAll):
@@ -582,23 +632,18 @@ def _role_name(role) -> str:
 
 def _names_of(c: Concept) -> Iterator[str]:
     """Every class, role, individual and data-property name inside ``c``."""
-    if isinstance(c, Atomic):
-        yield c.name
-    elif isinstance(c, Nominal):
-        yield c.individual
-    elif isinstance(c, Not):
-        yield from _names_of(c.concept)
-    elif isinstance(c, (And, Or)):
-        yield from _names_of(c.left)
-        yield from _names_of(c.right)
-    elif isinstance(c, (Exists, ForAll, AtLeast, AtMost)):
-        yield _role_name(c.role)
-        yield from _names_of(c.concept)
-    elif isinstance(c, HasValue):
-        yield _role_name(c.role)
-        yield c.individual
-    elif isinstance(c, DATA_CONCEPTS):
-        yield c.prop
+    for node in subconcepts(c):
+        if isinstance(node, Atomic):
+            yield node.name
+        elif isinstance(node, Nominal):
+            yield node.individual
+        elif isinstance(node, (Exists, ForAll, AtLeast, AtMost)):
+            yield _role_name(node.role)
+        elif isinstance(node, HasValue):
+            yield _role_name(node.role)
+            yield node.individual
+        elif isinstance(node, DATA_CONCEPTS):
+            yield node.prop
 
 
 def _reject_misread_names(concept: Concept, text: str) -> None:
@@ -607,7 +652,8 @@ def _reject_misread_names(concept: Concept, text: str) -> None:
 
     A name made of ordinary characters is one NAME token and is read back as
     itself; the only way the text can read as ANOTHER concept is a name that holds
-    whitespace or one of the reader's reserved glyphs. So the reader is asked only
+    whitespace or one of the reader's reserved glyphs, or a hand-built class called
+    ``owl:Thing`` or ``owl:Nothing``, which reads as ⊤ or ⊥. So the reader is asked only
     when such a name occurs (the glyph syntax has no escape, and an IRI with a dot
     in it is a common name that the reader refuses, which is fine: that is
     loud). Imported here because the parser module imports this one.
@@ -616,7 +662,8 @@ def _reject_misread_names(concept: Concept, text: str) -> None:
 
     odd = sorted({name for name in _names_of(concept)
                   if isinstance(name, str)
-                  and (name == "" or any(ch.isspace() or ch in _GLYPH_TOKENS for ch in name))})
+                  and (name == "" or builtin_class(name) is not None
+                       or any(ch.isspace() or ch in _GLYPH_TOKENS for ch in name))})
     if not odd:
         return
     try:
@@ -624,9 +671,15 @@ def _reject_misread_names(concept: Concept, text: str) -> None:
     except (ValueError, RecursionError):
         return                       # the reader refuses this text: nothing reads it as another concept
     if back != concept:
+        builtin = [name for name in odd if builtin_class(name) is not None]
+        if builtin:
+            why = (f"the name(s) {builtin!r} are OWL 2's own for ⊤ and ⊥ in every syntax. Build "
+                   f"dl.Top() or dl.Bottom(), or rename the class.")
+        else:
+            why = (f"the name(s) {odd!r} hold whitespace or a glyph the glyph syntax "
+                   f"reserves, and that syntax has no escape for them. Rename the class or role, "
+                   f"or write the concept with dl.to_owl_functional_class_expression, whose <...> "
+                   f"carries any name that has no '>' in it.")
         raise ValueError(
             f"to_unicode: {text!r} reads back as {back!r}, not as the concept it "
-            f"was written from: the name(s) {odd!r} hold whitespace or a glyph the glyph syntax "
-            f"reserves, and that syntax has no escape for them. Rename the class or role, or "
-            f"write the concept with dl.to_owl_functional_class_expression, whose <...> carries "
-            f"any name that has no '>' in it.")
+            f"was written from: {why}")

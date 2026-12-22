@@ -378,10 +378,12 @@ from ..fol.nodes import (
 )
 from ..fol._identifiers import fresh_variables, fresh_variable_like, variable_pattern
 from ..fol._msfl_nodes import key_text
+from ..fol._tptp_symbols import truth_constant_word
+from ._folding import balanced_fold
 from .concepts import (
     Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
     InverseRole, Nominal, HasValue, DataExists, DataForAll, DataHasValue,
-    DataAtLeast, DataAtMost, DATA_CONCEPTS,
+    DataAtLeast, DataAtMost, DATA_CONCEPTS, subconcepts,
 )
 from .datatypes import (
     OWL_DATA, OWL_THING, DataRange, Literal, UnsupportedDatatypeError,
@@ -390,8 +392,9 @@ from .datatypes import (
     EXACT_NUMBER_DATATYPES,
 )
 from .tableau import (
-    TBox, ABox, _AXIOM_KINDS, _abox_individual_names, _reject_abox_roles,
-    _reject_concept_role, _validate_data_box, _validate_role_box,
+    TBox, ABox, UnsupportedConceptError, _AXIOM_KINDS, _abox_individual_names,
+    _reject_abox_roles, _reject_builtin_class, _reject_concept_role,
+    _validate_data_box, _validate_role_box,
 )
 
 __all__ = [
@@ -662,13 +665,16 @@ def _translate(concept: Concept, term: Node, fresh) -> Node:
     handler = _TRANSLATORS.get(type(concept))
     if handler is None:
         raise TypeError(f"concept_to_fol: unsupported concept {type(concept).__name__}")
-    # An OWL 2 built-in property name (or ``=``/``≠``) as THIS node's role is
+    # An OWL 2 built-in property name (or the name of a comparison atom) as THIS
+    # node's role is
     # refused by name, not rendered as the ordinary predicate of that name: the
     # universal/empty property is not one, and the image of ``∃owl:bottom…C``
-    # as an uninterpreted atom is satisfiable where the restriction is not.
+    # as an uninterpreted atom is satisfiable where the restriction is not. The two
+    # built-in classes are refused as the name of an ordinary one for the same reason.
     # Here, in the one dispatch every concept passes through, so no handler has
     # to remember it.
     _reject_concept_role(concept, where="dl.translate")
+    _reject_builtin_class(concept, where="dl.translate")
     return handler(concept, term, fresh)
 
 
@@ -853,13 +859,7 @@ def _conjoin(parts: List[Node]) -> Node:
     ``And(And(P, Q), And(R, S))`` prints ``P ∧ Q ∧ (R ∧ S)``) — identical for
     0, 1 and 2 conjuncts, which is every pinned string in the suite.
     """
-    if not parts:
-        return _tautology()
-    level = list(parts)
-    while len(level) > 1:
-        level = [_FAnd(level[i], level[i + 1]) if i + 1 < len(level) else level[i]
-                 for i in range(0, len(level), 2)]
-    return level[0]
+    return balanced_fold(_FAnd, parts) if parts else _tautology()
 
 
 def _side_axiom_census(tbox: TBox) -> str:
@@ -962,7 +962,7 @@ def tbox_to_fol(tbox: TBox, var: str = "x", *, concept_inclusions_only: bool = F
             "pass concept_inclusions_only=True if the concept-inclusion image alone "
             "is really what you want.")
     vocabulary = _collect_vocabulary(tbox, None)
-    _check_name_punning(vocabulary, "dl.tbox_to_fol")
+    _check_image_names(vocabulary, "dl.tbox_to_fol")
     return _tbox_image(tbox, var, object_sort, set(vocabulary.individuals))
 
 
@@ -1338,7 +1338,7 @@ def databox_to_fol(tbox: TBox, x: str = "x", v: str = "v", w: str = "w") -> Node
     # The whole TBox's vocabulary decides whether a predicate of this image is
     # also another kind's (``P`` an object role in a GCI, a data property here).
     vocabulary = _collect_vocabulary(tbox, None)
-    _check_name_punning(vocabulary, where)
+    _check_image_names(vocabulary, where)
     return _conjoin([a.formula for a in _databox_axioms(
         tbox, x, v, w, avoid=vocabulary.individuals)])
 
@@ -1403,7 +1403,7 @@ def abox_to_fol(abox: ABox) -> Node:
             :func:`kb_to_fol`).
     """
     vocabulary = _collect_vocabulary(None, abox)
-    _check_name_punning(vocabulary, "dl.abox_to_fol")
+    _check_image_names(vocabulary, "dl.abox_to_fol")
     return _abox_image(abox, vocabulary.individuals)
 
 
@@ -1816,28 +1816,23 @@ class _Vocabulary:
             self.add_literal(literal)
 
     def add_concept(self, concept: Concept) -> None:
-        if isinstance(concept, Atomic):
-            self.classes.add(concept.name)
-        elif isinstance(concept, Nominal):
-            self.individuals.add(concept.individual)
-        elif isinstance(concept, HasValue):
-            self.add_role(concept.role)
-            self.individuals.add(concept.individual)
-        elif isinstance(concept, Not):
-            self.add_concept(concept.concept)
-        elif isinstance(concept, (And, Or)):
-            self.add_concept(concept.left)
-            self.add_concept(concept.right)
-        elif isinstance(concept, (Exists, ForAll, AtLeast, AtMost)):
-            self.add_role(concept.role)
-            self.add_concept(concept.concept)
-        elif isinstance(concept, (DataExists, DataForAll, DataAtLeast, DataAtMost)):
-            self.data_properties.add(concept.prop)
-            self.add_datarange(concept.datarange)
-        elif isinstance(concept, DataHasValue):
-            self.data_properties.add(concept.prop)
-            self.add_literal(concept.value)
-        # Top / Bottom mention nothing.
+        for node in subconcepts(concept):
+            if isinstance(node, Atomic):
+                self.classes.add(node.name)
+            elif isinstance(node, Nominal):
+                self.individuals.add(node.individual)
+            elif isinstance(node, HasValue):
+                self.add_role(node.role)
+                self.individuals.add(node.individual)
+            elif isinstance(node, (Exists, ForAll, AtLeast, AtMost)):
+                self.add_role(node.role)
+            elif isinstance(node, (DataExists, DataForAll, DataAtLeast, DataAtMost)):
+                self.data_properties.add(node.prop)
+                self.add_datarange(node.datarange)
+            elif isinstance(node, DataHasValue):
+                self.data_properties.add(node.prop)
+                self.add_literal(node.value)
+            # Every other concept mentions nothing of its own.
 
 
 def _collect_vocabulary(tbox: Optional[TBox], abox: Optional[ABox], *,
@@ -1952,7 +1947,7 @@ def _check_concepts_punning(concepts: Sequence[Concept], where: str) -> None:
     vocabulary = _Vocabulary()
     for concept in concepts:
         vocabulary.add_concept(concept)
-    _check_name_punning(vocabulary, where, "the concepts it is given")
+    _check_image_names(vocabulary, where, "the concepts it is given")
 
 
 def _check_name_punning(vocabulary: _Vocabulary, where: str,
@@ -1997,6 +1992,31 @@ def _check_name_punning(vocabulary: _Vocabulary, where: str,
                 f"once and change what follows. Rename one of them"
                 + (f" (all clashing names: {', '.join(map(repr, clash))})."
                    if len(clash) > 1 else "."))
+
+
+def _check_image_names(vocabulary: _Vocabulary, where: str,
+                       scope: str = "this knowledge base") -> None:
+    """:func:`_check_name_punning`, and the one pair of kinds only the first-order image
+    can merge: an individual and a literal.
+
+    A literal that is no number is a CONSTANT of the image, named by its own OWL text
+    (``'"x"^^xsd:string'``, see :meth:`~unicode_logic_kit.dl.datatypes.Literal.to_term`),
+    and an individual is a constant named by its name. An individual called like a
+    literal of the same knowledge base would be that data value. (A literal without a
+    term is refused where it is rendered, with the reason.)
+    """
+    _check_name_punning(vocabulary, where, scope)
+    for literal in vocabulary.literals:
+        try:
+            term = literal.to_term()
+        except UnsupportedDatatypeError:
+            continue
+        if isinstance(term, Constant) and term.name in vocabulary.individuals:
+            raise UnsupportedDatatypeError(
+                f"{where}: {term.name!r} is the name of an individual and the text of a "
+                f"literal in {scope}. The first-order image writes both as the constant "
+                f"of that name, so the individual would BE the data value, and OWL 2 "
+                f"keeps individuals and data values apart. Rename the individual.")
 
 
 def _literal_family(literal: Literal) -> Optional[str]:
@@ -2126,11 +2146,13 @@ def _check_goal_concepts(coverage: _Coverage, separation: str, data_layer: bool,
     for concept in concepts:
         goal.add_concept(concept)
     have = coverage.vocabulary
-    _check_name_punning(_Vocabulary(
+    _check_image_names(_Vocabulary(
         classes=have.classes | goal.classes,
         object_roles=have.object_roles | goal.object_roles,
         data_properties=have.data_properties | goal.data_properties,
-        datatypes=have.datatypes | goal.datatypes), where,
+        individuals=have.individuals | goal.individuals,
+        datatypes=have.datatypes | goal.datatypes,
+        literals=have.literals + goal.literals), where,
         "this knowledge base together with the goal")
     if data_layer:
         _check_reserved_names(goal, separation, where)
@@ -2314,7 +2336,7 @@ def data_sort_axioms(tbox: Optional[TBox] = None, abox: Optional[ABox] = None, *
     _check_separation(separation)
     queried = _query_concepts(query, "dl.data_sort_axioms")
     vocabulary = _collect_vocabulary(tbox, abox, query=queried)
-    _check_name_punning(vocabulary, "dl.data_sort_axioms")
+    _check_image_names(vocabulary, "dl.data_sort_axioms")
     if separation == "none" or not vocabulary.has_data():
         return ()
     _check_reserved_names(vocabulary, separation)
@@ -2410,7 +2432,7 @@ def check_kb_names(*parts, separation: str = "two-sorted",
                 f"{type(part).__name__} {part!r}.")
     vocabulary = _union_vocabularies(
         vocabularies + [_collect_vocabulary(None, None, where=where, query=queried)])
-    _check_name_punning(vocabulary, where, "the pieces it is given, taken together")
+    _check_image_names(vocabulary, where, "the pieces it is given, taken together")
     if vocabulary.has_data():
         _check_reserved_names(vocabulary, separation, where)
 
@@ -2556,7 +2578,7 @@ def kb_to_fol(tbox: Optional[TBox] = None, abox: Optional[ABox] = None,
     _check_separation(separation)
     queried = _query_concepts(query, "dl.kb_to_fol")
     vocabulary = _collect_vocabulary(tbox, abox, where="dl.kb_to_fol", query=queried)
-    _check_name_punning(vocabulary, "dl.kb_to_fol")
+    _check_image_names(vocabulary, "dl.kb_to_fol")
     effective = separation if vocabulary.has_data() else "none"
     if vocabulary.has_data():
         _check_reserved_names(vocabulary, separation)
@@ -2617,38 +2639,58 @@ _IO_MODAL_MSG = (
 
 
 def _roles_used(concept: Concept) -> set:
-    """Return the set of distinct role names occurring anywhere in ``concept``."""
-    if isinstance(concept, (Top, Bottom, Atomic)):
-        return set()
-    if isinstance(concept, Nominal):
-        raise NotImplementedError(_IO_MODAL_MSG.format(what=f"the nominal {{{concept.individual}}}"))
-    if isinstance(concept, DATA_CONCEPTS):
-        raise NotImplementedError(
-            f"concept_to_modal: the data restriction {type(concept).__name__} "
-            f"({concept.to_unicode()}) has no propositional-K rendering — modal K "
-            f"has no data domain, only possible worlds. Use concept_to_fol, whose "
-            f"image handles it (see its 'The data layer' section).")
-    if isinstance(concept, Not):
-        return _roles_used(concept.concept)
-    if isinstance(concept, (And, Or)):
-        return _roles_used(concept.left) | _roles_used(concept.right)
-    if isinstance(concept, (Exists, ForAll)):
-        if isinstance(concept.role, InverseRole):
+    """The distinct role names occurring anywhere in ``concept``, refusing by name every
+    construct and every name that has no propositional-K reading."""
+    roles = set()
+    for node in subconcepts(concept):
+        if isinstance(node, Nominal):
+            raise NotImplementedError(_IO_MODAL_MSG.format(what=f"the nominal {{{node.individual}}}"))
+        if isinstance(node, DATA_CONCEPTS):
             raise NotImplementedError(
-                _IO_MODAL_MSG.format(what=f"the inverse role {concept.role.role}⁻"))
-        # A built-in property name is not "the one accessibility relation" of K
-        # (the universal relation is a different modality, the empty one has no
-        # worlds to move to): refused by name, as every other route does.
-        _reject_concept_role(concept, where="dl.concept_to_modal")
-        return {concept.role} | _roles_used(concept.concept)
-    raise TypeError(f"concept_to_modal: unsupported concept {type(concept).__name__}")
+                f"concept_to_modal: the data restriction {type(node).__name__} "
+                f"({node.to_unicode()}) has no propositional-K rendering — modal K "
+                f"has no data domain, only possible worlds. Use concept_to_fol, whose "
+                f"image handles it (see its 'The data layer' section).")
+        if isinstance(node, Atomic):
+            _reject_builtin_class(node, where="dl.concept_to_modal")
+            _reject_truth_constant_name(node.name)
+        elif isinstance(node, (Exists, ForAll)):
+            if isinstance(node.role, InverseRole):
+                raise NotImplementedError(
+                    _IO_MODAL_MSG.format(what=f"the inverse role {node.role.role}⁻"))
+            # A built-in property name is not "the one accessibility relation" of K
+            # (the universal relation is a different modality, the empty one has no
+            # worlds to move to): refused by name, as every other route does.
+            _reject_concept_role(node, where="dl.concept_to_modal")
+            roles.add(node.role)
+        elif not isinstance(node, (Top, Bottom, Not, And, Or)):
+            raise TypeError(f"concept_to_modal: unsupported concept {type(node).__name__}")
+    return roles
 
 
-# A reserved nullary atom used only to spell out a structural tautology/
-# contradiction (mirrors the reserved-atom idiom in unicode_logic_kit.atp.fitch's
-# falsum handling). Since `p ∨ ¬p` is valid — and `p ∧ ¬p` unsatisfiable — for
-# ANY p, this is correct regardless of what this particular name denotes, even
-# in the (harmless) case that a concept happens to be literally named "⊤".
+def _reject_truth_constant_name(name: str) -> None:
+    """Refuse a class whose propositional letter would be a truth constant.
+
+    The image of a class is the NULLARY atom of its name, and the nullary atoms ``⊤``,
+    ``⊥``, ``$true`` and ``$false`` are the constants truth and falsity on every route
+    of the kit. A class called ``⊥`` is an ordinary class of the knowledge base (it can
+    have members); its image would be false at every world. The first-order image has no
+    such case: there a class is a predicate WITH an argument.
+    """
+    word = truth_constant_word(Atom(name, ()))
+    if word is not None:
+        raise UnsupportedConceptError(
+            f"dl.concept_to_modal: a class called {name!r} has no propositional-K "
+            f"image: the proposition of that name is the truth constant {word}, so the "
+            f"class would hold {'everywhere' if word == '$true' else 'nowhere'}. Rename "
+            f"the class, or write {'dl.Top()' if word == '$true' else 'dl.Bottom()'} if "
+            f"the constant is what you mean.")
+
+
+# The atom a structural tautology/contradiction is spelled with: ``⊤ ∨ ¬⊤`` and
+# ``⊤ ∧ ¬⊤``. The nullary atom ``⊤`` IS the truth constant on every route, and since
+# ``p ∨ ¬p`` is valid (``p ∧ ¬p`` unsatisfiable) for ANY p, the two are right whatever a
+# route makes of it. No class can share the atom (:func:`_reject_truth_constant_name`).
 _MODAL_TRUE_ATOM = Atom("⊤", ())
 
 
@@ -2696,6 +2738,9 @@ def concept_to_modal(concept: Concept) -> Node:
     Raises:
         NotImplementedError: ``concept`` mentions two or more distinct role
             names — see :func:`concept_to_fol` for the general (FOL) translation.
+        ~unicode_logic_kit.dl.tableau.UnsupportedConceptError:
+            a class is called ``⊤``, ``⊥``, ``$true`` or ``$false`` (the proposition of
+            that name is a truth constant), or ``owl:Thing`` / ``owl:Nothing``.
     """
     roles = _roles_used(concept)
     if len(roles) > 1:

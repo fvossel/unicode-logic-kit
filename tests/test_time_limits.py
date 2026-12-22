@@ -171,15 +171,24 @@ def _excluded_middle(predicates):
     return out
 
 
-def _hard_alc_concept(n=14):
-    """⊓ (∃r.Ai ⊔ ∃r.Bi) ⊓ ⊓ (Ci ⊔ Di) ⊓ ∃s.E ⊓ ∀s.¬E: unsatisfiable by its last two
-    conjuncts, which the tableau meets only after it has split the disjunctions."""
-    from unicode_logic_kit.dl.concepts import And, Atomic, Exists, ForAll, Not, Or
+def _hard_alc_concept(holes=7):
+    """One more pigeon than ``holes``, every pigeon in some hole and no two in one:
+    unsatisfiable, and a search that splits disjunctions has no short way to see it (every
+    refutation by case splits is exponential in the number of holes). It needs 17 000 steps
+    for 4 holes. A contradiction between restrictions of one element would not do: the
+    tableau looks at those before it splits anything."""
+    from unicode_logic_kit.dl.concepts import And, Atomic, Not, Or
 
-    c = And(Exists("s", Atomic("E")), ForAll("s", Not(Atomic("E"))))
-    for i in range(n):
-        c = And(Or(Exists("r", Atomic(f"A{i}")), Exists("r", Atomic(f"B{i}"))), c)
-        c = And(Or(Atomic(f"C{i}"), Atomic(f"D{i}")), c)
+    c = None
+    for i in range(holes + 1):
+        somewhere = Atomic(f"P{i}H0")
+        for k in range(1, holes):
+            somewhere = Or(somewhere, Atomic(f"P{i}H{k}"))
+        c = somewhere if c is None else And(c, somewhere)
+    for k in range(holes):
+        for i in range(holes + 1):
+            for j in range(i + 1, holes + 1):
+                c = And(c, Or(Not(Atomic(f"P{i}H{k}")), Not(Atomic(f"P{j}H{k}"))))
     return c
 
 

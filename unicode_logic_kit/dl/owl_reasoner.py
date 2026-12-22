@@ -149,8 +149,8 @@ from .concepts import (
 from .tableau import (
     TBox, ABox, UnsupportedAxiomError, UnsupportedConceptError, _RBox,
     _abox_individual_names, _check_simple_role_box, _concept_individual_names,
-    _data_layer_kinds, _reject_abox_roles, _reject_concept_role,
-    _reject_concept_roles_deep, _tbox_class_expressions, _validate_data_box,
+    _data_layer_kinds, _reject_abox_roles, _reject_builtin_class, _reject_concept_role,
+    _reject_concept_names_deep, _tbox_class_expressions, _validate_data_box,
     _validate_role_box,
 )
 from .._deadline import SearchTimeout, current_deadline, remaining_ms, time_limited
@@ -337,9 +337,12 @@ def _translate_concept(concept: Concept, ctx: _Ctx):
     (:func:`~unicode_logic_kit.dl.tableau._reject_concept_role`), exactly as the
     in-house tableau and the FOL image refuse it: owlready2 would create an
     ORDINARY property of that name, and an oracle that answers about a
-    different restriction agrees with nothing for the right reason.
+    different restriction agrees with nothing for the right reason. So is a class
+    named ``owl:Thing`` or ``owl:Nothing``
+    (:func:`~unicode_logic_kit.dl.tableau._reject_builtin_class`).
     """
     _reject_concept_role(concept, where="dl.owl_reasoner")
+    _reject_builtin_class(concept, where="dl.owl_reasoner")
     if isinstance(concept, Top):
         return ctx.ow.Thing
     if isinstance(concept, Bottom):
@@ -595,7 +598,7 @@ def _guard_inputs(tbox: Optional[TBox], abox: Optional[ABox],
     an ABox assertion must not carry an OWL 2 built-in property name; the data
     layer is refused by name; the role box must satisfy OWL 2's simple-role
     restriction; and no class expression may use a built-in property name as a
-    role.
+    role or a built-in class name (``owl:Thing``, ``owl:Nothing``) as an ordinary class.
     """
     tbox = tbox if tbox is not None else TBox()
     _validate_role_box(tbox, where="dl.owl_reasoner")
@@ -604,12 +607,12 @@ def _guard_inputs(tbox: Optional[TBox], abox: Optional[ABox],
     _reject_data_layer(tbox, abox if abox is not None else ABox())
     _check_simple_role_box(tbox, _RBox.from_tbox(tbox))
     for concept in concepts:
-        _reject_concept_roles_deep(concept, where="dl.owl_reasoner")
+        _reject_concept_names_deep(concept, where="dl.owl_reasoner")
     for concept in _tbox_class_expressions(tbox):
-        _reject_concept_roles_deep(concept, where="dl.owl_reasoner")
+        _reject_concept_names_deep(concept, where="dl.owl_reasoner")
     if abox is not None:
         for _individual, concept in abox.concept_assertions:
-            _reject_concept_roles_deep(concept, where="dl.owl_reasoner")
+            _reject_concept_names_deep(concept, where="dl.owl_reasoner")
 
 
 def _kb_consistent(tbox: Optional[TBox], abox: ABox) -> bool:
@@ -702,8 +705,7 @@ def _hermit_consistent_by(ow, world, deadline: float) -> bool:
 # Public API — mirrors dl.tableau's, over the ALCHQ + I + O fragment.
 # --------------------------------------------------------------------------- #
 
-#: The name :func:`external_concept_satisfiable` gives its probe individual when
-#: no individual of the question already has it.
+#: The name :func:`_probe_individual` prefers.
 _PROBE_INDIVIDUAL = "_probe"
 
 
@@ -721,24 +723,36 @@ def _fresh_individual(base: str, taken: Set[str]) -> str:
     return name
 
 
+def _probe_individual(concept: Concept, tbox: Optional[TBox]) -> str:
+    """The individual "is ``concept`` satisfiable with respect to ``tbox``?" is asked
+    about: a name that no nominal and no value restriction of either mentions, the
+    filler of a data property's domain axiom included. A probe that shared the name of
+    such an individual would BE that individual, and the question would be asked about
+    it and not about some element. One function for the two external routes, HermiT
+    here and FaCT++ in :mod:`unicode_logic_kit.hets.owl_backend`.
+    """
+    expressions = [concept] + _tbox_class_expressions(tbox)
+    if tbox is not None:
+        expressions += [filler for _prop, filler in tbox.data_property_domains]
+    taken: Set[str] = set()
+    for expression in expressions:
+        taken |= _concept_individual_names(expression)
+    return _fresh_individual(_PROBE_INDIVIDUAL, taken)
+
+
 @time_limited(cooperative=True)
 def external_concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``concept`` is satisfiable with respect to ``tbox`` —
     the external-reasoner twin of :func:`unicode_logic_kit.dl.tableau.concept_satisfiable`,
     but over the FULL ALCHQ + I + O fragment (inverse roles, nominals). Reduced
     to :func:`_kb_consistent` via a single probe individual, exactly the way
-    the in-house tableau reduces it to one fresh branch node. The probe is
-    called by a name that no nominal or value restriction of ``concept`` or of
-    ``tbox`` mentions: a probe that shared the name of such an individual would
-    BE that individual, and the question would be asked about it and not about
-    some element.
+    the in-house tableau reduces it to one fresh branch node. The probe has a name
+    the question does not use (:func:`_probe_individual`).
     """
     _guard_inputs(tbox, ABox().assert_concept(_PROBE_INDIVIDUAL, concept))
     _require_available()
-    probe = _fresh_individual(_PROBE_INDIVIDUAL, _concept_individual_names(concept).union(
-        *(_concept_individual_names(expression)
-          for expression in _tbox_class_expressions(tbox))))
-    return _kb_consistent(tbox, ABox().assert_concept(probe, concept))
+    return _kb_consistent(
+        tbox, ABox().assert_concept(_probe_individual(concept, tbox), concept))
 
 
 @time_limited(cooperative=True)

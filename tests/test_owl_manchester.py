@@ -63,11 +63,11 @@ def test_top_and_bottom_render_as_owl_prefixed_names():
 # --------------------------------------------------------------------------- #
 
 @pytest.mark.parametrize("concept, rendered", [
-    # not not A: 'not' recurses into 'primary', which can itself be 'not
-    # primary' again -- no parens needed since Not's own precedence (3)
-    # never triggers Not's paren threshold (3 < 3 is false).
-    (dl.Not(dl.Not(A)), "not not A"),
-    (dl.Not(dl.Not(dl.Not(A))), "not not not A"),
+    # primary ::= ['not'] (restriction | atomic): the grammar has ONE 'not' in
+    # front of a restriction or an atom, and ¬A is neither, so the second
+    # negation is reached through atomic's '(' description ')'.
+    (dl.Not(dl.Not(A)), "not (not A)"),
+    (dl.Not(dl.Not(dl.Not(A))), "not (not (not A))"),
     # r some s only A: a restriction filler is itself 'primary', so nested
     # restrictions chain with no parens (mirrors ∃r.∀s.A in the glyph parser).
     (dl.Exists("r", dl.ForAll("s", A)), "r some s only A"),
