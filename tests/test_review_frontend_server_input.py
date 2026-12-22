@@ -217,3 +217,10 @@ def test_a_truth_table_refuses_an_equation(text):
 def test_a_truth_table_still_takes_any_other_atom():
     table = s.truth_table("P(alice) ∨ ¬P(alice)")
     assert table["is_tautology"] is True
+
+
+@pytest.mark.parametrize("goal", ["P(x)", "¬P(x)"])
+def test_a_goal_with_a_free_variable_has_no_probability(goal):
+    # P(ann) holds with 1/2, and "P(x)" names no element: neither 0 nor 1 is its probability
+    answer = s.probability_query(goal, [{"atom": "P(ann)", "prob": "1/2"}])
+    assert set(answer) == {"error"}

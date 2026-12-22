@@ -1093,7 +1093,12 @@ def qml_axioms(mode: str = "constant", frame: str = "K", systems=None,
     """Return the background axioms (sort typing, frame conditions, domain regime).
 
     The conjunction of these is the hypothesis under which a translated formula's
-    validity is checked. ``frame`` sets the ALETHIC system: a name of
+    validity is checked, together with one thing they do not hold: that the free world
+    of the image is a ``World`` and that its constants, functions and free variables are
+    ``Object`` s. That belongs to the one formula and its world, not to the background
+    theory, and :func:`qml_validity_formula` puts it in front of the image. Use that
+    function (or the ``qml`` → ``fol`` edge of :mod:`unicode_logic_kit.comorphism`) for a
+    validity question instead of joining these axioms to an image by hand. ``frame`` sets the ALETHIC system: a name of
     :data:`unicode_logic_kit.fol.frames.FRAMES` or a Scott–Lemmon spec like
     ``"G(1,1,1,1)"``; a system with a condition no first-order sentence expresses (GL,
     S4.1, Grz) raises
