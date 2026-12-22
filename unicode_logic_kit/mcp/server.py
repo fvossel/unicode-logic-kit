@@ -43,6 +43,7 @@ import functools
 from typing import List, Optional
 
 from .. import api
+from .._deadline import SearchTimeout
 from ..atp.protocol import (
     PROVED,
     BackendUnavailable,
@@ -426,7 +427,8 @@ def prove(conclusion: str, premises: Optional[List[str]] = None,
 @_answers_deep_input
 def find_countermodel(formula: str, premises: Optional[List[str]] = None,
                       logic: str = "auto",
-                      dialect: Optional[str] = None) -> dict:
+                      dialect: Optional[str] = None,
+                      timeout_ms: int = 10000) -> dict:
     """A countermodel to premises |= formula, with an English explanation."""
     node, err = _parse(formula, dialect, argument="formula")
     if err is not None:
@@ -438,7 +440,8 @@ def find_countermodel(formula: str, premises: Optional[List[str]] = None,
             return perr
         parsed_premises.append(pnode)
     try:
-        return api.countermodel(node, parsed_premises, logic=logic).to_dict()
+        return api.countermodel(node, parsed_premises, logic=logic,
+                                timeout=timeout_ms).to_dict()
     except (BackendUnavailable, ValueError) as exc:
         return _error(exc)
 
@@ -1321,7 +1324,8 @@ def probability_bounds(conclusion: str, constraints: List[dict],
                        max_atoms: int = 12,
                        dialect: Optional[str] = None,
                        strategy: str = "direct",
-                       max_columns: int = 500) -> dict:
+                       max_columns: int = 500,
+                       timeout_ms: int = 10000) -> dict:
     """Nilsson-style probabilistic entailment: tightest bounds on P(conclusion).
 
     Each constraint dict: ``{"formula": <text>}`` plus either
@@ -1381,8 +1385,9 @@ def probability_bounds(conclusion: str, constraints: List[dict],
             parsed.append(ProbConstraint(fnode, lo, hi, given))
         bounds = entailment_bounds(parsed, node, max_atoms=max_atoms,
                                    strategy=strategy,
-                                   max_columns=max_columns)
-    except (ValueError, TypeError) as exc:
+                                   max_columns=max_columns,
+                                   timeout=timeout_ms)
+    except (ValueError, TypeError, SearchTimeout) as exc:
         return _error(exc)
     return {"ok": True, **bounds.to_dict(),
             "lower_float": float(bounds.lower),
@@ -1394,7 +1399,8 @@ def probability_query(goal: str, facts: List[dict],
                       rules: Optional[List[str]] = None,
                       hard_facts: Optional[List[str]] = None,
                       max_choice_facts: int = 16,
-                      dialect: Optional[str] = None) -> dict:
+                      dialect: Optional[str] = None,
+                      timeout_ms: int = 10000) -> dict:
     """Exact ProbLog-style query under Sato's distribution semantics.
 
     ``facts``: ``{"atom": <ground atom text>, "prob": <"3/10" | 0.3 | …>}``
@@ -1436,8 +1442,9 @@ def probability_query(goal: str, facts: List[dict],
                 return herr
             hard_nodes.append(hnode)
         program = ProbProgram(prob_facts, rule_nodes, hard_nodes)
-        p = _prob_query(program, gnode, max_choice_facts=max_choice_facts)
-    except (ValueError, TypeError) as exc:
+        p = _prob_query(program, gnode, max_choice_facts=max_choice_facts,
+                        timeout=timeout_ms)
+    except (ValueError, TypeError, SearchTimeout) as exc:
         return _error(exc)
     return {"ok": True, "probability": str(p), "probability_float": float(p)}
 
@@ -1516,8 +1523,10 @@ def list_translations() -> dict:
 # a nominal in disguise); a documented, non-text exception — every refusal class the ``dl``
 # package raises on purpose (:func:`_dl_errors`: a qualified number
 # restriction on a non-simple role, an axiom KIND / concept / datatype the
-# tableau does not decide, a malformed role) or the tableau's step-budget
-# ``RuntimeError`` — is ``{"error": {"type": ..., "message": ...}}``. A
+# tableau does not decide, a malformed role), the tableau's step-budget
+# ``RuntimeError`` or the :class:`~unicode_logic_kit.SearchTimeout` of a search
+# that reached the tool's ``timeout_ms`` (milliseconds, default 10000, as for
+# ``prove``) — is ``{"error": {"type": ..., "message": ...}}``. A
 # :class:`Concept` has no ``to_dict()`` (see ``dl.concepts``), so results
 # carry it as ``*_unicode`` text (``Concept.to_unicode()``) rather than a
 # JSON AST, exactly like ``translate()``'s own ``alc`` branch above. A concept
@@ -1550,7 +1559,9 @@ def _dl_errors():
     fragment it does not decide (an axiom kind, a concept, a datatype), the
     refusal of a malformed role (:class:`~unicode_logic_kit.dl.RoleExpressionError`,
     which the role builders raise and which a query-time check of a role name
-    raises too) and the ``RuntimeError`` of an exhausted resource budget.
+    raises too), the ``RuntimeError`` of an exhausted resource budget and the
+    :class:`~unicode_logic_kit.SearchTimeout` of a search that reached the tool's
+    ``timeout_ms``.
 
     ONE place, shared by every ``dl_*`` reasoning tool: a refusal class the
     ``dl`` package gains is added HERE and is then reported by all of them.
@@ -1567,7 +1578,7 @@ def _dl_errors():
 
     return (dl.NonSimpleRoleError, dl.UnsupportedAxiomError,
             dl.UnsupportedConceptError, dl.UnsupportedDatatypeError,
-            dl.RoleExpressionError, RuntimeError)
+            dl.RoleExpressionError, RuntimeError, SearchTimeout)
 
 
 def _dl_datatype_names(rows) -> List[str]:
@@ -2027,7 +2038,8 @@ def _dl_abox_from_rows(concepts, roles, distinct, syntax, same, negative_roles,
 
 @_answers_deep_input
 def dl_concept_satisfiable(concept: str, tbox: Optional[List[dict]] = None,
-                           syntax: str = "alc") -> dict:
+                           syntax: str = "alc",
+                           timeout_ms: int = 10000) -> dict:
     """Is ``concept`` satisfiable with respect to ``tbox`` (the ALCHQ tableau)?
 
     ``concept``/``tbox`` text and ``syntax`` follow this section's own header
@@ -2047,7 +2059,7 @@ def dl_concept_satisfiable(concept: str, tbox: Optional[List[dict]] = None,
     if err is not None:
         return err
     try:
-        satisfiable = dl.concept_satisfiable(c, tb)
+        satisfiable = dl.concept_satisfiable(c, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "satisfiable": satisfiable, "concept_unicode": texts[0]}
@@ -2055,7 +2067,8 @@ def dl_concept_satisfiable(concept: str, tbox: Optional[List[dict]] = None,
 
 @_answers_deep_input
 def dl_subsumes(sub: str, sup: str, tbox: Optional[List[dict]] = None,
-                syntax: str = "alc") -> dict:
+                syntax: str = "alc",
+                timeout_ms: int = 10000) -> dict:
     """Does ``tbox`` entail ``sub ⊑ sup`` (every model puts ``sub`` in ``sup``)?
 
     Returns ``{"ok": True, "subsumes": bool, "sub_unicode": str, "sup_unicode": str}``.
@@ -2076,7 +2089,7 @@ def dl_subsumes(sub: str, sup: str, tbox: Optional[List[dict]] = None,
     if err is not None:
         return err
     try:
-        holds = dl.subsumes(sub_c, sup_c, tb)
+        holds = dl.subsumes(sub_c, sup_c, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "subsumes": holds,
@@ -2085,7 +2098,8 @@ def dl_subsumes(sub: str, sup: str, tbox: Optional[List[dict]] = None,
 
 @_answers_deep_input
 def dl_equivalent(c: str, d: str, tbox: Optional[List[dict]] = None,
-                  syntax: str = "alc") -> dict:
+                  syntax: str = "alc",
+                  timeout_ms: int = 10000) -> dict:
     """Does ``tbox`` entail ``c ≡ d`` (mutual subsumption)?
 
     Returns ``{"ok": True, "equivalent": bool, "c_unicode": str, "d_unicode": str}``.
@@ -2106,7 +2120,7 @@ def dl_equivalent(c: str, d: str, tbox: Optional[List[dict]] = None,
     if err is not None:
         return err
     try:
-        holds = dl.equivalent(c_concept, d_concept, tb)
+        holds = dl.equivalent(c_concept, d_concept, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "equivalent": holds,
@@ -2122,7 +2136,8 @@ def dl_abox_consistent(concepts: List[List[str]],
                        same: Optional[List[List[str]]] = None,
                        negative_roles: Optional[List[List[str]]] = None,
                        data: Optional[List[List[str]]] = None,
-                       negative_data: Optional[List[List[str]]] = None) -> dict:
+                       negative_data: Optional[List[List[str]]] = None,
+                       timeout_ms: int = 10000) -> dict:
     """Is the knowledge base ``(tbox, abox)`` consistent (does it have a model)?
 
     ``concepts``/``roles``/``distinct``/``same``/``negative_roles``/``data``/
@@ -2148,7 +2163,7 @@ def dl_abox_consistent(concepts: List[List[str]],
     if err is not None:
         return err
     try:
-        consistent = dl.abox_consistent(abox, tb)
+        consistent = dl.abox_consistent(abox, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "consistent": consistent}
@@ -2164,7 +2179,8 @@ def dl_instance_check(individual: str, concept: str,
                       same: Optional[List[List[str]]] = None,
                       negative_roles: Optional[List[List[str]]] = None,
                       data: Optional[List[List[str]]] = None,
-                      negative_data: Optional[List[List[str]]] = None) -> dict:
+                      negative_data: Optional[List[List[str]]] = None,
+                      timeout_ms: int = 10000) -> dict:
     """Does the knowledge base entail ``individual : concept``?
 
     Open-world (:func:`~unicode_logic_kit.dl.instance_check`'s own contract):
@@ -2193,7 +2209,7 @@ def dl_instance_check(individual: str, concept: str,
     if err is not None:
         return err
     try:
-        entailed = dl.instance_check(abox, individual, query, tb)
+        entailed = dl.instance_check(abox, individual, query, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "entailed": entailed, "individual": individual,
@@ -2209,7 +2225,8 @@ def dl_instance_retrieval(concept: str, concepts: List[List[str]],
                           same: Optional[List[List[str]]] = None,
                           negative_roles: Optional[List[List[str]]] = None,
                           data: Optional[List[List[str]]] = None,
-                          negative_data: Optional[List[List[str]]] = None) -> dict:
+                          negative_data: Optional[List[List[str]]] = None,
+                          timeout_ms: int = 10000) -> dict:
     """Every ABox individual the knowledge base entails is a ``concept``.
 
     Sweeps :func:`~unicode_logic_kit.dl.instance_check` over every individual
@@ -2237,7 +2254,7 @@ def dl_instance_retrieval(concept: str, concepts: List[List[str]],
     if err is not None:
         return err
     try:
-        individuals = dl.instance_retrieval(abox, query, tb)
+        individuals = dl.instance_retrieval(abox, query, tb, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True, "individuals": sorted(individuals),
@@ -2247,7 +2264,8 @@ def dl_instance_retrieval(concept: str, concepts: List[List[str]],
 @_answers_deep_input
 def dl_classify(tbox: Optional[List[dict]] = None,
                 concepts: Optional[List[str]] = None,
-                syntax: str = "alc") -> dict:
+                syntax: str = "alc",
+                timeout_ms: int = 10000) -> dict:
     """Classify every named concept of ``tbox`` into a subsumption hierarchy.
 
     ``tbox`` follows :func:`_build_dl_tbox` (``None``/``[]`` classifies the
@@ -2282,7 +2300,7 @@ def dl_classify(tbox: Optional[List[dict]] = None,
             return err
         extra.append(concept)
     try:
-        result = dl.classify(tb, extra or None)
+        result = dl.classify(tb, extra or None, timeout=timeout_ms)
     except _dl_errors() as exc:
         return _error(exc)
     return {"ok": True,

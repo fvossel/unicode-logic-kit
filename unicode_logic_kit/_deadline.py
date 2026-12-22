@@ -2,12 +2,18 @@
 
 Every in-house search (the classical and the labelled tableaux, resolution, the finite model
 finder, the Kripke enumerator, the LTL tableau) takes its limit in milliseconds and turns it into
-one instant on the ``time.perf_counter()`` clock when the call starts. This module holds the two
+one instant on the ``time.perf_counter()`` clock when the call starts. This module holds the
 things they share.
 
 * :class:`DeadlineReached` is what a search raises from deep inside its own loops to unwind to its
   entry point, which answers "no answer within the limit". It is raised by the search itself, at
   a place the search chose.
+
+* :func:`time_limited` gives a search that has no limit of its own a keyword-only ``timeout``
+  (milliseconds). Its answer is a ``bool``, a model or ``None``, a list: no value of it means
+  "not decided", so a search cut off at its limit raises :class:`SearchTimeout` instead of
+  returning a value it never reached. Every public search of the kit has a time limit, either
+  its own or this one; ``tests/test_time_limits.py`` holds the kit to that.
 
 * :func:`run_until` runs a function that has no loop of its own to put a check in: it is the
   normal-form conversion that precedes a resolution search, or a routine of another module that
@@ -46,9 +52,13 @@ inside a ``__del__`` or a weak-reference callback, so a function that happens to
 very instant the exception lands is not cut off (the call then ends late, with its own answer).
 """
 
+import functools
+import inspect
+import math
 import threading
 import time
-from typing import Any, Callable, Optional, Tuple, Type, TypeVar
+from contextvars import ContextVar
+from typing import Any, Callable, List, Optional, Tuple, Type, TypeVar
 
 try:
     import ctypes
@@ -57,13 +67,24 @@ except Exception:                       # an interpreter without ctypes, or with
     ctypes = None                       # type: ignore[assignment]
     _SET_ASYNC_EXC = None
 
-__all__ = ["DeadlineReached", "instant", "passed", "remaining_ms", "run_until"]
+__all__ = ["DeadlineReached", "SearchTimeout", "instant", "passed", "remaining_ms", "run_until",
+           "time_limited", "current_deadline", "check_deadline", "TIME_LIMITED"]
 
 T = TypeVar("T")
 
 
 class DeadlineReached(Exception):
     """A search ran past its deadline (raised by the search, caught at its entry point)."""
+
+
+class SearchTimeout(TimeoutError):
+    """A search reached its ``timeout`` before it had an answer (see :func:`time_limited`).
+
+    Raised by a search whose answer has no "not decided" value: a ``bool``, a model or
+    ``None``, a list of models. Returning ``False`` or ``None`` at the limit would be an
+    answer the search never reached, so the call ends with this exception instead. A
+    ``TimeoutError``, so a caller that already handles one handles this too.
+    """
 
 
 def instant(timeout_ms: Optional[float]) -> Optional[float]:
@@ -217,3 +238,111 @@ def run_until(deadline: Optional[float], function: Callable[[], T]) -> Tuple[boo
         cutoff.disarm()                                 # again: finishes a clean-up that was cut short
         timer.cancel()
     return finished, (value if finished else None)
+
+
+#: Every search :func:`time_limited` has wrapped, in the order they were wrapped.
+TIME_LIMITED: List[Callable[..., Any]] = []
+
+_TIME_LIMIT_NOTE = (
+    "**Time limit.** ``timeout`` (milliseconds, keyword only; ``None``, the default, sets no "
+    "limit) ends the search when it is reached, by raising "
+    ":class:`~unicode_logic_kit.SearchTimeout`: no value this function returns means "
+    "\"not decided\", so none is returned for a search that did not finish.")
+
+
+def _check_timeout(caller: str, timeout: Any) -> float:
+    """``timeout`` as a number of milliseconds, or ``ValueError`` naming ``caller``."""
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or math.isnan(timeout) or timeout <= 0):
+        raise ValueError(f"{caller}: timeout must be a positive number of milliseconds "
+                         f"(or None for no limit), got {timeout!r}")
+    return float(timeout)
+
+
+def _with_note(doc: Optional[str]) -> str:
+    """``doc`` with :data:`_TIME_LIMIT_NOTE` appended at the indentation of its body."""
+    if not doc:
+        return _TIME_LIMIT_NOTE
+    body = doc.expandtabs().splitlines()[1:]
+    indents = [len(line) - len(line.lstrip()) for line in body if line.strip()]
+    indent = " " * (min(indents) if indents else 0)
+    return doc.rstrip() + "\n\n" + indent + _TIME_LIMIT_NOTE + "\n"
+
+
+#: The deadline of the innermost :func:`time_limited` call running in this context, or None.
+_CURRENT_DEADLINE: "ContextVar[Optional[float]]" = ContextVar("ufk_search_deadline", default=None)
+
+
+def current_deadline() -> Optional[float]:
+    """The instant the time-limited search running now must end by, or ``None`` for no limit.
+
+    Set by :func:`time_limited` for the length of a call, and inherited by every call made
+    inside it, so a step that waits outside Python (a solver's own search, a subprocess)
+    can bound that wait itself: :func:`run_until` cannot end a call into C before it returns.
+    """
+    return _CURRENT_DEADLINE.get()
+
+
+def check_deadline(caller: str) -> None:
+    """Raise :class:`SearchTimeout` when the deadline of the running search has passed."""
+    deadline = _CURRENT_DEADLINE.get()
+    if passed(deadline):
+        raise SearchTimeout(f"{caller}: no answer within the time limit")
+
+
+def time_limited(function: Optional[Callable[..., T]] = None, *,
+                 cooperative: bool = False) -> Any:
+    """Give the search ``function`` a keyword-only ``timeout`` in milliseconds.
+
+    ``timeout=None`` (the default) calls ``function`` as it is, under the limit of an
+    enclosing time-limited call if there is one. A number runs it with that limit (or the
+    enclosing one, if that ends earlier): a call that finishes in time returns what it
+    returns, and one that does not raises :class:`SearchTimeout`. An exception ``function``
+    raises on its own propagates unchanged. The limit counts from the call, so the whole
+    search, its preparation included, shares one budget.
+
+    By default the limit is enforced by :func:`run_until`, which ends Python code at the next
+    bytecode; a call into C code (a long ``itertools`` step) ends when it returns.
+    ``cooperative=True`` is for a function whose time goes into waits outside Python (a
+    solver's search, a subprocess): it is not interrupted, and enforces the limit itself,
+    reading :func:`current_deadline` at every such wait and raising :class:`SearchTimeout`.
+    The limit is visible to :func:`current_deadline` in both modes, to every call inside.
+
+    ``function`` must be safe to abandon half-way (see the module docstring) and must not
+    take a ``timeout`` of its own. The wrapped function's signature and docstring show the
+    new keyword, and it is listed in :data:`TIME_LIMITED`.
+    """
+    if function is None:
+        return lambda f: time_limited(f, cooperative=cooperative)
+    signature = inspect.signature(function)
+    if "timeout" in signature.parameters:
+        raise TypeError(f"time_limited: {function.__qualname__} already takes a timeout")
+    parameters = list(signature.parameters.values())
+    at = next((i for i, p in enumerate(parameters) if p.kind is inspect.Parameter.VAR_KEYWORD),
+              len(parameters))
+    parameters.insert(at, inspect.Parameter("timeout", inspect.Parameter.KEYWORD_ONLY,
+                                            default=None, annotation=Optional[int]))
+
+    @functools.wraps(function)
+    def limited(*args: Any, timeout: Optional[float] = None, **kwargs: Any) -> T:
+        if timeout is None:
+            return function(*args, **kwargs)
+        mine = instant(_check_timeout(function.__qualname__, timeout))
+        outer = _CURRENT_DEADLINE.get()
+        deadline = mine if outer is None else min(outer, mine)
+        token = _CURRENT_DEADLINE.set(deadline)
+        try:
+            if cooperative:
+                return function(*args, **kwargs)
+            finished, value = run_until(deadline, lambda: function(*args, **kwargs))
+        finally:
+            _CURRENT_DEADLINE.reset(token)
+        if not finished:
+            raise SearchTimeout(f"{function.__qualname__}: no answer within the "
+                                f"{timeout} ms limit")
+        return value  # type: ignore[return-value]
+
+    limited.__signature__ = signature.replace(parameters=parameters)  # type: ignore[attr-defined]
+    limited.__doc__ = _with_note(function.__doc__)
+    TIME_LIMITED.append(limited)
+    return limited

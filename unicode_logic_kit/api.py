@@ -683,7 +683,7 @@ def equivalent(prediction: Node, reference: Node, **options) -> EquivalenceResul
 #: ABSENT from this table — `logic=` must be given explicitly for those two.
 def _detect_logic(formula: Node, premises: Sequence[Node]) -> str:
     from .atp.modal_tableau import has_modal
-    from .fol.nodes import Nominal, At, Product, Under, Over
+    from .fol.nodes import Nominal, At, Product, Under, Over, Would, Might
     from .fol._linear_nodes import (
         Tensor, With, OPlus, LinearImplies, OfCourse, One, Top, Zero,
     )
@@ -696,6 +696,10 @@ def _detect_logic(formula: Node, premises: Sequence[Node]) -> str:
 
     if _contains(Nominal, At):
         return "hybrid"
+    if _contains(Would, Might):
+        # one reading in the kit (Lewis spheres), and no member of the modal chain
+        # reads it: every one refuses the counterfactual by name
+        return "conditional"
     if _contains(Product, Under, Over):
         return "lambek"
     if _contains(Tensor, With, OPlus, LinearImplies, OfCourse, One, Top, Zero):

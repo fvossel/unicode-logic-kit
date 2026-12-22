@@ -150,6 +150,7 @@ from .tarski import (
 from ..fol._fol_nodes import numeral_key
 from ..fol._numeral_symbols import _is_counting_comparison
 from ..fol._tptp_symbols import is_tptp_boolean_atom as _is_tptp_boolean_atom
+from .._deadline import time_limited
 
 
 #: Node types that bind a logical variable over a ``formula`` scope — the quantifiers,
@@ -937,6 +938,7 @@ def search_countermodel(premises, conclusion: Node, max_size: int = 4,
                              symmetry_breaking, subsorts, deadline)
 
 
+@time_limited
 def is_satisfiable_finite(formula: Node, max_size: int = 4,
                           max_candidates: int = MAX_CANDIDATES,
                           symmetry_breaking: bool = True,
@@ -946,6 +948,7 @@ def is_satisfiable_finite(formula: Node, max_size: int = 4,
                       symmetry_breaking, subsorts) is not None
 
 
+@time_limited
 def is_valid_finite(formula: Node, max_size: int = 4,
                     max_candidates: int = MAX_CANDIDATES,
                     symmetry_breaking: bool = True,

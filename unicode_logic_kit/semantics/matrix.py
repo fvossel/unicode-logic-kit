@@ -41,6 +41,7 @@ from ..fol._truth_constants import truth_value as _truth_value
 from . import manyvalued as _manyvalued
 from .manyvalued import (_atom_keys, _instantiate, _ground, _parameter_instances,
                          _reject_if_unsupported, MAX_MODELS)
+from .._deadline import time_limited
 
 Value = Hashable
 
@@ -222,6 +223,7 @@ def _prepare(formulas: Sequence[Node], matrix: TruthMatrix,
     return keys, grounded
 
 
+@time_limited
 def matrix_is_valid(formula: Node, matrix: TruthMatrix,
                     domain: Optional[Sequence[str]] = None) -> bool:
     """True iff ``formula`` is designated under *every* assignment over ``matrix``.
@@ -245,6 +247,7 @@ def matrix_is_valid(formula: Node, matrix: TruthMatrix,
     return True
 
 
+@time_limited
 def matrix_is_satisfiable(formula: Node, matrix: TruthMatrix,
                           domain: Optional[Sequence[str]] = None) -> bool:
     """True iff ``formula`` is designated under *some* assignment over ``matrix``.
@@ -264,6 +267,7 @@ def matrix_is_satisfiable(formula: Node, matrix: TruthMatrix,
     return False
 
 
+@time_limited
 def matrix_entails(premises: Sequence[Node], conclusion: Node, matrix: TruthMatrix,
                    domain: Optional[Sequence[str]] = None) -> bool:
     """True iff every assignment designating all ``premises`` designates ``conclusion``.

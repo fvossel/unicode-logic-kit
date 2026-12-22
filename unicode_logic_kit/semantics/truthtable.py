@@ -36,6 +36,7 @@ from ..fol._atom_keys import AtomKeys, atom_key
 from ..fol._so_nodes import SecondOrderQuantifier
 from ..fol._truth_constants import truth_value as _truth_value
 from .manyvalued import _kleene_value, DESIGNATED
+from .._deadline import time_limited
 
 
 # Value sets and designated sets per logic (classical added to the K3/LP table).
@@ -186,6 +187,7 @@ def truth_table(formula: Node, logic: str = "classical") -> TruthTable:
     return TruthTable(formula, tuple(atoms), tuple(rows), logic)
 
 
+@time_limited
 def is_tautology(formula: Node, logic: str = "classical") -> bool:
     """True iff ``formula`` is designated under every assignment (a logical truth)."""
     return truth_table(formula, logic).is_tautology
@@ -196,6 +198,7 @@ def is_contradiction(formula: Node, logic: str = "classical") -> bool:
     return truth_table(formula, logic).is_contradiction
 
 
+@time_limited
 def is_satisfiable_tt(formula: Node, logic: str = "classical") -> bool:
     """True iff ``formula`` is designated under some assignment."""
     return truth_table(formula, logic).is_satisfiable

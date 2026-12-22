@@ -48,6 +48,7 @@ from .tarski import Structure, models, _refuse_cardinality_as_individual
 from .modelfinder import (
     _Signature, _interpretations, _candidate_count, MAX_CANDIDATES,
 )
+from .._deadline import time_limited
 
 #: A circumscribed-predicate spec: either a bare name (arity inferred from the
 #: premises) or an explicit ``(name, arity)`` pair (needed when the predicate is
@@ -82,6 +83,7 @@ def _strictly_below(prof_a: dict, prof_b: dict) -> bool:
     return any(prof_a[k] < prof_b[k] for k in prof_a)
 
 
+@time_limited
 def minimal_models(premises, circumscribed: Optional[set] = None,
                    max_size: int = 4,
                    max_candidates: int = MAX_CANDIDATES,
@@ -139,6 +141,7 @@ def minimal_models(premises, circumscribed: Optional[set] = None,
     return result
 
 
+@time_limited
 def minimal_entails(premises, conclusion: Node, circumscribed: Optional[set] = None,
                     max_size: int = 4, max_candidates: int = MAX_CANDIDATES) -> bool:
     """Return whether ``premises`` circumscriptively entail ``conclusion`` (bounded).

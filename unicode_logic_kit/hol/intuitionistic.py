@@ -74,6 +74,8 @@ Public API: :func:`gmt_translate`, :func:`to_thf_intuitionistic`,
 :func:`gmt_validity_matches_int_valid`.
 """
 
+from typing import Dict
+
 from unicode_logic_kit.fol.nodes import (
     Node, Atom, Not, And, Or, Xor, Implies, Iff,
     Box, Quantifier, SortedQuantifier,
@@ -81,6 +83,8 @@ from unicode_logic_kit.fol.nodes import (
 from unicode_logic_kit.fol._so_nodes import SecondOrderQuantifier
 from unicode_logic_kit.fol.qml import to_thf_modal
 from unicode_logic_kit.fol._truth_constants import truth_value
+from unicode_logic_kit.fol._symbol_names import dedupe
+from unicode_logic_kit.hol._isabelle_words import ISABELLE_WORDS
 from unicode_logic_kit.semantics._modal_reject import reject_equality
 
 
@@ -223,25 +227,42 @@ _ISA_RESERVED = frozenset({
 
 
 def _isa_atom_name(name: str) -> str:
-    """A safe, *distinct* Isabelle constant name for an atom predicate.
+    """A safe Isabelle constant stem for an atom predicate (:func:`_isa_atom_names` makes it unique).
 
-    Distinct source atoms must map to distinct legal identifiers. Reserved/symbolic
-    atoms (⊥, ⊤, =, ≠) are aliased to dedicated lowercase ids; everything else is
+    Reserved/symbolic atoms (⊥, ⊤, =, ≠) are aliased to dedicated lowercase ids; everything else is
     sanitised char-by-char (alnum/underscore), a ``p_`` prefix is prepended when the
     result is empty, is the bare reserved ``_`` token, or starts with ``_`` (all of
     which are illegal or reserved as a bare Isabelle constant name), and a name that
     would collide with a structural identifier of the theory (the relation ``r``, an
     axiom variable ``w``/``v``/``u``, the world type ``i``, a lifted operator) is
-    de-collided with the ``p_`` prefix (``r`` → ``p_r``).
+    de-collided with the ``p_`` prefix (``r`` → ``p_r``), and so is a word of Isabelle's
+    syntax (:data:`ISABELLE_WORDS`: ``open`` → ``p_open``), which is no name at all. The
+    stem alone is not injective (the atom ``r`` and an atom ``p_r`` share one):
+    :func:`_isa_atom_names` names the atoms of one theory together.
     """
     if name in _ISA_ATOM_ALIASES:
         return _ISA_ATOM_ALIASES[name]
     safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in name)
     if not safe or safe[0] == "_" or not safe[0].isalpha():
         safe = "p_" + safe
-    if safe in _ISA_RESERVED:
+    if safe in _ISA_RESERVED or safe in ISABELLE_WORDS:
         safe = "p_" + safe          # p_r / p_w / … (a trailing '_' is a bad Isabelle id)
     return safe
+
+
+def _isa_atom_names(atoms) -> Dict[str, str]:
+    """The constant of each atom of one theory: distinct atoms get distinct constants.
+
+    Each atom takes its stem (:func:`_isa_atom_name`) or, when an atom named before took
+    it, the next numbered variant (``p_r_2``); no constant is a structural identifier of
+    the theory or a word of Isabelle's syntax.
+    """
+    used = set(_ISA_RESERVED) | ISABELLE_WORDS | set(_ISA_ATOM_ALIASES.values())
+    names = {a: _ISA_ATOM_ALIASES[a] for a in atoms if a in _ISA_ATOM_ALIASES}
+    for a in atoms:
+        if a not in names:
+            names[a] = dedupe(_isa_atom_name(a), used)
+    return names
 
 
 def _isa_atoms(formula: Node):
@@ -255,22 +276,25 @@ def _isa_atoms(formula: Node):
     return out
 
 
-def _isa_render(node: Node) -> str:
-    """Render a GMT-translated S4 modal Node in Isabelle bold-operator syntax."""
+def _isa_render(node: Node, names: Dict[str, str]) -> str:
+    """Render a GMT-translated S4 modal Node in Isabelle bold-operator syntax.
+
+    ``names`` maps each atom to its constant (:func:`_isa_atom_names`).
+    """
     if isinstance(node, Atom):
         if truth_value(node) is not None:
             return "(\\<lambda>_. True)" if truth_value(node) else "(\\<lambda>_. False)"
-        return _isa_atom_name(node.predicate)
+        return names[node.predicate]
     if isinstance(node, Not):
-        return f"({_ISA_NOT}{_isa_render(node.formula)})"
+        return f"({_ISA_NOT}{_isa_render(node.formula, names)})"
     if isinstance(node, And):
-        return f"({_isa_render(node.left)} {_ISA_AND} {_isa_render(node.right)})"
+        return f"({_isa_render(node.left, names)} {_ISA_AND} {_isa_render(node.right, names)})"
     if isinstance(node, Or):
-        return f"({_isa_render(node.left)} {_ISA_OR} {_isa_render(node.right)})"
+        return f"({_isa_render(node.left, names)} {_ISA_OR} {_isa_render(node.right, names)})"
     if isinstance(node, Implies):
-        return f"({_isa_render(node.left)} {_ISA_IMP} {_isa_render(node.right)})"
+        return f"({_isa_render(node.left, names)} {_ISA_IMP} {_isa_render(node.right, names)})"
     if isinstance(node, Box):
-        return f"({_ISA_BOX}{_isa_render(node.formula)})"
+        return f"({_ISA_BOX}{_isa_render(node.formula, names)})"
     # GMT output only ever contains Atom/Not/And/Or/Implies/Box.
     raise NotImplementedError(
         f"to_isabelle_intuitionistic: unexpected node {type(node).__name__} "
@@ -314,6 +338,7 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> s
     # propositional S4 fragment, so the emitted proof is sound by construction.
     valid = gmt_is_s4_valid(formula)
     atoms = _isa_atoms(s4)
+    names = _isa_atom_names(atoms)
     R = "\\<Rightarrow>"
     lines = [
         f"theory {theory_name}",
@@ -350,9 +375,9 @@ def to_isabelle_intuitionistic(formula: Node, theory_name: str = "IPL_GMT") -> s
         "",
     ]
     for a in atoms:
-        lines.append(f"consts {_isa_atom_name(a)} :: \"\\<sigma>\"")
+        lines.append(f"consts {names[a]} :: \"\\<sigma>\"")
     lines.append("")
-    lines.append("lemma gmt_goal: \"\\<lfloor> " + _isa_render(s4) + " \\<rfloor>\"")
+    lines.append("lemma gmt_goal: \"\\<lfloor> " + _isa_render(s4, names) + " \\<rfloor>\"")
     if valid:
         # A real, Isabelle-checked proof. The S4 frame facts must be brought into
         # scope (a bare `axiomatization` fact is not in the default claset), then a

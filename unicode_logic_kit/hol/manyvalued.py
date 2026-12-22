@@ -74,6 +74,7 @@ from ..fol.nodes import (
 from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
+from ._isabelle_words import ISABELLE_WORDS
 from ..semantics.matrix import (
     TruthMatrix, Value, matrix_value, matrix_is_valid, matrix_entails,
     K3_MATRIX, LP_MATRIX,
@@ -287,7 +288,9 @@ def _resolve_value_names(matrix: TruthMatrix,
                 f"value_names key {v!r} is not one of matrix {matrix.name!r}'s "
                 f"values {matrix.values!r}.")
     resolved: Dict[Value, str] = {}
-    used = set()
+    # A default name is never a word of Isabelle's syntax (a value ``hen`` would be
+    # ``then``), which is no name in the Isabelle text; THF reads the same names.
+    used = set(ISABELLE_WORDS)
     for v, nm in provided.items():
         resolved[v] = nm
         used.add(nm)

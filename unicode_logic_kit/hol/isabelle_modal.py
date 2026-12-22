@@ -164,6 +164,7 @@ from unicode_logic_kit.fol._msfl_nodes import (
 )
 from unicode_logic_kit.fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from unicode_logic_kit.fol._symbol_names import SymbolNames, dedupe
+from unicode_logic_kit.hol._isabelle_words import ISABELLE_WORDS
 from unicode_logic_kit.fol._truth_constants import truth_value
 # Down (the ↓ binder, N1) is not yet re-exported through fol.nodes / fol's
 # public __init__ / the top-level unicode_logic_kit package (that three-file
@@ -370,8 +371,11 @@ class _IsaNames(SymbolNames):
     def __init__(self, formula: Node, reserved=frozenset()):
         # ``reserved`` holds the free variables of the axioms of this theory
         # (:func:`_axiom_variable_names`): a symbol of the user never has one of those
-        # spellings, it gets a numbered variant instead.
-        super().__init__(formula, _safe_name, _PRED_ALIAS, reserved=reserved)
+        # spellings, it gets a numbered variant instead. Nor does it have the spelling of a
+        # word of Isabelle's syntax (:data:`ISABELLE_WORDS`: ``open``, ``o``, ``ML_file``),
+        # which is no name at all in the theory.
+        super().__init__(formula, _safe_name, _PRED_ALIAS,
+                         reserved=frozenset(reserved) | ISABELLE_WORDS)
         # Identity is rigid HOL ``=`` (see _atom), not a predicate: it gets no
         # ``consts`` line and no entry here. (SymbolNames collected it with every other
         # atom, and let it claim ``feq`` / ``fneq`` -- which only matters to a user
@@ -397,8 +401,8 @@ class _IsaNames(SymbolNames):
         self._var_map: Dict[str, str] = {}
         # A binder shadows every constant of its own name inside its scope, so a bound
         # variable never has the spelling of a constant, predicate, function or nominal
-        # constant of the theory, nor of a lifted operator.
-        self._var_used: set = taken | _OPERATOR_NAMES
+        # constant of the theory, nor of a lifted operator, nor of a word of the syntax.
+        self._var_used: set = taken | _OPERATOR_NAMES | ISABELLE_WORDS
 
     def nominal(self, name: str) -> str:
         """The world constant naming nominal ``name``."""

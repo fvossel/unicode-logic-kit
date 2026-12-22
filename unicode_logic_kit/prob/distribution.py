@@ -116,6 +116,7 @@ from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value
 from ._bdd import BDDManager, weighted_model_count, FALSE as _BDD_FALSE, TRUE as _BDD_TRUE
+from .._deadline import time_limited
 
 __all__ = ["ProbFact", "ProbProgram", "query"]
 
@@ -581,6 +582,7 @@ def _least_model_bdd(always_true: Set[str], relevant: Sequence["ProbFact"],
 # Public query
 # ---------------------------------------------------------------------------
 
+@time_limited
 def query(program: ProbProgram, goal: Node, *, max_choice_facts: int = 16,
          prune: bool = True, method: Literal["enumerate", "compile"] = "enumerate",
          max_bdd_nodes: int = 100_000) -> Fraction:

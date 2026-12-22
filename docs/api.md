@@ -633,6 +633,7 @@ entry point can reach it.
    Verdict
    ProverBackend
    BackendUnavailable
+   SearchTimeout
    register_backend
    get_backend
    available_backends

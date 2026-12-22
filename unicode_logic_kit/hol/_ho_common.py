@@ -20,6 +20,7 @@ from ..fol._msfl_nodes import (
     _SORTED_NODE_TYPES, nonempty_sort_axioms, sort_membership_axioms,
 )
 from ..fol._symbol_names import dedupe
+from ._isabelle_words import ISABELLE_WORDS
 from ..fol._truth_constants import truth_value
 from ..fol.qml import _thf_name
 
@@ -307,8 +308,10 @@ class ThfNames:
 _ISABELLE_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_']*\Z")
 
 #: The constants of HOL that the text of an exporter names itself (``True`` and ``False`` for
-#: ``$true`` / ``$false``): a symbol of the formula never takes one of these names.
-ISABELLE_BUILT_IN = frozenset({"True", "False"})
+#: ``$true`` / ``$false``), and the words of Isabelle's syntax, which are no names at all
+#: (:data:`~unicode_logic_kit.hol._isabelle_words.ISABELLE_WORDS`: ``open``, ``o``,
+#: ``ML_file``): a symbol of the formula never takes one of these names.
+ISABELLE_BUILT_IN = frozenset({"True", "False"}) | ISABELLE_WORDS
 
 
 def is_isabelle_identifier(name: str) -> bool:

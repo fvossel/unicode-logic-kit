@@ -105,6 +105,7 @@ from typing import Dict, List, Optional, Tuple
 from ..fol._fol_nodes import constant_name_to_ascii
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
+from ._isabelle_words import ISABELLE_WORDS
 from ..fol._truth_constants import truth_value
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function,
@@ -385,11 +386,12 @@ class _SymbolResolver:
     and ``D``/``E!``'s own ``denotes``/``existsBang`` stems) are assigned FIRST,
     so they claim their natural stem and a colliding user symbol (e.g. a
     predicate literally named ``D``) is de-collided away from them instead of
-    the other way round.
+    the other way round. ``reserved`` are spellings no symbol takes (the words of
+    Isabelle's syntax, for the Isabelle export).
     """
 
-    def __init__(self, formula: Node):
-        self._used = set()
+    def __init__(self, formula: Node, reserved=frozenset()):
+        self._used = set(reserved)
         self._map: Dict[Tuple[str, str, int], str] = {}
         preds, funcs, consts = _signature(formula)
         for name, arity in sorted(preds):
@@ -696,7 +698,7 @@ def to_isabelle_free(formula: Node, *, policy: str = "negative",
     [formula], _ = numerals_as_constants([formula], where="to_isabelle_free",
                                          spell=prefixed_numeral_name)
     guarded = _guard(_close(formula), policy)
-    syms = _SymbolResolver(guarded)
+    syms = _SymbolResolver(guarded, reserved=ISABELLE_WORDS)
     vars_ = _VarResolver(_sanitize, used=syms._used)
     d_name = syms.name(_CAT_PRED, _DENOTES_PRED, 1)
     e_name = syms.name(_CAT_PRED, _EXISTS_PRED, 1)

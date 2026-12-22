@@ -89,6 +89,7 @@ from ..fol._numeral_symbols import numeral_name, numerals_as_constants, prefixed
 from ..fol._symbol_names import dedupe as _dedupe  # shared de-collision helper
 from ..fol._truth_constants import truth_value
 from ._ho_common import FREE_VARIABLE, CONSTANT, constant_name, functor_stem
+from ._isabelle_words import ISABELLE_WORDS
 from ._isabelle_binders import (
     PREDICATE, VARIABLE, binder_tokens, collect_binders, declared_names,
 )
@@ -165,9 +166,11 @@ class _FreeNames:
     variable claims the shared name first (``x``), the constant gets the next one (``x_2``).
     """
 
-    def __init__(self, formula: Node):
+    def __init__(self, formula: Node, reserved=frozenset()):
+        # ``reserved``: spellings no symbol takes (the words of Isabelle's syntax, for the
+        # Isabelle text: a constant ``open`` or ``o`` is no name there)
         pred_arity, const_names, func_arity, free_vars = _signature(formula)
-        used = set()
+        used = set(reserved)
         self.pred: Dict[str, str] = {}
         self.ind: Dict[str, str] = {}
         self.var: Dict[str, str] = {}
@@ -677,7 +680,7 @@ def to_isabelle_so(formula: Node, name: str = "SO_Goal") -> str:
     also conventionally the ``.thy`` file's base name).
     """
     formula = _numerals_as_constants(formula, "to_isabelle_so")
-    free = _FreeNames(formula)
+    free = _FreeNames(formula, reserved=ISABELLE_WORDS)
     declarations = _isa_signature(formula, free)
     # a binder shadows a constant of its own spelling inside its scope: it is printed under a
     # name that no declared symbol has

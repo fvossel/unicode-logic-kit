@@ -40,6 +40,7 @@ from .fitch import (
     Proof, Subproof, Line, premise, assume, line, flag,
     FALSUM, is_falsum, verify_proof, _canon_q, _subst_var, _free_vars, _q_kind, _is_term,
 )
+from .._deadline import time_limited
 
 
 # A search result is an abstract derivation term — a tagged tuple describing HOW a
@@ -467,6 +468,7 @@ def _assemble(premises: List[Node], goal: Node, deriv: Deriv) -> Proof:
 # Public API
 # ---------------------------------------------------------------------------
 
+@time_limited
 def find_fitch_proof(premises, conclusion: Node, max_depth: int = 8) -> Optional[Proof]:
     """Search for a Fitch proof of ``premises ⊢ conclusion``; return it or ``None``.
 
@@ -520,6 +522,7 @@ def find_fitch_proof(premises, conclusion: Node, max_depth: int = 8) -> Optional
     return None
 
 
+@time_limited
 def fitch_prove(premises, conclusion: Node, max_depth: int = 8) -> bool:
     """Return True iff ``premises ⊢ conclusion`` is established (sound, bounded).
 
@@ -542,6 +545,7 @@ def fitch_prove(premises, conclusion: Node, max_depth: int = 8) -> bool:
     return find_fitch_proof(premises, conclusion, max_depth) is not None
 
 
+@time_limited
 def is_valid_fitch(formula: Node, max_depth: int = 8) -> bool:
     """Return True iff ``formula`` is provable from no premises (a found-theorem check).
 

@@ -66,7 +66,11 @@ carries a `spec_topic` and why the grammar itself is served as a tool.
 | Description logic | `dl_concept_satisfiable`, `dl_subsumes`, `dl_equivalent`, `dl_abox_consistent`, `dl_instance_check`, `dl_instance_retrieval`, `dl_classify`, `dl_parse_manchester` |
 
 Every tool takes formulas as plain text with the dialect auto-detected, and
-returns structured JSON.
+returns structured JSON. Every tool whose work is a search takes `timeout_ms`
+(milliseconds, 10000 by default): a client cannot interrupt a call, so a search
+that reaches the limit ends and is answered as
+`{"error": {"type": "SearchTimeout", ...}}` (`prove` and the other `Verdict`
+tools answer `unknown` instead).
 
 A constant whose name is one letter, starts upper-case or holds a space or
 punctuation is written in single quotes: `P('k2') ∧ Q('John Doe')`. Every tool

@@ -56,6 +56,7 @@ from .sequent import (
     _ms_eq, _seq_eq, _candidates, _two_match, _canon_derivation, _eigenvar_not_free,
 )
 from .fitch import _subst_var, _q_kind, _is_term
+from .._deadline import time_limited
 
 
 # ---------------------------------------------------------------------------
@@ -646,6 +647,7 @@ def _prove_uncached(ctx: FrozenSet, goal, cache: Dict, steps: List[int]) -> bool
     return False
 
 
+@time_limited
 def int_prove(premises: List[Node], conclusion: Node) -> bool:
     """Decide ``premises ⊢ conclusion`` in **propositional intuitionistic logic** —
     a genuine, terminating decision procedure via Dyckhoff's contraction-free **G4ip**
@@ -697,6 +699,7 @@ def int_prove(premises: List[Node], conclusion: Node) -> bool:
     return _prove(ctx, goal, {}, [0])
 
 
+@time_limited
 def int_decide(formula: Node) -> bool:
     """Return True iff ``formula`` is a propositional intuitionistic tautology.
 

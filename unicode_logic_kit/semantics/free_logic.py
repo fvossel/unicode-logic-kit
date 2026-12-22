@@ -80,6 +80,7 @@ from ..fol._truth_constants import truth_value as _truth_value
 from ..fol._free_parameters import parameterize
 from .modelfinder import _lnh_choices
 from .tarski import _refuse_numeral_constant_pair
+from .._deadline import time_limited
 
 # Sentinel returned by term evaluation when a term has no referent.
 NONDENOTING = object()
@@ -804,6 +805,7 @@ def _search(formulas: Sequence[Node], max_size: int, policy: str, domain_split: 
     return None
 
 
+@time_limited
 def free_find_model(formula: Node, max_size: int = 3, *, policy: str = "negative",
                     domain_split: str = "any",
                     max_candidates: int = MAX_CANDIDATES,
@@ -841,6 +843,7 @@ def free_find_model(formula: Node, max_size: int = 3, *, policy: str = "negative
                    symmetry_breaking)
 
 
+@time_limited
 def free_countermodel(formula: Node, max_size: int = 3, *, policy: str = "negative",
                       domain_split: str = "any",
                       max_candidates: int = MAX_CANDIDATES,
@@ -869,6 +872,7 @@ def free_countermodel(formula: Node, max_size: int = 3, *, policy: str = "negati
                    symmetry_breaking)
 
 
+@time_limited
 def free_is_valid(formula: Node, max_size: int = 3, *, policy: str = "negative",
                   domain_split: str = "any",
                   max_candidates: int = MAX_CANDIDATES,
@@ -890,6 +894,7 @@ def free_is_valid(formula: Node, max_size: int = 3, *, policy: str = "negative",
                              symmetry_breaking=symmetry_breaking) is None
 
 
+@time_limited
 def free_entails(premises: Sequence[Node], conclusion: Node, max_size: int = 3, *,
                  policy: str = "negative", domain_split: str = "any",
                  max_candidates: int = MAX_CANDIDATES,

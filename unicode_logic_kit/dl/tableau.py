@@ -710,6 +710,7 @@ from .datatypes import (
     BUILTIN_DATATYPES, DataRange, Datatype, Literal, UnsupportedDatatypeError,
     canonical_datatype_name, datarange_datatypes,
 )
+from .._deadline import time_limited
 
 MAX_STEPS = 1_000_000
 
@@ -3755,6 +3756,7 @@ def _new_branch(tbox: Optional[TBox]):
     return _Branch(), tbox_concepts, _RBox.from_tbox(tbox)
 
 
+@time_limited
 def concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``concept`` is satisfiable with respect to ``tbox``.
 
@@ -3820,11 +3822,13 @@ def concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
 _ROOT_NAME = "_root"
 
 
+@time_limited
 def concept_unsatisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``concept`` is unsatisfiable with respect to ``tbox``."""
     return not concept_satisfiable(concept, tbox)
 
 
+@time_limited
 def subsumes(sub: Concept, sup: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``tbox`` entails ``sub ⊑ sup`` (every model puts ``sub`` in ``sup``).
 
@@ -3834,6 +3838,7 @@ def subsumes(sub: Concept, sup: Concept, tbox: Optional[TBox] = None) -> bool:
     return not concept_satisfiable(And(sub, Not(sup)), tbox)
 
 
+@time_limited
 def equivalent(c: Concept, d: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``tbox`` entails ``c ≡ d`` (mutual subsumption)."""
     return subsumes(c, d, tbox) and subsumes(d, c, tbox)
@@ -3863,6 +3868,7 @@ def _individuals(abox: ABox) -> Set[str]:
     return _abox_individual_names(abox) or {"a"}
 
 
+@time_limited
 def abox_consistent(abox: ABox, tbox: Optional[TBox] = None) -> bool:
     """Return True iff the knowledge base ``(tbox, abox)`` is consistent (has a model).
 
@@ -3964,6 +3970,7 @@ def _apply_same_assertions(branch: _Branch, abox: ABox) -> None:
         alias[drop] = keep
 
 
+@time_limited
 def instance_check(abox: ABox, individual: str, concept: Concept,
                     tbox: Optional[TBox] = None) -> bool:
     """Return True iff the knowledge base ``(tbox, abox)`` entails ``individual : concept``.
@@ -3987,6 +3994,7 @@ def instance_check(abox: ABox, individual: str, concept: Concept,
     return not abox_consistent(probe, tbox)
 
 
+@time_limited
 def instance_retrieval(abox: ABox, concept: Concept, tbox: Optional[TBox] = None) -> Set[str]:
     """Return every individual of ``abox`` that ``(tbox, abox)`` entails is a ``concept``.
 
@@ -4009,6 +4017,7 @@ def instance_retrieval(abox: ABox, concept: Concept, tbox: Optional[TBox] = None
             if instance_check(abox, ind, concept, tbox)}
 
 
+@time_limited
 def realize(abox: ABox, individual: str, vocabulary: List[Concept],
             tbox: Optional[TBox] = None) -> List[Concept]:
     """Return ``individual``'s most-specific concepts from ``vocabulary``.
@@ -4034,6 +4043,7 @@ def realize(abox: ABox, individual: str, vocabulary: List[Concept],
             if not any(subsumes(d, c, tbox) and not subsumes(c, d, tbox) for d in candidates)]
 
 
+@time_limited
 def realize_all(abox: ABox, vocabulary: List[Concept],
                  tbox: Optional[TBox] = None) -> Dict[str, List[Concept]]:
     """Return :func:`realize` for every individual named in ``abox``, keyed by name.

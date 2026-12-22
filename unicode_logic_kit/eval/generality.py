@@ -99,6 +99,7 @@ from ..semantics.modelfinder import MAX_CANDIDATES, find_model
 from ..semantics.tarski import Structure
 from ..atp.protocol import PROVED, REFUTED
 from .explain import explain_countermodel
+from .._deadline import time_limited
 
 __all__ = [
     "MinimalModelResult", "minimal_model_size",
@@ -306,6 +307,7 @@ def _tuples(domain: Tuple[str, ...], arity: int):
     return product(domain, repeat=arity)
 
 
+@time_limited
 def minimal_model_size(
     formula: Node, *,
     signature: Optional[Signature] = None,
@@ -470,6 +472,7 @@ class GeneralityReport:
         }
 
 
+@time_limited
 def generality_report(
     name: str, formula: Node, *,
     expected_min_size: Optional[int] = None,

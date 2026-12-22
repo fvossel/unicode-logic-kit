@@ -17,6 +17,7 @@ import re
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
 from ..fol._symbol_names import dedupe
+from ._isabelle_words import ISABELLE_WORDS
 from ..fol.nodes import (
     Node, Quantifier, Cardinality, SortedCardinality, Lambda, SecondOrderQuantifier,
 )
@@ -31,8 +32,9 @@ _IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 _DECLARATION = re.compile(r"^\s*(?:consts|abbreviation|definition|fun|primrec|inductive)\s+"
                           r"([A-Za-z][A-Za-z0-9_']*)")
 
-#: Names the writers' own text gives a meaning to inside a binder's scope.
-_BUILT_IN = frozenset({"True", "False", "card"})
+#: Names the writers' own text gives a meaning to inside a binder's scope, and the words of
+#: Isabelle's syntax, which are no names at all (:data:`ISABELLE_WORDS`: ``o``, ``if``, ``THE``).
+_BUILT_IN = frozenset({"True", "False", "card"}) | ISABELLE_WORDS
 
 
 def declared_names(lines: Iterable[str]) -> FrozenSet[str]:

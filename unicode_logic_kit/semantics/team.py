@@ -70,6 +70,7 @@ from .tarski import (
     satisfies as _tarski_satisfies,
     _FORALL, _EXISTS,
 )
+from .._deadline import time_limited
 
 # A team is normalised internally to a tuple of plain dicts (duplicates
 # removed — a team is a SET of assignments).
@@ -304,6 +305,7 @@ def team_satisfies(structure: Structure, team: Iterable[Mapping[str, Any]],
     return _team_sat(formula, structure, _normalise_team(team))
 
 
+@time_limited
 def team_models(structure: Structure, formula: Node) -> bool:
     """Return whether the structure makes the SENTENCE true: ``{∅} ⊨ formula``.
 

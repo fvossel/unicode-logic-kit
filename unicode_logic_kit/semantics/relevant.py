@@ -44,6 +44,7 @@ from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
 from ..fol.nodes import Node, Atom, Not, And, Or, Implies, Iff
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import refuse_truth_constants
+from .._deadline import time_limited
 
 
 class _FrozenMap(MappingABC):
@@ -263,6 +264,7 @@ def _involutions(worlds: Tuple[str, ...]) -> Iterator[Dict[str, str]]:
             yield mapping
 
 
+@time_limited
 def rel_countermodel(formula: Node,
                      max_worlds: int = 2) -> Optional[Tuple[RelevantModel, str]]:
     """Return ``(model, world)`` where ``formula`` fails at a normal world, or None.
@@ -309,6 +311,7 @@ def rel_countermodel(formula: Node,
     return None
 
 
+@time_limited
 def rel_valid(formula: Node, max_worlds: int = 2) -> bool:
     """Return True iff no B-countermodel to ``formula`` is found within the bound.
 

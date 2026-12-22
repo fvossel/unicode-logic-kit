@@ -7,6 +7,35 @@ breaking changes.
 
 ## [Unreleased]
 
+Three gaps the (F^4)OL capability survey of 2026-11-19 turned up, each closed for its whole class: a name in an Isabelle theory that is a word of Isabelle's syntax, a logic the kit decides that `api.prove` did not reach, and a search with no time limit.
+
+### No name in an Isabelle theory is a word of Isabelle's syntax
+
+A predicate `Open` was written `open`, a keyword of Isabelle's outer syntax, and the theory did not load (`Outer syntax error`; `isabelle_decide_modal` then answered `unknown` with `infra_error` set). Built with every word of the syntax as a predicate, a constant and a bound variable, six Isabelle writers failed: `to_isabelle_fol`, `isabelle_modal_theory`, `to_isabelle_ho_modal`, `to_isabelle_so`, `to_isabelle_to` and `to_isabelle_free` (a constant `ML_file` even reads as the command `ML_file`, which looks for a file).
+
+`hol._isabelle_words.ISABELLE_WORDS` holds the 368 words of identifier shape: the keywords of the outer syntax (311: the commands, `open`, `where`, `fixes`, …) and the delimiters of HOL's inner syntax (62: `o`, `O`, `if`, `of`, `THE`, …) of a theory importing `Main`. It is read off Isabelle, not written by hand: `tools/isabelle_words.py` asks a local installation (Isabelle2025-2 here). Every Isabelle writer keeps the names it derives from a formula off it: a symbol named like a word gets the next numbered name (`open` → `open_2`), as for a clash with the embedding's own vocabulary; an intuitionistic atom gets the `p_` prefix (`open` → `p_open`); a default value name of a matrix export avoids it too. The intuitionistic writer now names the atoms of one theory together: its stems alone were not injective (the atom `r` and an atom `p_r` were both written `p_r`).
+
+### `api.prove` reaches the counterfactuals
+
+`□→` and `◇→` have one reading in the kit, Lewis's sphere semantics, and every member of the modal chain refuses them by name, so `api.prove` answered `unknown` for every counterfactual although `cf_countermodel` decides them up to a bound. The new `conditional` backend (`logic="conditional"`, detected from the operator) runs that search: REFUTED with the verified countermodel, UNKNOWN (`bound_hit`) when it finds none, never PROVED; options `max_worlds` and `centering`. A proof over every sphere system stays with `isabelle_decide_counterfactual`.
+
+Not changed, by design: Until and Since are decided over the natural numbers by the `ltl-tableau` backend, reached by name (`backends=["ltl-tableau"]`). The modal chain decides the general frame class, of which the line is one member, and the `unknown` of the chain names that backend; sending the formula there silently would answer a narrower question than the one asked.
+
+### Every search has a time limit
+
+A search whose running time can explode took no limit in 69 public functions: the sphere search (`cf_valid` at three worlds runs for over a minute on a three-atom schema), the Routley-Meyer, free-logic, intuitionistic, second- and third-order model searches and checks, the truth tables and the many-valued and matrix validity, the ALC tableau (`subsumes`, `abox_consistent`, `classify`, …) and its external twin over HermiT, the ASP model searches, the Lambek, ILL, LJ and Fitch provers, circumscription, team semantics, the probabilistic bounds and queries, and the generators of `eval`.
+
+Each now takes `timeout=` (milliseconds, keyword only; `None`, the default, sets none), through one decorator, `_deadline.time_limited`. Their answers are a `bool`, a model or `None`, a list: none of these values means "not decided", so a search that reaches its limit raises the new `SearchTimeout` (a `TimeoutError`) instead of returning a value it never reached. A call inside a time-limited call inherits its limit. Python code is cut off at the limit; the waits outside Python enforce it themselves: clingo's search runs asynchronously and is looked at every 50 ms, and HermiT, which owlready2 starts with no limit, is started by the kit itself under a limit (the same command line, ended at the deadline).
+
+The MCP tools that search take `timeout_ms` (10000 by default, as `prove` does) and answer a search past it as `{"error": {"type": "SearchTimeout", …}}`: the seven `dl_*` reasoning tools, `find_countermodel`, `probability_bounds` and `probability_query`.
+
+### Tests
+
+- `tests/test_isabelle_words.py` (32 tests): the word list; for each first-order writer, a symbol named like a word gets the next name, and no declared name is a word when every symbol is one; the intuitionistic atoms and the matrix value names by hand; live, each of the sixteen writers' theories with all 368 words as symbols loads, and the tool reproduces the list from the local Isabelle.
+- `tests/test_conditional_backend.py` (7 tests): the countermodels of antecedent strengthening, read back and re-evaluated; premises; never PROVED; the centering levels; a search past its limit; an option of another logic refused.
+- `tests/test_time_limits.py` (21 tests): the mechanism on functions of known running time (nested limits, the cooperative mode, refused limits); five real searches on inputs measured at over 15 s each end within their 300 ms limit; the guard, which fails for any public function that looks like a search and takes no time limit, unless it is listed with the reason it is none.
+- `tests/test_mcp_time_limits.py` (17 tests): every searching tool takes `timeout_ms`; a search past it is the structured error.
+
 ## [0.35.0] - 2026-10-25
 
 A counting quantifier and `Contrast` reach every modal route. Requested by the (F^4)OL project: in its FOLIO validation run, `qml_validity_formula` refused a premise holding `◇(∃=1 x …)`.

@@ -100,6 +100,7 @@ from ..fol._free_parameters import parameterize
 from ..fol._numeral_symbols import numerals_as_constants, numeral_name
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import reject_equality_in
+from .._deadline import time_limited
 
 
 def _is_propositional(formula: Node) -> bool:
@@ -470,6 +471,7 @@ def _fo_countermodel(formula: Node, max_worlds: int, domain_elements: int,
     return None
 
 
+@time_limited
 def int_countermodel(formula: Node, max_worlds: int = 3,
                      domain_elements: int = 2,
                      max_steps: int = 300000) -> Optional[Tuple[IntKripkeModel, int]]:
@@ -532,6 +534,7 @@ def int_countermodel(formula: Node, max_worlds: int = 3,
     return _fo_countermodel(formula, max_worlds, domain_elements, max_steps)
 
 
+@time_limited
 def int_valid(formula: Node, max_worlds: int = 3,
               domain_elements: int = 2, max_steps: int = 300000) -> bool:
     """Return True iff ``formula`` is intuitionistically valid.

@@ -90,6 +90,7 @@ from ..semantics import modelfinder
 from ..semantics.tarski import Structure, models
 from ..semantics.truthtable import TruthTable, truth_table
 from ..atp.fitch import Line, Proof, Subproof, assume, line, verify_proof
+from .._deadline import time_limited
 
 __all__ = [
     "ValidInvalidPair", "generate_valid_invalid_pair",
@@ -195,6 +196,7 @@ class ValidInvalidPair:
     seed: Optional[int]
 
 
+@time_limited
 def generate_valid_invalid_pair(signature: Signature, max_atoms: int = 3,
                                 seed: Optional[int] = None) -> ValidInvalidPair:
     """Sample a valid/invalid propositional exercise pair over ``signature``.
@@ -342,6 +344,7 @@ def _nesting_depth(steps: Sequence[Union[Line, Subproof]]) -> int:
     return depth
 
 
+@time_limited
 def generate_entailment_with_proof(signature: Signature, target_depth: int,
                                    seed: Optional[int] = None) -> EntailmentExercise:
     """Constructively build a Fitch proof with exactly ``target_depth`` nested
@@ -423,6 +426,7 @@ class ModelSizeExercise:
     seed: Optional[int]
 
 
+@time_limited
 def generate_theory_with_model_size(
     signature: Signature, target_size: int, seed: Optional[int] = None,
     max_candidates: int = modelfinder.MAX_CANDIDATES,

@@ -507,6 +507,21 @@ With a local Isabelle/HOL, `isabelle_decide_counterfactual` decides a parsed cou
 
 The honest contract is the same as `rel_valid` / `free_is_valid`: **`False` is definitive** (an explicit countermodel exists), while `True` means "no countermodel with at most `max_worlds` worlds".
 
+The search grows fast with the bound: a three-atom schema at three worlds runs for over a minute at VW. Both functions take `timeout=` (milliseconds) and raise `SearchTimeout` when it is reached, since neither `True` nor `None` may stand for "not decided".
+
+`api.prove` reaches the same search: a formula holding `□→` or `◇→` goes to the `conditional` backend (`logic="conditional"`, detected from the operator, which has no other reading in the kit and which every modal route refuses by name). It answers REFUTED with the verified countermodel, UNKNOWN (`bound_hit`) when the search finds none, never PROVED, and takes `max_worlds=` and `centering=`:
+
+```python
+from unicode_logic_kit import MSFLParser
+from unicode_logic_kit.api import prove
+
+mp = MSFLParser(modal=True).parse
+prove(mp("(P ∧ R) □→ Q"), [mp("P □→ Q")]).status          # → 'refuted'
+prove(mp("(P ∧ Q) → (P □→ Q)"), centering="weak").status  # → 'refuted' (strong centering fails in VW)
+```
+
+A proof of validity over every sphere system is `isabelle_decide_counterfactual`.
+
 A letter is named by the text its atom prints as, so `cf_valid` and `cf_countermodel` refuse by name (`NotImplementedError`) two different atoms that print alike — the numeral `1` and a constant `'1'` in `P(1)` — and a sorted constant `c:S`, whose sort is a fact the sphere models have no statement of. `cf_satisfies` refuses a sorted constant too.
 
 **The default bound is level-dependent**, because two worlds is *structurally* too few at the centered levels. `DEFAULT_MAX_WORLDS` is `{"none": 2, "weak": 3, "strong": 3}`:

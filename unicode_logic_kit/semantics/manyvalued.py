@@ -79,6 +79,7 @@ from ..fol.nodes import (
     substitute,
 )
 from ..fol._truth_constants import truth_value as _truth_value
+from .._deadline import time_limited
 
 # The three truth values, smallest first: false < undefined/both < true.
 FALSE = 0.0
@@ -491,6 +492,7 @@ def _prepare_enumeration(formulas: Sequence[Node], domain: Optional[Set[str]],
     return keys, compiled
 
 
+@time_limited
 def is_valid(formula: Node, logic: str = "K3",
              domain: Optional[Set[str]] = None) -> bool:
     """True iff the formula is designated under *every* three-valued assignment.
@@ -525,6 +527,7 @@ def is_valid(formula: Node, logic: str = "K3",
     return True
 
 
+@time_limited
 def is_satisfiable(formula: Node, logic: str = "K3",
                    domain: Optional[Set[str]] = None) -> bool:
     """True iff *some* three-valued assignment designates the formula.
@@ -544,6 +547,7 @@ def is_satisfiable(formula: Node, logic: str = "K3",
     return False
 
 
+@time_limited
 def entails(premises: Sequence[Node], conclusion: Node, logic: str = "K3",
             domain: Optional[Set[str]] = None) -> bool:
     """Designation-preserving entailment: every model of the premises models the conclusion.

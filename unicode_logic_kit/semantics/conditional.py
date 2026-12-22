@@ -99,6 +99,7 @@ from ..fol.nodes import Node, Atom, Not, And, Or, Xor, Implies, Iff, Would, Migh
 from ..fol._atom_keys import AtomKeys, find_key, refuse_sorted_constant
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import reject_equality, reject_equality_in
+from .._deadline import time_limited
 
 
 #: The three Lewis sphere systems :func:`cf_valid` / :func:`cf_countermodel` can
@@ -463,6 +464,7 @@ def _sphere_chains(world: int, worlds: Tuple[int, ...],
         yield from extend([], 0)
 
 
+@time_limited
 def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
                     centering: str = "weak"
                     ) -> Optional[Tuple[CounterfactualModel, Any]]:
@@ -521,6 +523,7 @@ def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
     return None
 
 
+@time_limited
 def cf_valid(formula: Node, max_worlds: Optional[int] = None, *,
              centering: str = "weak") -> bool:
     """Return True iff no sphere countermodel to ``formula`` is found within the bound.

@@ -196,6 +196,8 @@ from . import api  # the seven-verb facade (api.parse_any / check / prove / …)
 
 __version__ = "0.35.0"
 
+from ._deadline import SearchTimeout
+
 __all__ = [
     "MSFLParser",
     "Sentence",
@@ -303,6 +305,7 @@ __all__ = [
     "check_entailment_tableau_detailed",
     "check_lj_proof", "verify_lj_proof", "int_prove", "int_decide",
     "Verdict", "BackendUnavailable", "ProverBackend",
+    "SearchTimeout",
     "register_backend", "get_backend", "available_backends", "default_chain",
     "run_backend",
     "z3_relevant_premises",

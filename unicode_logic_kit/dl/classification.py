@@ -20,6 +20,7 @@ from .concepts import (
     InverseRole, Nominal, HasValue, DATA_CONCEPTS,
 )
 from .tableau import TBox, subsumes, _reject_beyond_alc, _reject_inputs, _reject_role_box
+from .._deadline import time_limited
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,7 @@ def _equivalence_classes(names: List[str], holds) -> List[Set[str]]:
     return classes
 
 
+@time_limited
 def classify(tbox: TBox, concepts: Optional[Iterable[Concept]] = None) -> Classification:
     """Classify every named concept of ``tbox`` into a subsumption hierarchy.
 

@@ -83,6 +83,7 @@ from ..fol._linear_nodes import Top, Zero, render_ill_formula, _ill_sort_key
 from ..fol._truth_constants import refuse_truth_constants
 from ._substructural_input import ILL, refuse_unreadable_input, unreadable_reason
 from .sequent import SequentResult
+from .._deadline import time_limited
 
 #: Why ILL has no reading of the TPTP constants ``$true`` / ``$false`` (the reason
 #: :func:`ill_prove` and the Isabelle export name when they refuse one).
@@ -351,6 +352,7 @@ def _prove(cnt: Counter, goal: Node, depth: int, search: _IllSearch) -> Optional
     return None
 
 
+@time_limited
 def ill_prove(antecedents: Iterable[Node], goal: Node,
               max_depth: Optional[int] = None,
               max_steps: int = 200000) -> Optional[ILLDerivation]:
@@ -401,6 +403,7 @@ def ill_prove(antecedents: Iterable[Node], goal: Node,
     return derivation
 
 
+@time_limited
 def ill_derivable(antecedents: Iterable[Node], goal: Node,
                   max_depth: Optional[int] = None,
                   max_steps: int = 200000) -> bool:

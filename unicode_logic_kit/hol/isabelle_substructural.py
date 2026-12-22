@@ -81,6 +81,7 @@ from ..atp.lambek import (
     LambekDerivation, LambekSequent, lambek_prove, check_lambek_proof,
     _NO_TRUTH_CONSTANT_WHY as _LAMBEK_NO_CONSTANT_WHY,
 )
+from .._deadline import time_limited
 
 __all__ = [
     "to_isabelle_ill", "ill_derivation_theory",
@@ -551,6 +552,7 @@ def ill_derivation_theory(derivation: ILLDerivation,
     return "\n".join(lines) + "\n"
 
 
+@time_limited
 def to_isabelle_ill(premises: Iterable[Node], goal: Node,
                     theory_name: str = "ILLDerivation",
                     max_depth: Optional[int] = None,

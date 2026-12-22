@@ -1495,17 +1495,18 @@ from .ltl_tableau import LtlTableauBackend     # noqa: E402
 from .minizinc_backend import MinizincBackend  # noqa: E402
 from .nanocop_backend import NanocopBackend    # noqa: E402
 from .twee_backend import TweeBackend          # noqa: E402
-# Five individually-reasoned per-logic adapters (C10) — see logic_backends'
-# module docstring for why these are NOT a uniform bulk registration.
+# Six individually-reasoned per-logic adapters (C10, and the counterfactuals) — see
+# logic_backends' module docstring for why these are NOT a uniform bulk registration.
 from .logic_backends import (                  # noqa: E402
     IntBackend, LambekBackend, IllBackend, RelevantBackend, HybridBackend,
+    ConditionalBackend,
 )
 
 for _b in (ClingoBackend(), Cvc5Backend(), EProverBackend(), HetsBackend(),
            KripkeEnumBackend(), Leo3Backend(), LtlTableauBackend(), MinizincBackend(),
            NanocopBackend(), TweeBackend(), ZipperpositionBackend(),
            IntBackend(), LambekBackend(), IllBackend(), RelevantBackend(),
-           HybridBackend()):
+           HybridBackend(), ConditionalBackend()):
     register_backend(_b)
 
 
@@ -1549,6 +1550,7 @@ _DEFAULT_CHAINS = {
     "ill": ("ill",),
     "relevant": ("relevant",),
     "hybrid": ("hybrid",),
+    "conditional": ("conditional",),
 }
 
 
@@ -1683,12 +1685,13 @@ _STOCK_OPTIONS: Dict[type, Callable[[Optional[str]], FrozenSet[str]]] = {
                                  skip=("formula", "timeout")),
     LtlTableauBackend: _names("mode", "max_atoms"),
     IntBackend: _keywords("unicode_logic_kit.semantics.intuitionistic:int_countermodel",
-                          skip=("formula",)),
+                          skip=("formula", "timeout")),
     LambekBackend: _names(),
     IllBackend: _keywords("unicode_logic_kit.atp.linear:ill_derivable",
-                          skip=("antecedents", "goal")),
+                          skip=("antecedents", "goal", "timeout")),
     RelevantBackend: _names("max_worlds"),
     HybridBackend: _names("frame", "systems", "temporal_closure"),
+    ConditionalBackend: _names("max_worlds", "centering"),
 }
 
 #: Options that only bound how far a search goes, say how a solver is driven and

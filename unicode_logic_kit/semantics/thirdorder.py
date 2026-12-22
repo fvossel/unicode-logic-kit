@@ -48,6 +48,7 @@ from .tarski import (
     Structure, term_value, _atom_value, _extend,
     _FORALL, _EXISTS, _FUZZY_TYPES,
 )
+from .._deadline import time_limited
 
 #: A relation: a (frozen)set of argument tuples. A component of one of those
 #: tuples is an individual at first/second order, and may be another relation at
@@ -348,6 +349,7 @@ def _predicate_quantifier(node: SecondOrderQuantifier, structure: Structure,
     raise ValueError(f"Unknown predicate quantifier type: {node.type!r}")
 
 
+@time_limited
 def holds_to(formula: Node, structure: Structure) -> bool:
     """Convenience: ``satisfies_to(formula, structure)`` for a closed formula.
 

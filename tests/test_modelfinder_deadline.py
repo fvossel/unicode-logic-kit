@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from unicode_logic_kit import api
+from unicode_logic_kit import SearchTimeout, api
 from unicode_logic_kit.atp.protocol import UNKNOWN, get_backend
 from unicode_logic_kit.semantics import modelfinder
 from unicode_logic_kit.semantics.modelfinder import (
@@ -113,10 +113,18 @@ def test_a_call_without_a_timeout_searches_as_it_always_did():
     assert repr(plain) == repr(timed)
 
 
-def test_the_boolean_wrappers_take_no_timeout():
+@pytest.mark.parametrize("wrapper, formula", [
+    # no finite model, so neither question is answered before the search ends
+    (is_satisfiable_finite, F("(∀x ∃y R(x, y)) ∧ (∀x ∀y ∀z (R(x, y) ∧ R(y, z) → R(x, z))) ∧ (∀x ¬R(x, x))")),
+    (is_valid_finite, F("¬((∀x ∃y R(x, y)) ∧ (∀x ∀y ∀z (R(x, y) ∧ R(y, z) → R(x, z))) ∧ (∀x ¬R(x, x)))")),
+], ids=["satisfiable", "valid"])
+def test_a_boolean_wrapper_raises_at_its_limit_and_gives_no_answer(wrapper, formula):
     # a bool has no value for "no answer": a search cut off would read as "no model" or as "valid"
-    assert "timeout" not in inspect.signature(is_satisfiable_finite).parameters
-    assert "timeout" not in inspect.signature(is_valid_finite).parameters
+    assert inspect.signature(wrapper).parameters["timeout"].default is None
+    start = time.perf_counter()
+    with pytest.raises(SearchTimeout):
+        wrapper(formula, timeout=300)
+    assert time.perf_counter() - start < 0.3 + SLACK
 
 
 # ---------------------------------------------------------------------------------------------

@@ -1088,7 +1088,7 @@ cm.constants                                                      # → {'alpha'
 find_countermodel([p("P(1.0)")], p("P(2)"), max_size=3).constants  # → {'1': 0, '2': 1}
 ```
 
-The search is **bounded**: a domain size whose interpretation space is too large is skipped (raise `max_size` / `max_candidates` for harder problems), so `None` (or a `True` from `is_valid_finite`) means "within the bounds searched", not a proof — first-order satisfiability is undecidable, and some satisfiable sentences have only infinite models. `find_model` and `find_countermodel` also take `timeout=` (milliseconds, `None` by default) and return `None` when it ends the search; `search_model` and `search_countermodel` return a `ModelSearch` whose `timed_out` tells a deadline from an exhausted size bound. `is_satisfiable_finite` and `is_valid_finite` take no timeout.
+The search is **bounded**: a domain size whose interpretation space is too large is skipped (raise `max_size` / `max_candidates` for harder problems), so `None` (or a `True` from `is_valid_finite`) means "within the bounds searched", not a proof — first-order satisfiability is undecidable, and some satisfiable sentences have only infinite models. `find_model` and `find_countermodel` also take `timeout=` (milliseconds, `None` by default) and return `None` when it ends the search; `search_model` and `search_countermodel` return a `ModelSearch` whose `timed_out` tells a deadline from an exhausted size bound. `is_satisfiable_finite` and `is_valid_finite` take `timeout=` too and raise `SearchTimeout` when it is reached, since a `bool` has no value for "not decided".
 
 ```python
 from unicode_logic_kit.semantics.modelfinder import search_model

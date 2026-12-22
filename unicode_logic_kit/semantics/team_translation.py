@@ -118,6 +118,7 @@ from ..fol.nodes import (
     Dependence, SlashedExists, SecondOrderQuantifier,
 )
 from .tarski import Structure
+from .._deadline import time_limited
 
 _FORALL = ("∀", "forall")
 _EXISTS = ("∃", "exists")
@@ -368,6 +369,7 @@ def dependence_to_eso(sentence: Node) -> Node:
     return result
 
 
+@time_limited
 def dependence_holds_eso(sentence: Node, structure: Structure, fast: bool = False) -> bool:
     """Translate ``sentence`` via :func:`dependence_to_eso` and check it in ``structure``.
 

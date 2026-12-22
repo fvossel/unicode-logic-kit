@@ -84,6 +84,7 @@ import z3
 from ..fol.nodes import Node, Atom, Not, And, Or, Xor, Implies, Iff
 from ..fol._atom_keys import AtomKeys, atom_key
 from ..fol._truth_constants import truth_value
+from .._deadline import time_limited
 
 __all__ = ["ProbConstraint", "ProbBounds", "entailment_bounds"]
 
@@ -328,6 +329,7 @@ def _solve(base_constraints, objective, minimize: bool, constraints: Sequence[Pr
     return _z3_to_fraction(value)
 
 
+@time_limited
 def entailment_bounds(constraints: Sequence[ProbConstraint], conclusion: Node,
                       *, max_atoms: int = 12,
                       strategy: Literal["direct", "column_generation"] = "direct",

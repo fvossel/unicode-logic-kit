@@ -67,6 +67,7 @@ from .tarski import (
     Structure, term_value, _atom_value, _extend,
     _FORALL, _EXISTS, _FUZZY_TYPES, _LAMBDA_TYPES, _refuse_cardinality_as_individual,
 )
+from .._deadline import time_limited
 
 # A relation interpretation for a bound predicate variable: a (frozen)set of
 # argument tuples of domain individuals. Mapping name -> relation.
@@ -315,6 +316,7 @@ def _eval_second_order_quantifier(
     )
 
 
+@time_limited
 def holds(formula: Node, structure: Structure, fast: bool = False) -> bool:
     """Convenience: ``satisfies_so(formula, structure, {}, {})`` for a sentence.
 
@@ -547,6 +549,7 @@ def _first_structure(formula: Node, max_size: int, max_candidates: int, fast: bo
     return None
 
 
+@time_limited
 def so_find_model(formula: Node, max_size: int = 3,
                   max_candidates: int = MAX_RELATIONS, fast: bool = False) -> Optional[Structure]:
     """Return a finite structure in which the SO ``formula`` holds, or None (bounded).
@@ -579,6 +582,7 @@ def so_find_model(formula: Node, max_size: int = 3,
     return _first_structure(formula, max_size, max_candidates, fast, True, "so_find_model")
 
 
+@time_limited
 def so_find_countermodel(formula: Node, max_size: int = 3,
                          max_candidates: int = MAX_RELATIONS, fast: bool = False) -> Optional[Structure]:
     """Return a finite structure in which the SO ``formula`` FAILS, or None (bounded).
@@ -609,6 +613,7 @@ def so_find_countermodel(formula: Node, max_size: int = 3,
     return _first_structure(formula, max_size, max_candidates, fast, False, "so_find_countermodel")
 
 
+@time_limited
 def so_is_satisfiable_finite(formula: Node, max_size: int = 3,
                              max_candidates: int = MAX_RELATIONS, fast: bool = False) -> bool:
     """True iff the SO ``formula`` has a finite model of size ≤ ``max_size`` (bounded).
@@ -629,6 +634,7 @@ def so_is_satisfiable_finite(formula: Node, max_size: int = 3,
                             "so_is_satisfiable_finite") is not None
 
 
+@time_limited
 def so_is_valid_finite(formula: Node, max_size: int = 3,
                        max_candidates: int = MAX_RELATIONS, fast: bool = False) -> bool:
     """True iff no finite counter-model of the SO ``formula`` is found up to ``max_size``.

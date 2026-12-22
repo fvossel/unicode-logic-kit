@@ -52,6 +52,7 @@ from ..fol.nodes import Node, Product, Under, Over
 from ..fol._truth_constants import refuse_truth_constants
 from ._substructural_input import LAMBEK, refuse_unreadable_input, unreadable_reason
 from .sequent import SequentResult
+from .._deadline import time_limited
 
 #: Why the Lambek calculus has no reading of the TPTP constants ``$true`` /
 #: ``$false`` (the reason :func:`lambek_prove` and the Isabelle export name when
@@ -208,6 +209,7 @@ def _prove(seq: Tuple[Node, ...], goal: Node,
     return result
 
 
+@time_limited
 def lambek_prove(sequence: Iterable[Node], goal: Node) -> Optional[LambekDerivation]:
     """Decide ``sequence ⊢ goal`` in the Lambek calculus L; return a derivation or None.
 
@@ -244,6 +246,7 @@ def lambek_prove(sequence: Iterable[Node], goal: Node) -> Optional[LambekDerivat
     return derivation
 
 
+@time_limited
 def lambek_derivable(sequence: Iterable[Node], goal: Node) -> bool:
     """Return True iff ``sequence ⊢ goal`` is derivable in L (a decision procedure).
 

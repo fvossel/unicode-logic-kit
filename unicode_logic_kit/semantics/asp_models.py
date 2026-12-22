@@ -138,6 +138,7 @@ from .tarski import Structure, _FORALL, _EXISTS, _ORDER_COMPARISONS, _ORDER_OPS,
 from ..fol._free_parameters import parameterize
 from .modelfinder import _Signature
 from .nonmonotonic import _circ_profile, _strictly_below, _fixed_key
+from .._deadline import check_deadline, time_limited
 
 __all__ = ["asp_minimal_models", "asp_find_model", "asp_holds_so"]
 
@@ -150,6 +151,31 @@ __all__ = ["asp_minimal_models", "asp_find_model", "asp_holds_so"]
 
 _ALLOWED_FORMULA_TYPES = (Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Count)
 _ALLOWED_TERM_TYPES = (Variable, Constant, Number, Function)
+
+
+#: How often a running clingo search is looked at, in seconds (see :func:`_models`).
+_POLL = 0.05
+
+
+def _models(ctl, caller: str):
+    """Yield the models of the grounded program of ``ctl``, one by one.
+
+    The search runs asynchronously and is looked at every :data:`_POLL` seconds, so the time
+    limit of the public functions of this module (their ``timeout``) ends it within that
+    much: clingo searches in C, which nothing else interrupts. At the limit the search is
+    cancelled (leaving the ``with`` block cancels it) and
+    :class:`~unicode_logic_kit.SearchTimeout` raised. A model is valid only until the next
+    one is asked for.
+    """
+    with ctl.solve(yield_=True, async_=True) as handle:
+        while True:
+            handle.resume()
+            while not handle.wait(_POLL):
+                check_deadline(caller)
+            model = handle.model()
+            if model is None:
+                return
+            yield model
 
 
 def _silent(code, message):
@@ -764,6 +790,7 @@ def _build_program(sentences: List[Node], size: int) -> Tuple[str, "_AspEncoder"
 # Public API
 # =============================================================================
 
+@time_limited
 def asp_find_model(premises: Iterable[Node], size: int = 3) -> Optional[Structure]:
     """Return one finite :class:`~unicode_logic_kit.semantics.tarski.Structure`
     of exactly ``size`` individuals satisfying every one of ``premises``, or
@@ -807,14 +834,14 @@ def asp_find_model(premises: Iterable[Node], size: int = 3) -> Optional[Structur
     ctl.add("base", [], program)
     ctl.ground([("base", [])])
 
-    with ctl.solve(yield_=True) as handle:
-        for model in handle:
-            constants, functions, predicates = _decode_model(model, enc, sig, size)
-            return Structure(tuple(range(size)), constants=constants,
-                             functions=functions, predicates=predicates)
+    for model in _models(ctl, "asp_find_model"):
+        constants, functions, predicates = _decode_model(model, enc, sig, size)
+        return Structure(tuple(range(size)), constants=constants,
+                         functions=functions, predicates=predicates)
     return None
 
 
+@time_limited
 def asp_minimal_models(premises: Iterable[Node], circumscribed: Optional[Set[str]] = None,
                        size: int = 3) -> List[Structure]:
     """Return the ≤-minimal finite models of ``premises`` at exactly ``size``.
@@ -882,12 +909,11 @@ def asp_minimal_models(premises: Iterable[Node], circumscribed: Optional[Set[str
     ctl.ground([("base", [])])
 
     found = []
-    with ctl.solve(yield_=True) as handle:
-        for model in handle:
-            constants, functions, predicates = _decode_model(model, enc, sig, size)
-            structure = Structure(tuple(range(size)), constants=constants,
-                                  functions=functions, predicates=predicates)
-            found.append((constants, functions, predicates, structure))
+    for model in _models(ctl, "asp_minimal_models"):
+        constants, functions, predicates = _decode_model(model, enc, sig, size)
+        structure = Structure(tuple(range(size)), constants=constants,
+                              functions=functions, predicates=predicates)
+        found.append((constants, functions, predicates, structure))
 
     # Group by fixed part (domain + constants + functions + non-circumscribed
     # predicate extensions); within each group keep only the models no other
@@ -1035,6 +1061,7 @@ def _replace_so_block(node: Node, entry: SecondOrderQuantifier, replacement: Nod
     return node.map_children(lambda c: _replace_so_block(c, entry, replacement))
 
 
+@time_limited
 def asp_holds_so(sentence: Node, structure: Structure) -> bool:
     """Whether ``structure`` satisfies second-order ``sentence`` (ASP-grounded).
 
@@ -1180,10 +1207,9 @@ def asp_holds_so(sentence: Node, structure: Structure) -> bool:
     ctl.ground([("base", [])])
 
     found = False
-    with ctl.solve(yield_=True) as handle:
-        for _model in handle:
-            found = True
-            break
+    for _model in _models(ctl, "asp_holds_so"):
+        found = True
+        break
 
     block_value = (not found) if block_type == "forall" else found
 

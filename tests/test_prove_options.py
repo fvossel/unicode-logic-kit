@@ -221,6 +221,7 @@ EXPECTED = {
     "lambek": set(),
     "ill": {"max_depth", "max_steps"},
     "relevant": {"max_worlds"},
+    "conditional": {"max_worlds", "centering"},                               # cf_countermodel
     "hybrid": {"frame", "systems", "temporal_closure"},                      # hybrid_is_valid, minus its timeout
 }
 

@@ -136,6 +136,9 @@ Public API: :func:`available`, :func:`external_concept_satisfiable`,
 """
 
 import importlib.util
+import os
+import subprocess
+import tempfile
 from typing import Dict, List, Optional, Set
 
 from ..atp.protocol import BackendUnavailable
@@ -150,6 +153,7 @@ from .tableau import (
     _reject_concept_roles_deep, _tbox_class_expressions, _validate_data_box,
     _validate_role_box,
 )
+from .._deadline import SearchTimeout, current_deadline, remaining_ms, time_limited
 
 __all__ = [
     "available",
@@ -635,6 +639,9 @@ def _kb_consistent(tbox: Optional[TBox], abox: ABox) -> bool:
     ctx = _Ctx(ow, world, onto, _characteristics(tbox))
     with onto:
         _build_kb(ctx, tbox, abox)
+    deadline = current_deadline()
+    if deadline is not None:
+        return _hermit_consistent_by(ow, world, deadline)
     try:
         ow.sync_reasoner_hermit(world, debug=0)
         return True
@@ -644,6 +651,51 @@ def _kb_consistent(tbox: Optional[TBox], abox: ABox) -> bool:
         raise OwlReasonerError(
             f"dl.owl_reasoner: HermiT (invoked via owlready2, requires a JVM "
             f"on PATH) failed: {exc}") from exc
+
+
+def _hermit_consistent_by(ow, world, deadline: float) -> bool:
+    """HermiT's consistency verdict on ``world``, given the time left until ``deadline``.
+
+    ``owlready2.sync_reasoner_hermit`` starts its ``java`` subprocess with no time limit, and
+    a wait on a subprocess is not interrupted by anything in Python, so under a time limit
+    (the ``timeout`` of the public functions) this module starts HermiT itself: the command
+    line owlready2 builds (its ``JAVA_EXE``, memory setting and HermiT class path, the options
+    ``-c -O -D -I`` and the world saved as N-Triples) and the same reading of the result (exit
+    code 1 with ``Inconsistent ontology`` in the output is the inconsistent verdict, any other
+    failure an error), with the subprocess ended at the deadline. Raises
+    :class:`~unicode_logic_kit.SearchTimeout` when it is.
+    """
+    reasoning = ow.reasoning
+    try:
+        classpath, memory = reasoning._HERMIT_CLASSPATH, reasoning.JAVA_MEMORY
+        extra = dict(getattr(reasoning, "_subprocess_kargs", {}))
+    except AttributeError as exc:
+        raise OwlReasonerError(
+            "dl.owl_reasoner: this owlready2 does not expose how it starts HermiT, so a "
+            f"time limit cannot be set ({exc}); call without timeout") from exc
+    with tempfile.TemporaryDirectory() as work:
+        path = os.path.join(work, "kb.nt")
+        with open(path, "wb") as handle:
+            world.save(handle, format="ntriples")
+        command = [ow.JAVA_EXE, f"-Xmx{memory}M", "-cp", classpath,
+                   "org.semanticweb.HermiT.cli.CommandLine", "-c", "-O", "-D", "-I",
+                   "file:///" + path.replace("\\", "/")]
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    timeout=remaining_ms(deadline) / 1000.0, **extra)
+        except subprocess.TimeoutExpired:
+            raise SearchTimeout("dl.owl_reasoner: HermiT gave no answer within the time "
+                                "limit") from None
+        except OSError as exc:
+            raise OwlReasonerError(
+                f"dl.owl_reasoner: HermiT (requires a JVM on PATH) could not start: {exc}") from exc
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and b"Inconsistent ontology" in (result.stdout or b""):
+        return False
+    raise OwlReasonerError(
+        "dl.owl_reasoner: HermiT (invoked as owlready2 invokes it, requires a JVM on PATH) "
+        f"failed: {(result.stdout or b'').decode('utf-8', 'replace')[-2000:]}")
 
 
 # --------------------------------------------------------------------------- #
@@ -669,6 +721,7 @@ def _fresh_individual(base: str, taken: Set[str]) -> str:
     return name
 
 
+@time_limited(cooperative=True)
 def external_concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``concept`` is satisfiable with respect to ``tbox`` —
     the external-reasoner twin of :func:`unicode_logic_kit.dl.tableau.concept_satisfiable`,
@@ -688,11 +741,13 @@ def external_concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) 
     return _kb_consistent(tbox, ABox().assert_concept(probe, concept))
 
 
+@time_limited(cooperative=True)
 def external_concept_unsatisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``concept`` is unsatisfiable with respect to ``tbox``."""
     return not external_concept_satisfiable(concept, tbox)
 
 
+@time_limited(cooperative=True)
 def external_subsumes(sub: Concept, sup: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``tbox`` entails ``sub ⊑ sup`` — the same ``sub ⊓ ¬sup``
     unsatisfiability reduction :func:`unicode_logic_kit.dl.tableau.subsumes` uses.
@@ -700,11 +755,13 @@ def external_subsumes(sub: Concept, sup: Concept, tbox: Optional[TBox] = None) -
     return not external_concept_satisfiable(And(sub, Not(sup)), tbox)
 
 
+@time_limited(cooperative=True)
 def external_equivalent(c: Concept, d: Concept, tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``tbox`` entails ``c ≡ d`` (mutual subsumption)."""
     return external_subsumes(c, d, tbox) and external_subsumes(d, c, tbox)
 
 
+@time_limited(cooperative=True)
 def external_abox_consistent(abox: ABox, tbox: Optional[TBox] = None) -> bool:
     """Return True iff the knowledge base ``(tbox, abox)`` is consistent."""
     return _kb_consistent(tbox, abox)
@@ -727,6 +784,7 @@ def _abox_with(abox: ABox, individual: str, concept: Concept) -> ABox:
     return probe
 
 
+@time_limited(cooperative=True)
 def external_instance_check(abox: ABox, individual: str, concept: Concept,
                              tbox: Optional[TBox] = None) -> bool:
     """Return True iff ``(tbox, abox)`` entails ``individual : concept`` — the
@@ -750,6 +808,7 @@ def _all_individuals(abox: ABox) -> Set[str]:
     return set(_abox_individual_names(abox))
 
 
+@time_limited(cooperative=True)
 def external_instance_retrieval(abox: ABox, concept: Concept,
                                  tbox: Optional[TBox] = None) -> Set[str]:
     """Return every individual of ``abox`` that ``(tbox, abox)`` entails is a
@@ -765,6 +824,7 @@ def external_instance_retrieval(abox: ABox, concept: Concept,
             if external_instance_check(abox, ind, concept, tbox)}
 
 
+@time_limited(cooperative=True)
 def external_realize(abox: ABox, individual: str, vocabulary: List[Concept],
                       tbox: Optional[TBox] = None) -> List[Concept]:
     """Return ``individual``'s most-specific concepts from ``vocabulary`` — the
@@ -780,6 +840,7 @@ def external_realize(abox: ABox, individual: str, vocabulary: List[Concept],
                        for d in candidates)]
 
 
+@time_limited(cooperative=True)
 def external_realize_all(abox: ABox, vocabulary: List[Concept],
                           tbox: Optional[TBox] = None) -> Dict[str, List[Concept]]:
     """Return :func:`external_realize` for every individual named in ``abox``

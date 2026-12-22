@@ -68,6 +68,7 @@ from .protocol import (
 
 __all__ = [
     "IntBackend", "LambekBackend", "IllBackend", "RelevantBackend", "HybridBackend",
+    "ConditionalBackend",
 ]
 
 
@@ -564,3 +565,79 @@ class HybridBackend(ProverBackend):
         reason = "timeout" if ("timeout" in why or "cancel" in why) else "incomplete"
         return Verdict(UNKNOWN, self.name, logic="hybrid", reason=reason,
                        wall_time=elapsed, detail=why)
+
+
+# ---------------------------------------------------------------------------
+# Counterfactual conditionals (Lewis sphere semantics)
+# ---------------------------------------------------------------------------
+
+def _sphere_model_to_dict(model, world) -> dict:
+    """A JSON-ready copy of a :class:`~unicode_logic_kit.semantics.conditional.CounterfactualModel`
+    and the world where the formula fails."""
+    return {
+        "kind": "spheres",
+        "world": world,
+        "worlds": list(model.worlds),
+        "valuation": {w: sorted(model.valuation.get(w, ())) for w in model.worlds},
+        "spheres": {w: [sorted(sphere) for sphere in model.sphere_system(w)]
+                    for w in model.worlds},
+    }
+
+
+class ConditionalBackend(ProverBackend):
+    """The counterfactuals ``□→`` / ``◇→`` via the bounded sphere-model search of
+    :mod:`semantics.conditional`.
+
+    ``□→`` and ``◇→`` have one reading in the kit, Lewis's sphere semantics, and no
+    route of the modal chain reads them (each refuses them by name: the similarity
+    ordering is not an accessibility relation), so ``logic="auto"`` sends a formula
+    holding one here.
+
+    NEVER emits PROVED, for the reason :class:`RelevantBackend` gives:
+    :func:`~unicode_logic_kit.semantics.conditional.cf_countermodel` searches every
+    sphere model up to ``max_worlds`` worlds (default: the module's
+    ``DEFAULT_MAX_WORLDS`` for the ``centering`` level), so a search that finds none is
+    UNKNOWN(bound_hit), not a proof. A REFUTED verdict carries the countermodel the
+    search verified with ``cf_satisfies``. A proof of validity over every sphere system is
+    :func:`~unicode_logic_kit.hol.isabelle_runner.isabelle_decide_counterfactual`.
+
+    Options: ``max_worlds`` and ``centering`` (``"none"``, ``"weak"`` the default,
+    ``"strong"``), as for ``cf_countermodel``. The call's ``timeout`` bounds the search;
+    a search it cut off is UNKNOWN(timeout).
+    """
+
+    name = "conditional"
+    logics = frozenset({"conditional"})
+    external = False
+
+    def available(self) -> bool:
+        return True
+
+    def decide(self, formula: Node, premises: Sequence[Node] = (),
+               timeout: int = 10000, **options) -> Verdict:
+        from .._deadline import SearchTimeout
+        from ..semantics.conditional import cf_countermodel
+
+        max_worlds = options.pop("max_worlds", None)
+        centering = options.pop("centering", "weak")
+        goal = _implication(formula, premises)
+        try:
+            result, elapsed = _timed(lambda: cf_countermodel(
+                goal, max_worlds, centering=centering, timeout=timeout))
+        except SearchTimeout:
+            return Verdict(UNKNOWN, self.name, logic="conditional", reason="timeout",
+                           detail=f"no sphere countermodel found within the {timeout} ms limit")
+        except (TypeError, NotImplementedError) as exc:
+            return Verdict(UNKNOWN, self.name, logic="conditional",
+                           reason="unsupported", detail=str(exc))
+        if result is None:
+            bound = "the default bound" if max_worlds is None else f"<= {max_worlds} worlds"
+            return Verdict(UNKNOWN, self.name, logic="conditional", reason="bound_hit",
+                           wall_time=elapsed,
+                           detail=f"no sphere countermodel ({centering} centering) with "
+                                  f"{bound} — the search is sound but bounded, so this is "
+                                  "not a proof; isabelle_decide_counterfactual proves "
+                                  "validity over every sphere system")
+        model, world = result
+        return Verdict(REFUTED, self.name, logic="conditional", wall_time=elapsed,
+                       countermodel=_sphere_model_to_dict(model, world))

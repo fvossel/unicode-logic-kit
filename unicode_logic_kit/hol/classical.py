@@ -64,6 +64,7 @@ from typing import Dict, List, Sequence, Tuple
 from ..fol._fol_nodes import constant_name_to_ascii
 from ..fol._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ..fol._symbol_names import dedupe
+from ._isabelle_words import ISABELLE_WORDS
 from ..fol._truth_constants import truth_value
 from ..fol._msfl_nodes import _reduce_nl_nodes
 from ..fol.nodes import (
@@ -204,10 +205,16 @@ class _SymbolResolver:
     for the binary ``=``/``≠`` entries (they render as native identity and need no
     identifier at all), which also frees those stems for a user symbol literally
     named ``feq``/``fneq`` — there is no longer an alias target to collide with.
+
+    ``reserved`` are spellings no symbol takes: the words of the target's own syntax
+    (:data:`~unicode_logic_kit.hol._isabelle_words.ISABELLE_WORDS` for Isabelle, where a
+    constant ``open`` or ``o`` is no name at all). A symbol whose stem is one of them gets
+    the next numbered variant (``open_2``).
     """
 
-    def __init__(self, formula: Node, native_equality: bool = False):
-        self._used = set()
+    def __init__(self, formula: Node, native_equality: bool = False,
+                 reserved=frozenset()):
+        self._used = set(reserved)
         self._map: Dict[Tuple[str, str, int], str] = {}
         preds, funcs, consts = _signature(formula)
         # Assign the equality/comparison alias predicates (=, ≠, …) FIRST so they
@@ -768,9 +775,10 @@ def _isabelle_problem(formula: Node, theory_name: str, lemma_name: str, proof: s
         "",
         "typedecl i  \\<comment> \\<open>uninterpreted individuals\\<close>",
     ]
-    syms = _SymbolResolver(scope, native_equality=native_equality)
+    syms = _SymbolResolver(scope, native_equality=native_equality, reserved=ISABELLE_WORDS)
     # A binder shadows the constants of its own name, so the bound variables take their
-    # tokens from the pool the constants, functions and predicates already took theirs from.
+    # tokens from the pool the constants, functions and predicates already took theirs from
+    # (which holds the words of Isabelle's syntax, too).
     vars_ = _VarResolver(_sanitize, used=syms._used)
     lines += _isa_consts_block(scope, syms, native_equality=native_equality)
     lines.append("")
