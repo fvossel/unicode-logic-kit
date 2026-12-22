@@ -302,7 +302,8 @@ NOT_SEARCHES = {
     "eval.predicate_match.aligned_exact_match": "matches symbol names (polynomial)",
     "eval.predicate_match.formulas_are_matched_identical": "matches symbol names (polynomial)",
     "eval.predicate_match.match_predicates": "matches symbol names (polynomial)",
-    "eval.theory_check.unfold": "unfolds definitions to at most max_depth levels",
+    "eval.theory_check.unfold":
+        "unfolds definitions to at most max_depth levels and max_nodes nodes",
     "eval.validate.validate": "checks well-formedness",
     "eval.validate.validate_text": "checks well-formedness",
     "fol.derivation.reduction_derivation": "at most limit rewriting steps",

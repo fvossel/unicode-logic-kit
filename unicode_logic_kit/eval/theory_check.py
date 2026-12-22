@@ -71,6 +71,22 @@ capture-avoiding (alpha-renaming) substitution: this module's data model is
 0-ARY class-membership definitions (see "Data model" above), for which a
 free variable is a malformed input, not a feature to accommodate.
 
+A PREDICATE quantifier (``∃P``) binds like any other. An occurrence of a defined
+name that such a quantifier binds is a variable, no use of the definition, and is
+neither substituted nor counted as a dependency. A free predicate of a body IS a
+legitimate symbol, so where a quantifier around the use binds its name, the bound
+predicate is renamed (``∃P (P ∧ C)`` with ``C`` defined as ``P`` unfolds to
+``∃P1 (P1 ∧ P)``).
+
+A definition that uses the one before it twice doubles the unfolded formula at
+every level, although the definitions themselves stay small. :func:`unfold`
+reports a formula beyond :data:`DEFAULT_MAX_NODES`; :func:`check_satisfiable` and
+:func:`check_subsumption` then ask the SAME question without copying anything:
+each definition is given to the provers once, as the premise ``name ↔ body``, and
+the question is asked about the names. (Every structure for the primitive
+vocabulary extends to the defined names in exactly one way, so the answers are the
+same.)
+
 Circular definitions are MEANINGLESS, not merely hard
 -------------------------------------------------------
 ``className <=> P(..., className, ...)`` pins down no fact: any truth value
@@ -121,9 +137,10 @@ subsumption check, which reports only proved/not proved with no witness.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
-from ..fol.nodes import Node, Atom, Not, Implies
+from .._deadline import instant, remaining_ms
+from ..fol.nodes import Node, Atom, Iff, Not, Implies, PredicateTerm, SecondOrderQuantifier
 from ..atp.protocol import PROVED, REFUTED, UNKNOWN
 # eval -> atp is already the established direction in this module (see the
 # PROVED/REFUTED/UNKNOWN import above), so to_html() reuses the small,
@@ -135,8 +152,8 @@ from ..atp._html import esc_html, html_page
 
 __all__ = [
     "Definitions",
-    "CyclicDefinition", "UnfoldDepthExceeded", "NonClosedDefinition",
-    "DEFAULT_MAX_DEPTH",
+    "CyclicDefinition", "UnfoldDepthExceeded", "UnfoldSizeExceeded", "NonClosedDefinition",
+    "DEFAULT_MAX_DEPTH", "DEFAULT_MAX_NODES",
     "dependency_graph", "find_cycles", "unfold",
     "SatisfiabilityResult", "check_satisfiable",
     "SubsumptionResult", "check_subsumption",
@@ -154,6 +171,11 @@ Definitions = Mapping[str, Node]
 #: handful to a few dozen levels of subclassing) while still catching a
 #: genuinely runaway/undetected-cycle situation instead of recursing forever.
 DEFAULT_MAX_DEPTH = 50
+
+#: How many nodes a formula may have that :func:`unfold` writes out. Reading, translating and
+#: printing a formula takes time in its size, which no ``timeout`` of a prover covers; a class
+#: definition of a real hierarchy unfolds to a few hundred nodes.
+DEFAULT_MAX_NODES = 20_000
 
 
 # ---------------------------------------------------------------------------
@@ -176,12 +198,20 @@ class UnfoldDepthExceeded(ValueError):
 
     This is a SEPARATE failure mode from :class:`CyclicDefinition`: the
     on-stack check catches every cycle regardless of depth, so hitting this
-    instead means either a definition chain that is genuinely deeper than
-    ``max_depth`` (raise it), or — mixed with sibling reuse of the same name
-    at different points of a body — a combinatorial expansion that never
-    revisits a name on any single path yet keeps growing (rare, but not
-    provably impossible for a hand-written definition set); either way this
-    is reported rather than silently truncating the formula.
+    instead means a definition chain that is genuinely deeper than
+    ``max_depth`` (raise it). It is reported rather than silently truncating
+    the formula. :class:`UnfoldSizeExceeded` is the other way a finite,
+    acyclic definition set can be too much to write out.
+    """
+
+
+class UnfoldSizeExceeded(UnfoldDepthExceeded):
+    """The unfolded formula would have more than ``max_nodes`` nodes.
+
+    A definition that uses an earlier one at several places copies it at each of
+    them, so a short chain can unfold to a formula of exponential size without
+    ever being deep or cyclic. The size is computed before anything is written
+    out.
     """
 
 
@@ -227,21 +257,38 @@ class NonClosedDefinition(ValueError):
 # Dependency graph / cycle detection
 # ---------------------------------------------------------------------------
 
+def _free_predicates(node: Node, bound: FrozenSet[str] = frozenset()) -> Iterator[Node]:
+    """Every occurrence of a predicate in ``node`` that no predicate quantifier binds: the atoms
+    of it, and the predicate terms (a predicate that stands as an argument)."""
+    if isinstance(node, SecondOrderQuantifier):
+        bound = bound | {node.predicate}
+    elif isinstance(node, Atom) and node.predicate not in bound:
+        yield node
+    elif isinstance(node, PredicateTerm) and node.name not in bound:
+        yield node
+    for child in node._child_nodes():
+        yield from _free_predicates(child, bound)
+
+
+def _is_use(node: Node, definitions: Definitions) -> bool:
+    """Whether the (free) occurrence ``node`` is a use of a definition: a 0-ary atom of its name."""
+    return isinstance(node, Atom) and not node.args and node.predicate in definitions
+
+
 def _direct_uses(body: Node, definitions: Definitions) -> FrozenSet[str]:
     """The defined names ``body`` uses AS A DEFINITION (0-ary atom, name is a
-    key of ``definitions``) — direct references only, not transitive."""
-    used = set()
-    for node in body.walk():
-        if isinstance(node, Atom) and not node.args and node.predicate in definitions:
-            used.add(node.predicate)
-    return frozenset(used)
+    key of ``definitions``, not bound by a predicate quantifier) — direct
+    references only, not transitive."""
+    return frozenset(node.predicate for node in _free_predicates(body)
+                     if _is_use(node, definitions))
 
 
 def dependency_graph(definitions: Definitions) -> Dict[str, FrozenSet[str]]:
     """Direct definitional dependencies: ``name -> frozenset(names it uses)``.
 
     A name is counted as "used" only where it occurs as a bare 0-ary atom
-    whose predicate is itself a key of ``definitions`` — matching exactly what
+    whose predicate is itself a key of ``definitions`` and is not bound by a
+    predicate quantifier of the body — matching exactly what
     :func:`unfold` will substitute (see the module docstring). This is the
     DIRECT (one-hop) graph; :func:`find_cycles` walks it to find cycles, and
     a topological/transitive closure is deliberately not offered here — a
@@ -276,32 +323,73 @@ def find_cycles(definitions: Definitions) -> Tuple[Tuple[str, ...], ...]:
     sorted order, so the output is deterministic regardless of dict iteration
     order.
 
-    Implementation: plain DFS from every node with an explicit "on the current
-    path" set — the standard cycle test, and exactly what :func:`unfold`'s
-    live on-stack check also performs (this function just runs it eagerly,
-    up front, over the whole graph, rather than only along the one path a
-    particular :func:`unfold` call happens to take). Complexity is bounded by
-    the number of simple paths in the graph, which is fine for a definition
-    set the size of a class hierarchy (sparse, near-tree-shaped with the
-    occasional bug introducing a 2-3 node loop) but is NOT guaranteed
-    polynomial on a dense graph — this is a correctness-first, not a
-    scalability-first, implementation.
+    Implementation: a cycle lies in one strongly connected component of the
+    graph, so only those are searched (an acyclic definition set, however many
+    paths it has, is done at once). In each, a DFS from every name follows the
+    names after it in the alphabet until it is back at its start, which finds
+    each elementary cycle once, from its smallest name. The number of elementary
+    cycles of a dense component is itself exponential, and they are all returned:
+    this is a correctness-first implementation for a definition set the size of
+    a class hierarchy (sparse, near-tree-shaped with the occasional bug
+    introducing a 2-3 node loop).
     """
     deps = dependency_graph(definitions)
     cycles: set = set()
 
-    def dfs(node: str, path: Tuple[str, ...], on_path: FrozenSet[str]) -> None:
-        for nxt in sorted(deps.get(node, ())):
-            if nxt in on_path:
-                idx = path.index(nxt)
-                cycles.add(_normalize_cycle(path[idx:] + (nxt,)))
-            else:
-                dfs(nxt, path + (nxt,), on_path | {nxt})
+    for component in _strongly_connected(deps):
+        inside = {name: sorted(deps[name] & component) for name in component}
 
-    for start in sorted(deps):
-        dfs(start, (start,), frozenset({start}))
+        def dfs(start: str, path: Tuple[str, ...], on_path: FrozenSet[str]) -> None:
+            for nxt in inside[path[-1]]:
+                if nxt == start:
+                    cycles.add(_normalize_cycle(path + (nxt,)))
+                elif nxt > start and nxt not in on_path:
+                    dfs(start, path + (nxt,), on_path | {nxt})
+
+        for start in sorted(component):
+            dfs(start, (start,), frozenset({start}))
 
     return tuple(sorted(cycles))
+
+
+def _strongly_connected(deps: Mapping[str, FrozenSet[str]]) -> List[FrozenSet[str]]:
+    """The strongly connected components of the graph that can hold a cycle: those with more
+    than one name, or a name that uses itself (Tarjan's algorithm, without recursion)."""
+    index: Dict[str, int] = {}
+    low: Dict[str, int] = {}
+    stack: List[str] = []
+    on_stack: Set[str] = set()
+    out: List[FrozenSet[str]] = []
+    for root in sorted(deps):
+        if root in index:
+            continue
+        work = [(root, iter(sorted(deps[root])))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            name, uses = work[-1]
+            for nxt in uses:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = len(index)
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(sorted(deps[nxt]))))
+                    break
+                if nxt in on_stack:
+                    low[name] = min(low[name], index[nxt])
+            else:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[name])
+                if low[name] == index[name]:
+                    at = stack.index(name)
+                    component = frozenset(stack[at:])
+                    del stack[at:]
+                    on_stack -= component
+                    if len(component) > 1 or name in deps[name]:
+                        out.append(component)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -344,40 +432,130 @@ def _require_closed_definitions(definitions: Definitions) -> None:
         )
 
 
-def _substitute(node: Node, definitions: Definitions, active: Tuple[str, ...],
-                depth: int, max_depth: int) -> Node:
-    """Recursively replace every 0-ary defined-predicate atom in ``node`` with
-    its (further-unfolded) body. ``active`` is the ordered stack of names
-    currently being expanded ON THIS PATH — membership in it is the live
-    cycle check; ``depth`` is how many substitutions deep this path already
-    is. Sibling reuse of the same name (e.g. ``A & A`` in one body) is NOT a
-    cycle: each occurrence recurses independently with the SAME ``active``/
-    ``depth`` it was called with, since neither branch is "inside" the
-    other's expansion."""
-    if isinstance(node, Atom) and not node.args and node.predicate in definitions:
-        pred = node.predicate
-        if pred in active:
-            raise CyclicDefinition(
-                f"unfold: definitional cycle detected: {' -> '.join(active + (pred,))} "
-                "— a circular biconditional like this pins down no fact (any truth "
-                "value is self-consistent with it), so it is refused rather than "
-                "evaluated. See find_cycles() to locate every such cycle up front."
-            )
-        if depth >= max_depth:
-            raise UnfoldDepthExceeded(
-                f"unfold: expanding {active[0]!r} did not reach a primitive-only "
-                f"formula within max_depth={max_depth} steps (currently expanding: "
-                f"{' -> '.join(active + (pred,))}). Raise max_depth if this chain is "
-                "genuinely this deep, or check find_cycles() for an undetected cycle."
-            )
-        body = definitions[pred]
-        return _substitute(body, definitions, active + (pred,), depth + 1, max_depth)
-    return node.map_children(
-        lambda c: _substitute(c, definitions, active, depth, max_depth))
+@dataclass(frozen=True)
+class _Unfolded:
+    """One definition with every use in it expanded.
+
+    ``node`` shares the expansion of a definition between all its uses, so it is built in time
+    linear in the definitions; ``nodes`` is its size as a tree, which is what every reader of it
+    pays for, and can be exponential.
+    """
+
+    node: Node
+    nodes: int
+    depth: int                  #: the longest chain of nested substitutions in it
+    free: FrozenSet[str]        #: the names of the predicates that are free in it
+
+
+class _Unfolder:
+    """Expands definitions, each one once."""
+
+    def __init__(self, definitions: Definitions, max_depth: int) -> None:
+        self.definitions = definitions
+        self.max_depth = max_depth
+        self.done: Dict[str, _Unfolded] = {}
+        self._names: Set[str] = set(definitions)
+        for body in definitions.values():
+            for node in body.walk():
+                if isinstance(node, (Atom, SecondOrderQuantifier)):
+                    self._names.add(node.predicate)
+                elif isinstance(node, PredicateTerm):
+                    self._names.add(node.name)
+
+    def expand(self, name: str) -> _Unfolded:
+        """The expansion of ``name``, after that of every definition it depends on.
+
+        The definitions are visited depth first without recursion, so the length of a chain of
+        definitions is bounded by ``max_depth`` alone. ``path`` holds the names being expanded; a
+        use of one of them is a cycle. Using one definition twice in one body is none: neither
+        use is inside the expansion of the other.
+        """
+        if name in self.done:
+            return self.done[name]
+        path = [name]
+        uses = [iter(sorted(_direct_uses(self.definitions[name], self.definitions)))]
+        while path:
+            for use in uses[-1]:
+                if use in path:
+                    raise CyclicDefinition(
+                        f"unfold: definitional cycle detected: {' -> '.join([*path, use])} "
+                        "— a circular biconditional like this pins down no fact (any truth "
+                        "value is self-consistent with it), so it is refused rather than "
+                        "evaluated. See find_cycles() to locate every such cycle up front."
+                    )
+                known = self.done.get(use)
+                if len(path) + (0 if known is None else known.depth) > self.max_depth:
+                    raise UnfoldDepthExceeded(
+                        f"unfold: expanding {name!r} did not reach a primitive-only "
+                        f"formula within max_depth={self.max_depth} steps (currently expanding: "
+                        f"{' -> '.join([*path, use])}). Raise max_depth if this chain is "
+                        "genuinely this deep, or check find_cycles() for an undetected cycle."
+                    )
+                if known is None:
+                    path.append(use)
+                    uses.append(iter(sorted(_direct_uses(self.definitions[use],
+                                                         self.definitions))))
+                    break
+            else:
+                uses.pop()
+                finished = path.pop()
+                self.done[finished] = self._body(self.definitions[finished])
+        return self.done[name]
+
+    def _body(self, body: Node) -> _Unfolded:
+        """``body`` with its uses replaced by their expansions, which are in ``done``."""
+        nodes, depth = 0, 0
+        free = {n.predicate if isinstance(n, Atom) else n.name for n in _free_predicates(body)
+                if not _is_use(n, self.definitions)}
+
+        def substitute(node: Node, bound: FrozenSet[str], count: bool) -> Tuple[Node, Set[str]]:
+            """``node`` with its uses expanded, and the free predicates the expansions brought.
+
+            ``count`` is False on a second pass over a part that was counted already."""
+            nonlocal nodes, depth
+            if (isinstance(node, Atom) and not node.args and node.predicate not in bound
+                    and node.predicate in self.definitions):
+                inserted = self.done[node.predicate]
+                if count:
+                    nodes += inserted.nodes
+                    depth = max(depth, 1 + inserted.depth)
+                return inserted.node, set(inserted.free)
+            if count:
+                nodes += 1
+            if isinstance(node, SecondOrderQuantifier):
+                inner, brought = substitute(node.formula, bound | {node.predicate}, count)
+                if node.predicate not in brought:
+                    return SecondOrderQuantifier(node.type, node.predicate, node.arity,
+                                                 inner), brought
+                # The quantifier would capture a free predicate of an expansion: its own
+                # variable gets another name.
+                from ..hol._ho_common import rename_bound_pred
+                fresh = self._fresh(node.predicate)
+                inner, brought = substitute(rename_bound_pred(node.formula, node.predicate, fresh),
+                                            bound | {fresh}, False)
+                return SecondOrderQuantifier(node.type, fresh, node.arity, inner), brought
+            all_brought: Set[str] = set()
+
+            def child(part: Node) -> Node:
+                new, brought = substitute(part, bound, count)
+                all_brought.update(brought)
+                return new
+
+            return node.map_children(child), all_brought
+
+        node, brought = substitute(body, frozenset(), True)
+        return _Unfolded(node, nodes, depth, frozenset(free | brought))
+
+    def _fresh(self, name: str) -> str:
+        number = 1
+        while f"{name}{number}" in self._names:
+            number += 1
+        self._names.add(f"{name}{number}")
+        return f"{name}{number}"
 
 
 def unfold(name: str, definitions: Definitions, *,
-          max_depth: int = DEFAULT_MAX_DEPTH) -> Node:
+          max_depth: int = DEFAULT_MAX_DEPTH, max_nodes: int = DEFAULT_MAX_NODES) -> Node:
     """Expand ``definitions[name]`` until only primitive predicates remain.
 
     Every 0-ary atom in the body whose predicate is itself a key of
@@ -385,7 +563,10 @@ def unfold(name: str, definitions: Definitions, *,
     body — see the module docstring's "Why unfolding is the hard part". The
     result is a single formula a prover can check directly, with no separate
     background-axiom list needed (there is nothing FOR such a list to say
-    that substitution has not already said).
+    that substitution has not already said). A predicate quantifier of a body
+    binds as usual: an atom of a name it binds is no use of a definition, and
+    its variable is renamed where it would capture a free predicate of an
+    expanded body.
 
     Raises:
         KeyError: ``name`` is not a key of ``definitions``.
@@ -400,12 +581,54 @@ def unfold(name: str, definitions: Definitions, *,
             locate the cycle without triggering this.
         UnfoldDepthExceeded: the expansion did not terminate within
             ``max_depth`` nested substitutions.
+        UnfoldSizeExceeded: the unfolded formula has more than ``max_nodes``
+            nodes (a subclass of the previous one).
     """
     if name not in definitions:
         raise KeyError(
             f"unfold: {name!r} is not a defined name (known: {sorted(definitions)})")
     _require_closed_definitions(definitions)
-    return _substitute(definitions[name], definitions, (name,), 0, max_depth)
+    unfolded = _Unfolder(definitions, max_depth).expand(name)
+    if unfolded.nodes > max_nodes:
+        shown = (str(unfolded.nodes) if unfolded.nodes < 10 ** 12
+                 else f"over 10**{len(str(unfolded.nodes)) - 1}")
+        raise UnfoldSizeExceeded(
+            f"unfold: the unfolded definition of {name!r} has {shown} nodes, above "
+            f"max_nodes={max_nodes}: a definition that is used at several places is copied at "
+            "each. Raise max_nodes to write it out all the same.")
+    return unfolded.node
+
+
+def _question(names: Sequence[str], definitions: Definitions, max_depth: int
+              ) -> Tuple[List[Node], List[Node], bool]:
+    """``(premises, formulas, unfolded)``: what to ask about the definitions of ``names``.
+
+    One formula for each name, whose truth under the premises is the truth of its definition.
+    That is the unfolded definition and no premise; or, where one of them is too large to write
+    out, the name itself, with ``name ↔ body`` as a premise for each definition it depends on.
+
+    Raises:
+        KeyError, NonClosedDefinition, CyclicDefinition, UnfoldDepthExceeded: as :func:`unfold`.
+    """
+    try:
+        return [], [unfold(name, definitions, max_depth=max_depth) for name in names], True
+    except UnfoldSizeExceeded:
+        pass
+    unfolder = _Unfolder(definitions, max_depth)
+    for name in names:
+        unfolder.expand(name)           # a cycle or a chain too deep is still refused
+    return ([Iff(Atom(used, ()), definitions[used]) for used in sorted(unfolder.done)],
+            [Atom(name, ()) for name in names], False)
+
+
+def _prove_within(goal: Node, premises: Sequence[Node], deadline: Optional[float],
+                  backends: Optional[Sequence[str]], options: dict):
+    """:func:`api.prove` with the time that is left until ``deadline``."""
+    from .. import api  # lazy: avoids importing the whole facade at module load
+
+    left = remaining_ms(deadline)
+    assert left is not None
+    return api.prove(goal, premises, timeout=max(1, int(left)), backends=backends, **options)
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +661,11 @@ class SatisfiabilityResult:
             from a definitional cycle); ``unfolded`` is ``None`` in this case.
             This is its own PROVEN-defect status, not folded into
             ``"unknown"`` — see :func:`find_cycles`.
+
+    ``unfolded`` is the formula the verdict is about. It is also ``None`` where
+    it is too large to write out (:data:`DEFAULT_MAX_NODES`): the question was
+    then asked with the definitions as premises (see the module docstring), and
+    a ``witness`` values the defined names as well.
     """
 
     name: str
@@ -483,7 +711,12 @@ def check_satisfiable(name: str, definitions: Definitions, *,
     of that chain, so this one call already uses both routes the finder and
     the prover can offer.
 
-    ``backends``/``timeout``/``**options`` are forwarded verbatim to
+    An unfolded definition that is too large to write out is asked about through
+    premises ``name ↔ body`` instead (see the module docstring). ``timeout`` is
+    the budget of the call: what unfolding leaves of it goes to
+    :func:`~unicode_logic_kit.api.prove`.
+
+    ``backends``/``**options`` are forwarded verbatim to
     :func:`~unicode_logic_kit.api.prove` — as there, extra ``options`` (e.g.
     ``max_steps=``) are sent to EVERY backend in the chain, so only combine
     them with an explicit single-backend ``backends=[...]`` list unless every
@@ -498,8 +731,9 @@ def check_satisfiable(name: str, definitions: Definitions, *,
         raise KeyError(
             f"check_satisfiable: {name!r} is not a defined name "
             f"(known: {sorted(definitions)})")
+    deadline = instant(timeout)
     try:
-        unfolded = unfold(name, definitions, max_depth=max_depth)
+        premises, [formula], written_out = _question([name], definitions, max_depth)
     except CyclicDefinition as exc:
         return SatisfiabilityResult(name=name, status="cyclic", unfolded=None,
                                     witness=None, backend=None, detail=str(exc))
@@ -514,9 +748,8 @@ def check_satisfiable(name: str, definitions: Definitions, *,
         return SatisfiabilityResult(name=name, status="unknown", unfolded=None,
                                     witness=None, backend=None, detail=str(exc))
 
-    from .. import api  # lazy: avoids importing the whole facade at module load
-
-    verdict = api.prove(Not(unfolded), timeout=timeout, backends=backends, **options)
+    unfolded = formula if written_out else None
+    verdict = _prove_within(Not(formula), premises, deadline, backends, options)
     if verdict.status == PROVED:
         return SatisfiabilityResult(
             name=name, status="unsatisfiable", unfolded=unfolded, witness=None,
@@ -613,7 +846,8 @@ def check_subsumption(sub: str, sup: str, definitions: Definitions, *,
     Both definitions are unfolded (see :func:`unfold`), and
     :func:`unicode_logic_kit.api.prove` is asked to decide
     ``unfold(sub) -> unfold(sup)`` (empty premises: a plain validity check of
-    the implication) over its FOL backend chain. A ``"refuted"`` result is
+    the implication; for definitions too large to write out, see
+    :func:`check_satisfiable`) over its FOL backend chain. A ``"refuted"`` result is
     NEVER handed back without a countermodel: if the chain's own
     :class:`~unicode_logic_kit.atp.protocol.Verdict` reports REFUTED but (for
     some backend combination) carries no witness, :func:`api.countermodel`
@@ -621,7 +855,8 @@ def check_subsumption(sub: str, sup: str, definitions: Definitions, *,
     the result is downgraded to ``"unknown"`` rather than asserting an
     unwitnessed refutation (see :class:`SubsumptionResult`'s invariant).
 
-    ``backends``/``timeout``/``**options`` are forwarded verbatim to
+    ``timeout`` is the budget of the call, unfolding included;
+    ``backends``/``**options`` are forwarded verbatim to
     :func:`~unicode_logic_kit.api.prove` — see :func:`check_satisfiable`'s
     docstring for the same caveat about mixing ``**options`` with a
     multi-backend chain.
@@ -637,9 +872,9 @@ def check_subsumption(sub: str, sup: str, definitions: Definitions, *,
                 f"check_subsumption: {role}={class_name!r} is not a defined name "
                 f"(known: {sorted(definitions)})")
 
+    deadline = instant(timeout)
     try:
-        unfolded_sub = unfold(sub, definitions, max_depth=max_depth)
-        unfolded_sup = unfold(sup, definitions, max_depth=max_depth)
+        premises, [holds_sub, holds_sup], _ = _question([sub, sup], definitions, max_depth)
     except CyclicDefinition as exc:
         return SubsumptionResult(sub=sub, sup=sup, status="cyclic", verdict=None,
                                  countermodel=None, explanation=str(exc))
@@ -652,10 +887,8 @@ def check_subsumption(sub: str, sup: str, definitions: Definitions, *,
         return SubsumptionResult(sub=sub, sup=sup, status="unknown", verdict=None,
                                  countermodel=None, explanation=str(exc))
 
-    from .. import api  # lazy, matching check_satisfiable
-
-    goal = Implies(unfolded_sub, unfolded_sup)
-    verdict = api.prove(goal, timeout=timeout, backends=backends, **options)
+    goal = Implies(holds_sub, holds_sup)
+    verdict = _prove_within(goal, premises, deadline, backends, options)
 
     if verdict.status == PROVED:
         return SubsumptionResult(
@@ -673,7 +906,10 @@ def check_subsumption(sub: str, sup: str, definitions: Definitions, *,
             # case). Try the dedicated countermodel search once before
             # conceding — see the module/class docstrings for why an
             # unwitnessed "refuted" is never acceptable here.
-            cm_result = api.countermodel(goal, timeout=timeout, backends=backends)
+            from .. import api  # lazy, as in _prove_within
+            left = remaining_ms(deadline)
+            cm_result = api.countermodel(goal, premises, timeout=max(1, int(left or 0)),
+                                         backends=backends)
             countermodel = cm_result.model if cm_result.found else None
         if countermodel is None:
             return SubsumptionResult(

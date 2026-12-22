@@ -87,17 +87,19 @@ not a guess, it is deduction, and reporting it as ``None`` would itself be
 the dishonest choice (silently downgrading a proven answer to "unknown").
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple
 
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function, Atom,
-    Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Not, And, Or, Xor, Implies, Iff, Quantifier, SortedQuantifier,
 )
+from ..fol._truth_constants import truth_value
 from ..fol.signature import Signature
 from ..semantics.modelfinder import MAX_CANDIDATES, find_model
 from ..semantics.tarski import Structure
 from ..atp.protocol import PROVED, REFUTED
+from .canonical import _alpha_normalize
 from .explain import explain_countermodel
 from .._deadline import time_limited
 
@@ -185,6 +187,11 @@ class MinimalModelResult:
 # may still coincide there, and so they may here. Any drift between the two
 # readings would mean the model checker and the generality analysis disagree
 # about what the same formula says.
+#
+# Every node that introduces an existential variable is one: ∃x and the sorted
+# ∃x:S (which model_eval refuses, having no sorts). A counting quantifier is
+# none in either module: its witnesses are distinct by definition, and an ∃
+# inside its matrix is distinct from the ∃s around it.
 
 _NEGATIVE_NODES = (Not, Implies, Iff, Xor)
 _COMPARISONS = frozenset({"=", "≠", "<", ">", "≤", "≥"})
@@ -200,10 +207,10 @@ _EXISTS = ("exists", "∃")
 
 
 def _is_exists(node: Node) -> bool:
-    return isinstance(node, Quantifier) and node.type in _EXISTS
+    return isinstance(node, (Quantifier, SortedQuantifier)) and node.type in _EXISTS
 
 
-def _with_all_different(formula: Node, enclosing: Tuple[str, ...] = ()) -> Node:
+def _with_all_different(formula: Node) -> Node:
     """``formula`` with the all_different convention written out as ≠ atoms.
 
     Each ``∃v`` gains, INSIDE its own scope, one ``u ≠ v`` for every
@@ -215,16 +222,29 @@ def _with_all_different(formula: Node, enclosing: Tuple[str, ...] = ()) -> Node:
     "two parameters differ": it would leave the existentials it was written
     for free to coincide, and only force the domain to have two elements.
 
+    An atom names the variable of an outer binder by its name, so a binder in
+    between that re-uses the name would take it (``u ≠ u`` for ``∃u (… ∃u …)``):
+    the bound variables get different names first wherever two binders share one.
+
     A formula with no nested existentials comes back unchanged, so the
     convention costs nothing where it says nothing.
     """
+    bound = [node.variable.name for node in formula.walk()
+             if isinstance(getattr(node, "variable", None), Variable)]
+    if len(set(bound)) < len(bound):
+        formula = _alpha_normalize(formula)
+    return _distinct_from(formula, ())
+
+
+def _distinct_from(formula: Node, enclosing: Tuple[str, ...]) -> Node:
+    """:func:`_with_all_different` below the existentials ``enclosing``."""
     if _is_exists(formula):
         name = formula.variable.name
-        inner = _with_all_different(formula.formula, enclosing + (name,))
+        inner = _distinct_from(formula.formula, enclosing + (name,))
         for outer in enclosing:
             inner = And(inner, Atom("≠", [Variable(outer), Variable(name)]))
-        return Quantifier(formula.type, formula.variable, inner)
-    return formula.map_children(lambda child: _with_all_different(child, enclosing))
+        return replace(formula, formula=inner)
+    return formula.map_children(lambda child: _distinct_from(child, enclosing))
 
 
 def _closed_form_size(formula: Node) -> Optional[int]:
@@ -232,9 +252,12 @@ def _closed_form_size(formula: Node) -> Optional[int]:
     searched — or ``None`` when the formula is outside the fragment where
     that is provable.
 
-    **Fragment**: a chain of existential quantifiers over a matrix built only
-    from atoms, ∧ and ∨, with no comparison atom (``= ≠ < > ≤ ≥``) and no
-    :class:`~unicode_logic_kit.fol.nodes.Number` anywhere.
+    **Fragment**: a chain of (unsorted) existential quantifiers over a matrix
+    built only from atoms, ∧ and ∨, with no comparison atom (``= ≠ < > ≤ ≥``)
+    and no :class:`~unicode_logic_kit.fol.nodes.Number` anywhere, that is true
+    when all its atoms are. The truth constants are no atoms in this sense: ⊤ is
+    true and ⊥ false in every structure, so ``P(x) ∧ ⊥`` is outside (it has no
+    model) and ``P(x) ∨ ⊥`` inside.
 
     **Claim**: for such a formula with ``n`` existentially bound variables,
     the smallest structure satisfying it under all_different has exactly
@@ -247,8 +270,8 @@ def _closed_form_size(formula: Node) -> Optional[int]:
     ``v_i ↦ d_i``, interpret every predicate of arity ``k`` as ``D^k``, every
     function as the constant ``d_1``, every constant as ``d_1``. Every atom
     of the matrix is then true — every argument denotes an individual of
-    ``D``, and the predicate holds of every tuple — and a matrix built from
-    true atoms by ∧ and ∨ alone is true. ∎
+    ``D``, and the predicate holds of every tuple — and the matrix is true when
+    all its atoms are, by the last condition of the fragment. ∎
 
     The fragment conditions are exactly the proof's load-bearing
     assumptions, which is why each is checked rather than assumed: a
@@ -269,6 +292,7 @@ def _closed_form_size(formula: Node) -> Optional[int]:
             return None
         count += 1
         node = node.formula
+    matrix = node
     for part in node.walk():
         if isinstance(part, (Quantifier, Number)) or isinstance(part, _NEGATIVE_NODES):
             return None
@@ -276,7 +300,16 @@ def _closed_form_size(formula: Node) -> Optional[int]:
             return None
         if not isinstance(part, (Atom, And, Or, Variable, Constant, Function)):
             return None
-    return max(count, 1)
+    return max(count, 1) if _true_when_every_atom_is(matrix) else None
+
+
+def _true_when_every_atom_is(matrix: Node) -> bool:
+    """The value of a matrix of atoms, ∧ and ∨ where every atom but ⊥ is true."""
+    if isinstance(matrix, And):
+        return _true_when_every_atom_is(matrix.left) and _true_when_every_atom_is(matrix.right)
+    if isinstance(matrix, Or):
+        return _true_when_every_atom_is(matrix.left) or _true_when_every_atom_is(matrix.right)
+    return truth_value(matrix) is not False
 
 
 def _saturated_witness(formula: Node, size: int) -> Structure:
@@ -288,7 +321,7 @@ def _saturated_witness(formula: Node, size: int) -> Structure:
     functions = {}
     constants = {}
     for part in formula.walk():
-        if isinstance(part, Atom):
+        if isinstance(part, Atom) and truth_value(part) is None:
             arity = len(part.args)
             predicates[(part.predicate, arity)] = (
                 True if arity == 0
