@@ -33,6 +33,8 @@ print(lean.to_lean_fol(syllogism))
 #   -- uninterpreted, EXPLICITLY NONEMPTY individual type `Ind` and
 #   -- uninterpreted predicates/functions/constants declared as `axiom`s.
 #   -- '=' / '≠' are the uninterpreted predicates feq / fneq, NOT Lean's `=`.
+#   -- The names below live in a namespace of their own: none meets a name of Lean's library.
+#   namespace UFK
 #
 #   axiom Ind : Type
 #   axiom Ind_nonempty : Nonempty Ind
@@ -54,6 +56,22 @@ say what one stands for, so a free variable of an asserted formula is refused by
 name (`NotImplementedError`). State the parameter with a constant, or bind it
 with a quantifier. A theorem keeps the universal closure, which for one formula
 with no premise is the parameter reading itself.
+
+## Names
+
+The declarations stand in the namespace `UFK`, so a predicate `Id` or the
+kit's own `Measure` term is `UFK.id` / `UFK.measure` and not a second declaration
+of a name that Lean's library already has. The namespace is left open to the
+end of the file, so text you append can use the names as they are printed. A
+name that is a keyword of Lean (`example`, `export`, `repeat`) takes a numbered
+variant (`example_2`), and so does the second of two symbols with one spelling.
+
+```python
+from unicode_logic_kit.fol.nodes import Atom, Constant
+
+text = lean.to_lean_fol(Atom("Example", [Constant("a")]))
+"axiom example_2 : Ind → Prop" in text       # → True
+```
 
 ## The one real semantic trap: non-empty domains
 
@@ -95,7 +113,9 @@ world type (`World` / `World_nonempty`).
 By default `=` / `≠` are the *uninterpreted* predicates `feq` / `fneq` — not
 Lean's own `=` — matching the toolkit-wide HOL convention
 (`hol.classical`, `qml.to_thf_modal`). Pass `native_equality=True` for Lean's
-own built-in, axiom-free `=` / `≠` instead:
+own built-in, axiom-free `=` / `≠` instead. The flag is about the `=` / `≠` you
+wrote: that the two witnesses of `∃≥2 x P(x)` are different belongs to the
+quantifier, and is always Lean's `≠`:
 
 ```python
 from unicode_logic_kit.fol.nodes import Constant, Atom
@@ -152,7 +172,9 @@ from unicode_logic_kit.fol.nodes import Atom, Implies, Box
 p, q = Atom("p", ()), Atom("q", ())
 k_axiom = Implies(Box(Implies(p, q)), Implies(Box(p), Box(q)))
 print(lean.to_lean_modal_k(k_axiom))
-# → ... axiom World : Type
+# → ... namespace UFK
+#
+#       axiom World : Type
 #       axiom World_nonempty : Nonempty World
 #       instance : Nonempty World := World_nonempty
 #
@@ -171,7 +193,9 @@ print(lean.to_lean_modal_k(k_axiom))
 
 `Box`/`Diamond` translate the standard clauses `⟦□φ⟧w = ∀v, R w v → ⟦φ⟧v` /
 `⟦◇φ⟧w = ∃v, R w v ∧ ⟦φ⟧v`, and every distinct ground atom gets its own
-`World → Prop` valuation axiom.
+`World → Prop` valuation axiom. Two different atoms that print alike (`P(1)` with
+the numeral and with a constant named `1`) and identity atoms are refused by
+name: a letter has no terms, so `a = a` would not be valid as one.
 
 ### Validating the encoding, two ways
 

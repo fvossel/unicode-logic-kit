@@ -559,7 +559,7 @@ clash = to_isabelle_so(p("∃P P(x) ∧ ∀x Q(x)"), name="Clash")   # the free 
 
 ### Equality and uninterpreted relations
 
-In both exports equality `=` / `≠` is an *uninterpreted* relation (`feq` / `fneq`), not primitive HOL identity — add reflexivity / Leibniz axioms in the prover if you need true identity.
+In both exports equality `=` / `≠` is by default an *uninterpreted* relation (`feq` / `fneq`), not primitive HOL identity. Pass `native_equality=True` for the target's own identity, as in the first-order exporters; the sentence `dependence_to_eso` builds needs it, because it states with `=` that a choice is a function.
 
 ```python
 # Exporting a formula with equality
@@ -567,12 +567,22 @@ f_eq = p("∀x (x = x)")
 thf = to_thf_so(f_eq)
 print("feq" in thf)   # → True  (= becomes the uninterpreted feq)
 
-# The exported problem is *not* automatically reflexive
-# You would need to add an axiom: ∀x. feq(x, x)
-# (The first-order exporters to_thf_fol / to_isabelle_fol take
-#  native_equality=True for built-in identity; these two do not.)
+# The exported problem is *not* automatically reflexive;
+# with native_equality=True it is
+"( X = X )" in to_thf_so(f_eq, native_equality=True)   # → True
 thy_eq = to_isabelle_so(f_eq, name="Reflexivity")
 print("feq" in thy_eq)  # → True
+```
+
+### Cardinalities in Isabelle
+
+`to_isabelle_so` writes `|{x : φ}|` with HOL's `card`. HOL gives an infinite set the cardinality `0`, and the type `i` can be infinite, so a comparison with a number says next to it what an infinite set does: it has more elements than every number. A bound that is no natural number is rounded to the natural comparison that means the same, and two cardinalities are compared by a bijection or an injection:
+
+```python
+lemma = lambda text: next(l for l in to_isabelle_so(p(text)).splitlines() if l.startswith("lemma"))
+lemma("|{x : P(x)}| = 0")                # → 'lemma "((finite {x::i. (p x)}) \\<and> ((card {x::i. (p x)}) = 0))"'
+lemma("|{x : P(x)}| > 2.5")              # → 'lemma "((\\<not> (finite {x::i. (p x)})) \\<or> ((card {x::i. (p x)}) > 2))"'
+lemma("|{x : P(x)}| = |{x : Q(x)}|")     # → 'lemma "(\\<exists>f::i \\<Rightarrow> i. (bij_betw f {x::i. (p x)} {x::i. (q x)}))"'
 ```
 
 ## Second-order modal logic

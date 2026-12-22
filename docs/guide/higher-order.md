@@ -501,7 +501,7 @@ thf_next = to_thf_modal_full(nxt, frame="K")
 print("tnext" in thf_next)          # → True
 ```
 
-`to_thf_modal_full` also takes `temporal_closure=` (default `True`) for parity with the Isabelle emitter's own temporal treatment: opt out with `temporal_closure=False` to drop the `t_refl` / `t_trans` closure axioms while keeping the `tnext ⊆ t` link between the one-step and henceforth relations:
+`to_thf_modal_full` also takes `temporal_closure=` (default `True`) for parity with the Isabelle emitter's own temporal treatment: opt out with `temporal_closure=False` to drop the closure axioms `t_refl` / `t_trans` and `t_in_tnext_star`, which says that `t` is no more than the closure, while keeping the `tnext ⊆ t` link between the one-step and henceforth relations:
 
 ```python
 default_closure = to_thf_modal_full(temporal, frame="K")
@@ -611,7 +611,7 @@ print('lemma modal_goal:' in sample)                 # → True
 
 ## Intuitionistic logic: the GMT translation
 
-`to_thf_intuitionistic` / `to_isabelle_intuitionistic` route an intuitionistic propositional formula through the **Gödel–McKinsey–Tarski** box-translation into S4 and then the alethic SSE, so emitted theorem-hood matches intuitionistic validity. The translation itself is exposed as `gmt_translate`, and its decidable S4 oracle as `gmt_is_s4_valid`.
+`to_thf_intuitionistic` / `to_isabelle_intuitionistic` route an intuitionistic propositional formula through the **Gödel–McKinsey–Tarski** box-translation into S4 and then the alethic SSE, so emitted theorem-hood matches intuitionistic validity. The translation itself is exposed as `gmt_translate`, and its S4 oracle (Z3) as `gmt_is_s4_valid`, whose `True` is a proof and whose `False` can be a time-out. Each distinct atom is one letter, its arguments included: `P(a)` and `P(b)` are two.
 
 ```python
 from unicode_logic_kit import MSFLParser
@@ -649,7 +649,7 @@ print("trans" in thf_peirce)           # → True   (S4 ⇒ transitive)
 print("mbox" in thf_peirce)            # → True   (every connective is boxed)
 ```
 
-For a **valid** formula the Isabelle theory carries a real, Isabelle-checked proof (gated on `gmt_is_s4_valid`); a non-theorem is left on `oops`:
+For a **valid** formula the Isabelle theory carries a real, Isabelle-checked proof (gated on `atp.lj.int_prove`, a decision procedure); a non-theorem is left on `oops`, and so is a formula the procedure has not decided within `timeout=` milliseconds, with a comment that says so:
 
 ```python
 isa_valid = to_isabelle_intuitionistic(p("P → P"))
@@ -762,7 +762,7 @@ print(v.status, v.frame, v.method)    # → VALID T blast
 ```
 
 - **Locating Isabelle.** `find_isabelle()` looks at an explicit path, then `UFK_ISABELLE_HOME` / `ISABELLE_HOME`, then `isabelle` on `PATH`, then a light scan of standard install locations (no path is hard-coded). **Linux/macOS is the primary path** — `isabelle` is invoked directly; **Windows** is also supported, with the build routed through Isabelle's bundled Cygwin automatically (path translation + launcher exec-bit fixup), exposed as the `cygwin_bash` field of `IsabelleInstall`.
-- **Counter-models.** An `INVALID` verdict in the propositional alethic fragment carries a concrete Kripke counter-model in `ModalVerdict.countermodel`, reconstructed from `satisfies_modal` (`isabelle build` does not echo nitpick's model). For `Always`/`Eventually` together with `Next`, the refute theory defines the henceforth relation as the reflexive-transitive closure of the one-step relation, so the closure fragment is genuinely refuted rather than left `UNKNOWN`.
+- **Counter-models.** An `INVALID` verdict in the propositional alethic fragment carries a concrete Kripke counter-model in `ModalVerdict.countermodel`, found by the labelled modal tableau and confirmed by `satisfies_modal` (`isabelle build` does not echo nitpick's model); the search for it has a short limit of its own, and `countermodel` is `None` when it ends there. For `Always`/`Eventually` together with `Next`, the refute theory defines the henceforth relation as the reflexive-transitive closure of the one-step relation, so the closure fragment is genuinely refuted rather than left `UNKNOWN`.
 - **Which logic the verdict is about.** `frame=`, `mode=`, `systems=`, `temporal_closure=` and `bridges=` all select a class of models, and every one of them is forwarded to *both* emitted theories and to the `using` axiom list. That is not tidiness: the two steps decide opposite questions, so an option reaching only the prove step would degrade to `UNKNOWN`, while one reaching only the refute step would let nitpick certify a "genuine" counter-model that is not in the requested class at all — a false `INVALID`.
 
 So opting into a cross-family bridge flips the verdict rather than half of it — the axiom lands in the proof battery *and* in nitpick's theory:
