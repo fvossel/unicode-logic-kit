@@ -51,9 +51,10 @@ def size_of(name, comparison, n, sort=None):
 # A sort is a set.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("universe", [[1, 1], (1, 1, 1), iter([1, 1]), {1}], ids=str)
+@pytest.mark.parametrize("universe", [lambda: [1, 1], lambda: (1, 1, 1), lambda: iter([1, 1]), lambda: {1}],
+                         ids=["list", "tuple", "iterator", "set"])
 def test_a_repeated_element_of_a_sort_is_one_individual(universe):
-    s = Structure([1, 1, 2], sorts={"S": universe})
+    s = Structure([1, 1, 2], sorts={"S": universe()})
     assert s.sorts["S"] == (1,)
     assert structure_violations(s) == []
     # S = {1}: one element, so "at least two" fails and "exactly one" holds, for the counting

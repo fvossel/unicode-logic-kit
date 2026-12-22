@@ -38,7 +38,7 @@ CHAINS = ["∃x ∃y R(x, y)", "∃x ∃y R(y, x)", "∃y ∃x R(x, y)", "∃x �
 
 
 @pytest.mark.parametrize("chain", CHAINS)
-@pytest.mark.parametrize("relation", subsets(PAIRS), ids=str)
+@pytest.mark.parametrize("relation", subsets(PAIRS), ids=lambda r: str(sorted(r)))
 def test_a_chain_under_a_binder_of_its_name_is_the_closed_sentence(chain, relation):
     for members in subsets(AB):
         structure = FiniteStructure(domain=AB, extensions={
