@@ -994,6 +994,7 @@ carrying a `SpanMap` (see "Source spans" above) across it, and
 .. autosummary::
    :nosignatures:
 
+   CHEMLOG_GROUPS
    CHEMLOG_TO_PAPER
    PAPER_TO_CHEMLOG
 ```

@@ -35,7 +35,9 @@ oxygen of a deprotonated phosphate) still gets that predicate POPULATED by
 ``mol_to_structure`` (its atom loop adds such keys on demand — see that
 module's docstring), but ``CHEMLOG_SIGNATURE.validate()`` / ``api.check``
 will then honestly report it as an UNDECLARED predicate rather than
-silently accepting anything shaped like ``charge_m<N>``. This is the kit's
+silently accepting anything shaped like ``charge_m<N>``. (A formula can name
+such a predicate: :mod:`.interop` maps the whole family back from the spelling
+of the TPTP importer, so the check against a structure works.) This is the kit's
 loud-refusal convention applied to the signature itself: widening the
 declared range is a caller's explicit choice
 (``CHEMLOG_SIGNATURE.merge(Signature.from_dict({"predicates": {"charge_m2": 1}}))``),
@@ -47,12 +49,12 @@ only one kind of individual, "atom"), so there is nothing for a sort
 declaration to distinguish.
 """
 
-from typing import Dict
+from typing import Dict, Tuple
 
 from ..fol.signature import Signature, PredicateDecl
 from . import _naming
 
-__all__ = ["CHEMLOG_SIGNATURE", "CHEMLOG_TO_PAPER", "PAPER_TO_CHEMLOG",
+__all__ = ["CHEMLOG_SIGNATURE", "CHEMLOG_GROUPS", "CHEMLOG_TO_PAPER", "PAPER_TO_CHEMLOG",
            "to_paper_naming", "to_chemlog_naming"]
 
 #: The ChemLog (TPTP-style) vocabulary as a first-class kit :class:`Signature`
@@ -62,13 +64,21 @@ CHEMLOG_SIGNATURE = Signature(predicates={
     for name, arity in _naming.chemlog_predicate_arities().items()
 })
 
+#: The predicates of :data:`CHEMLOG_SIGNATURE` by chemical role (``"atom_types"``,
+#: ``"any_atom"``, ``"hydrogen_count"``, ``"charge"``, ``"chirality"``, ``"bonds"``,
+#: ``"molecule_global"``, ``"computed"``), each in exactly one group. ``"computed"`` holds
+#: the predicates a structure decides on demand instead of storing them.
+CHEMLOG_GROUPS: Dict[str, Tuple[str, ...]] = _naming.chemlog_predicate_groups()
+
 #: ChemLog-spelling predicate name -> the camelCase prose spelling of the
 #: SAME predicate (e.g. ``"has_3_hs" -> "has3Hs"``, ``"bSINGLE" ->
 #: "singleBond"``). Covers exactly the predicates :data:`CHEMLOG_SIGNATURE`
 #: declares MINUS ``has_bond_to`` (the prose scheme names no second
 #: bond-existence relation — see :mod:`._naming`) and minus the five
 #: computed predicates (``in_ring`` etc. — scheme-invariant, so an alias
-#: entry would be a no-op; see :mod:`._naming`'s closing paragraph).
+#: entry would be a no-op; see :mod:`._naming`'s closing paragraph). The members
+#: of the hydrogen-count and charge families beyond the declared ones have no
+#: entry here; :func:`to_paper_naming` translates them too.
 CHEMLOG_TO_PAPER: Dict[str, str] = dict(_naming.CHEMLOG_TO_PAPER)
 
 #: The inverse of :data:`CHEMLOG_TO_PAPER`.
@@ -78,12 +88,16 @@ PAPER_TO_CHEMLOG: Dict[str, str] = dict(_naming.PAPER_TO_CHEMLOG)
 def to_paper_naming(chemlog_name: str) -> str:
     """Translate a ChemLog-spelled predicate name to its prose spelling.
 
-    Raises :class:`KeyError` (naming the symbol) for a predicate outside
-    :data:`CHEMLOG_TO_PAPER`'s domain — either not part of the ChemLog
-    vocabulary at all, or one of the two documented exclusions above
-    (``has_bond_to``, or a computed predicate, which needs no translation
-    since it is spelled identically already).
+    Covers :data:`CHEMLOG_TO_PAPER` and every hydrogen-count and charge
+    predicate a molecule can need (``has_4_hs`` is ``has4Hs``). Raises
+    :class:`KeyError` (naming the symbol) for any other predicate — either not
+    part of the ChemLog vocabulary at all, or one of the two documented
+    exclusions above (``has_bond_to``, or a computed predicate, which needs no
+    translation since it is spelled identically already).
     """
+    alias = _naming.open_family_alias(chemlog_name, _naming.CHEMLOG, _naming.PAPER)
+    if alias is not None:
+        return alias
     try:
         return CHEMLOG_TO_PAPER[chemlog_name]
     except KeyError:
@@ -101,6 +115,9 @@ def to_chemlog_naming(paper_name: str) -> str:
     Inverse of :func:`to_paper_naming`; raises :class:`KeyError` on the same
     terms.
     """
+    alias = _naming.open_family_alias(paper_name, _naming.PAPER, _naming.CHEMLOG)
+    if alias is not None:
+        return alias
     try:
         return PAPER_TO_CHEMLOG[paper_name]
     except KeyError:
