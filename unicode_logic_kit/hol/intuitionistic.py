@@ -438,9 +438,9 @@ def gmt_validity_matches_int_valid(formula: Node, max_worlds: int = 3,
     taken from the labelled S4 tableau (:func:`~unicode_logic_kit.atp.modal_tableau.modal_decide`),
     which answers it with a verified Kripke countermodel.
 
-    Raises:
-        SearchTimeout: neither Z3 nor the tableau decided the translation, each within
-            ``timeout`` milliseconds. The two sides then neither agree nor disagree.
+    When neither Z3 nor the tableau decides the translation, each within ``timeout``
+    milliseconds, the two sides neither agree nor disagree, and the call ends with
+    ``SearchTimeout`` (a ``TimeoutError``).
     """
     from unicode_logic_kit.atp.modal_tableau import modal_decide
     from unicode_logic_kit.semantics.intuitionistic import int_valid
