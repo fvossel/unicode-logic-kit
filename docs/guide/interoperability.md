@@ -203,11 +203,30 @@ print(opted_in.to_unicode_str())
 ```
 
 Passing `negation_as_failure="classical"` is you asserting that the assumption
-holds for your program.
+holds for your program. `not(G)` is read like `\+ G`.
+
+`\+ G` fails as soon as *any* instance of `G` is provable, so a variable that only
+the negated goal uses is quantified inside the negation:
+
+```python
+childless = parse_prolog_clause(
+    "childless(X) :- person(X), \\+ parent(X, Y).", mode="body",
+    negation_as_failure="classical")
+print(childless.to_unicode_str())
+# → Person(x) ∧ ¬∃y Parent(x, y)
+```
+
+A variable that gets its value only from a goal *after* the negation, or in one
+branch of a `;` before it, has no reading that Prolog's left-to-right order and the
+formula share; the clause is refused, naming the variable.
 
 ### What it refuses, and why
 
-The cut, if-then, `is`, `=..` and list terms are refused **by name**:
+`true` is read as `⊤` and `fail` / `false` as `⊥`. Every other predicate Prolog
+defines itself (`atom/1`, `call/N`, `forall/2`, `write/1`, …) is refused by name, as a
+goal and as a head: in a program it is never the user's own. The name and the number
+of arguments decide, so `atom(X, Y)` is an ordinary predicate. The cut, if-then, `is`,
+`=..` and list terms are refused **by name** as well:
 
 ```python
 from unicode_logic_kit import parse_prolog_clause
@@ -317,6 +336,12 @@ except PrologExportError as exc:
 print(formula_to_prolog_clause(node, negation_as_failure="classical"))
 # → p(V0) :- q(V0), \+ r(V0).
 ```
+
+A negated atom is written behind the goals that give its variables a value, and
+`¬∃y A` is `\+ A` with a variable of its own. A negated atom with a variable that no
+positive goal gives a value (`Person(x) ∧ ¬Parent(x, y) → Childless(x)`) is refused:
+its `\+` goal would say `¬∃y`. So is a predicate whose Prolog name is a built-in's,
+such as `Atom(x)`, which would be written `atom(X)`: rename it before exporting.
 
 `formula_to_prolog_program` renders several clauses at once, splitting a
 top-level `∧` the way `parse_prolog_program` reads several clauses back

@@ -76,6 +76,22 @@ oracle) is exactly why the opt-in exists rather than a silent default: passing
 ``negation_as_failure="classical"`` is the caller asserting that their program
 is, or will be run as, complete for every negated predicate.
 
+**A negated goal is written where its variables have a value.** ``\\+ G`` fails as soon as
+ANY instance of ``G`` is provable, so on a complete program ``\\+ parent(X, Y)`` is
+``¬∃y Parent(x, y)`` when nothing has given ``Y`` a value. ``¬∃y Parent(x, y)`` is therefore
+exported as exactly that goal, with a variable of its own, and ``¬Parent(x, y)`` only behind
+the positive goals that bind ``x`` and ``y``. The goals of a conjunction keep their order,
+except that a negated goal waits for them. A variable of the head that no positive goal binds
+is one the clause is called with (``not_carbon(X) :- \\+ carbon(X)`` answers
+``not_carbon(b)``); any other variable that none binds makes the formula one that ``\\+``
+cannot say (``Person(x) ∧ ¬Parent(x, y) → Childless(x)``), and it is refused.
+
+**A predicate is never written as one of Prolog's own.** ``Atom(x)`` folds to ``atom(X)``,
+which asks Prolog whether ``X`` is an atomic term, and a clause for ``atom/1`` is rejected
+by the engine. A predicate whose name and arity are a built-in's
+(:mod:`unicode_logic_kit.fol._prolog_builtins`) is refused by name; rename it first. The truth
+constants are the goals ``true`` and ``fail`` in a body, and cannot head a clause.
+
 **Naming inverts the importer's fold exactly.** A predicate is folded to
 Prolog's lower-case-initial spelling (only the FIRST character — mirroring
 :func:`unicode_logic_kit.ilp.task.to_prolog_atom` and
@@ -126,7 +142,7 @@ clauses rather than one).
 """
 
 import re
-from typing import Iterable, List, Union
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Tuple, Union
 
 from .nodes import (
     Node, Variable, Constant, Number, Function, Atom, Not, And, Or, Implies,
@@ -134,13 +150,15 @@ from .nodes import (
 )
 from .normalforms import is_horn, _unsupported_hint
 from ._numeral_symbols import numeral_name
-from ._truth_constants import refuse_truth_constants
+from ._prolog_builtins import is_prolog_builtin
+from ._truth_constants import refuse_truth_constants, truth_value
 
 __all__ = [
     "PrologExportError", "formula_to_prolog_clause", "formula_to_prolog_program",
 ]
 
 _FORALL = ("∀", "forall")
+_EXISTS = ("∃", "exists")
 
 #: Mirrors :data:`unicode_logic_kit.fol.prolog_input._ATOM_RE` exactly (a legal
 #: BARE Prolog atom) rather than importing it — the same "duplicate a tiny
@@ -184,17 +202,24 @@ def _quote_if_needed(text: str) -> str:
 
     The escaping is the exact inverse of
     :func:`unicode_logic_kit.fol.prolog_input._unquote`: a backslash or a single
-    quote inside the content is backslash-escaped, nothing else is touched.
+    quote inside the content is backslash-escaped, a control character (a line break
+    inside a quoted atom is a syntax error for Prolog) is written as its escape, and
+    nothing else is touched.
     """
     if _ATOM_RE.fullmatch(text):
         return text
-    escaped = text.replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{escaped}'"
+    return "'" + _NEEDS_ESCAPE.sub(
+        lambda m: _ESCAPES.get(m.group(), f"\\x{ord(m.group()):x}\\"), text) + "'"
 
 
-def _predicate_text(name: str) -> str:
+_NEEDS_ESCAPE = re.compile(r"[\\'\x00-\x1f\x7f\x85\u2028\u2029]")
+_ESCAPES = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+
+
+def _predicate_text(name: str, arity: int) -> str:
     """The Prolog spelling of a kit PREDICATE name — fold the first character
-    down, then quote if the result is not a bare atom.
+    down, then quote if the result is not a bare atom; refused when the result is a
+    predicate Prolog defines itself.
 
     :func:`~unicode_logic_kit.fol.prolog_input.parse_prolog_clause` folds a
     Prolog functor's first character UP to build a predicate name (``_cap``),
@@ -219,6 +244,12 @@ def _predicate_text(name: str) -> str:
             "parsed as starting upper-case — see "
             "unicode_logic_kit.fol._identifiers) and folding it to a Prolog "
             "functor would not read back to this exact name.")
+    if is_prolog_builtin(folded, arity):
+        raise PrologExportError(
+            f"formula_to_prolog_clause: the predicate {name!r} with {arity} argument(s) would "
+            f"be written {folded}/{arity}, which is a predicate Prolog itself defines: a goal "
+            "would call that one, and a clause for it is rejected by the engine. Rename the "
+            "predicate before exporting it.")
     return _quote_if_needed(folded)
 
 
@@ -235,7 +266,22 @@ def _term_text(name: str) -> str:
     return _quote_if_needed(name)
 
 
-def _variable_names(variables) -> dict:
+class _ClauseNames(dict):
+    """``{kit Variable name -> Prolog spelling}`` for the variables of a clause (see
+    :func:`_variable_names`), plus the spellings that are left for the variables local to its
+    negated goals."""
+
+    def __init__(self, spellings: Dict[str, str], local: Iterator[str]):
+        super().__init__(spellings)
+        self.local = local
+
+    def inside(self, variables: Iterable[Variable]) -> "_ClauseNames":
+        """The names inside a negated goal that quantifies ``variables`` itself: each gets a
+        spelling no other variable of the clause has, also when the formula reuses a name."""
+        return _ClauseNames({**self, **{v.name: next(self.local) for v in variables}}, self.local)
+
+
+def _variable_names(variables, local_binders: int = 0) -> _ClauseNames:
     """``{kit Variable name -> fresh Prolog spelling}`` for one clause.
 
     Every variable becomes ``V0``, ``V1``, ... — upper-case-initial, the
@@ -248,11 +294,15 @@ def _variable_names(variables) -> dict:
     LEXICALLY (which is what ``_close`` does on re-import) reproduces this
     exact assignment order regardless of how many variables the clause has —
     so the round trip lands on the identical quantifier nesting, not merely
-    an alpha-equivalent one.
+    an alpha-equivalent one. The ``local_binders`` quantifiers inside negated goals take the
+    numbers after these.
     """
     ordered = sorted(variables, key=lambda v: v.name)
-    width = max(1, len(str(max(len(ordered) - 1, 0))))
-    return {v.name: f"V{i:0{width}d}" for i, v in enumerate(ordered)}
+    count = len(ordered) + local_binders
+    width = max(1, len(str(max(count - 1, 0))))
+    spellings = [f"V{i:0{width}d}" for i in range(count)]
+    return _ClauseNames({v.name: s for v, s in zip(ordered, spellings)},
+                        iter(spellings[len(ordered):]))
 
 
 # ---------------------------------------------------------------------------
@@ -324,15 +374,20 @@ def _check_not_comparison(atom: Atom) -> None:
             "would not round trip")
 
 
-def _render_atom(atom: Atom, names: dict) -> str:
+def _render_head(atom: Atom, names: dict) -> str:
     refuse_truth_constants(
         [atom], "formula_to_prolog_clause",
-        "Prolog's own true / fail are control goals that cannot head a clause, "
-        "and parse_prolog_clause reads them back as the ordinary predicates "
-        "True / Fail, so the clause would not round trip",
+        "Prolog's own true / fail are control goals that cannot head a clause",
         error=PrologExportError)
+    return _render_atom(atom, names)
+
+
+def _render_atom(atom: Atom, names: dict) -> str:
+    truth = truth_value(atom)
+    if truth is not None:
+        return "true" if truth else "fail"
     _check_not_comparison(atom)
-    predicate = _predicate_text(atom.predicate)
+    predicate = _predicate_text(atom.predicate, len(atom.args))
     if not atom.args:
         return predicate
     args = ", ".join(_render_term(a, names) for a in atom.args)
@@ -340,12 +395,51 @@ def _render_atom(atom: Atom, names: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Bodies: And / Or / Atom / Not(Atom)
+# Bodies: And / Or / Atom / Not(Atom) / Not(∃y Atom)
 # ---------------------------------------------------------------------------
 
-def _render_body(node: Node, names: dict, negation_as_failure: str) -> str:
+class _NotBoundYet(Exception):
+    """A negated goal has a variable without a value where it would stand."""
+
+    def __init__(self, goal: Node, variables: FrozenSet[Variable]):
+        super().__init__(goal, variables)
+        self.goal = goal
+        self.variables = variables
+
+
+def _negated_atom(node: Not) -> Tuple[List[Variable], Node]:
+    """The variables that ``¬∃y … A`` quantifies inside the negation, and ``A``."""
+    local, goal = [], node.formula
+    while isinstance(goal, Quantifier) and goal.type in _EXISTS:
+        local.append(goal.variable)
+        goal = goal.formula
+    return local, goal
+
+
+def _surely_bound(node: Node) -> FrozenSet[Variable]:
+    """The variables that have a value once the body ``node`` has succeeded."""
+    if isinstance(node, And):
+        return _surely_bound(node.left) | _surely_bound(node.right)
+    if isinstance(node, Or):
+        return _surely_bound(node.left) & _surely_bound(node.right)
+    return frozenset(free_variables(node)) if isinstance(node, Atom) else frozenset()
+
+
+def _local_binders(node: Node) -> int:
+    """How many quantifiers the negated goals of a body have."""
+    return sum(len(_negated_atom(part)[0]) for part in node.walk() if isinstance(part, Not))
+
+
+def _render_body(node: Node, names: _ClauseNames, negation_as_failure: str,
+                 bound: FrozenSet[Variable]) -> Tuple[str, FrozenSet[Variable]]:
+    """The goal(s) that say ``node``, called when the variables ``bound`` have a value, and
+    the variables that have one afterwards.
+
+    Raises:
+        _NotBoundYet: a negated goal of ``node`` needs a value for another variable.
+    """
     if isinstance(node, Atom):
-        return _render_atom(node, names)
+        return _render_atom(node, names), bound | free_variables(node)
     if isinstance(node, Not):
         if negation_as_failure != "classical":
             raise PrologExportError(
@@ -356,23 +450,25 @@ def _render_body(node: Node, names: dict, negation_as_failure: str) -> str:
                 "pass negation_as_failure='classical' to opt in (see the "
                 "module docstring for exactly when '\\+' and classical ¬ "
                 "agree, and when they do not)")
-        if not isinstance(node.formula, Atom):
+        local, goal = _negated_atom(node)
+        if not isinstance(goal, Atom):
             raise PrologExportError(
                 "formula_to_prolog_clause: only '\\+' applied to a single "
-                f"atom is exported; {type(node.formula).__name__} inside "
+                f"atom is exported; {type(goal).__name__} inside "
                 f"'\\+' ({node.to_unicode_str()!r}) is outside the accepted "
                 "fragment (parse_prolog_clause's own body grammar allows "
                 "'\\+' to nest further, but this exporter deliberately "
                 "narrows to '\\+ Atom' only)")
-        return f"\\+ {_render_atom(node.formula, names)}"
+        unbound = frozenset(free_variables(node)) - bound
+        if unbound:
+            raise _NotBoundYet(node, unbound)
+        return f"\\+ {_render_atom(goal, names.inside(local))}", bound
     if isinstance(node, And):
-        left = _render_body_operand(node.left, names, negation_as_failure, "and")
-        right = _render_body_operand(node.right, names, negation_as_failure, "and")
-        return f"{left}, {right}"
+        return _render_conjunction(_conjuncts(node), names, negation_as_failure, bound)
     if isinstance(node, Or):
-        left = _render_body_operand(node.left, names, negation_as_failure, "or")
-        right = _render_body_operand(node.right, names, negation_as_failure, "or")
-        return f"{left} ; {right}"
+        left, after_left = _render_body(node.left, names, negation_as_failure, bound)
+        right, after_right = _render_body(node.right, names, negation_as_failure, bound)
+        return f"{left} ; {right}", after_left & after_right
     raise PrologExportError(
         f"formula_to_prolog_clause: {type(node).__name__} has no Prolog body "
         f"reading{_unsupported_hint(node)} — a body may only combine facts "
@@ -380,24 +476,34 @@ def _render_body(node: Node, names: dict, negation_as_failure: str) -> str:
         "for the accepted fragment)")
 
 
-def _render_body_operand(node: Node, names: dict, negation_as_failure: str,
-                         parent: str) -> str:
-    """Render one operand of And/Or, parenthesising only where Prolog's
-    precedence (',' binds tighter than ';') would otherwise change the
-    parse: an Or nested inside an And's operand position.
+def _render_conjunction(goals: List[Node], names: _ClauseNames, negation_as_failure: str,
+                        bound: FrozenSet[Variable]) -> Tuple[str, FrozenSet[Variable]]:
+    """The goals of a conjunction in their own order, except that a goal with a negation
+    waits until its variables have a value (``∧`` has no order, Prolog's ``,`` has one).
 
-    Every other nesting (And-in-And, Or-in-Or, either under a parent Or, a
-    bare Atom or '\\+ Atom' anywhere) already parses back to the intended
-    shape without parentheses — and even where the exact associativity
+    Parentheses only where Prolog's precedence (',' binds tighter than ';') would
+    otherwise change the parse: an Or among the goals. Every other nesting already parses
+    back to the intended shape without them — and even where the exact associativity
     differs from the input tree, that difference is one
     :func:`unicode_logic_kit.eval.canonical.canonicalize` already quotients
     out (And/Or are flattened and re-sorted there), so it is never a
     round-trip risk.
     """
-    text = _render_body(node, names, negation_as_failure)
-    if parent == "and" and isinstance(node, Or):
-        return f"({text})"
-    return text
+    texts, waiting = [], list(goals)
+    while waiting:
+        refusal = None
+        for index, goal in enumerate(waiting):
+            try:
+                text, bound = _render_body(goal, names, negation_as_failure, bound)
+            except _NotBoundYet as exc:
+                refusal = refusal or exc
+                continue
+            texts.append(f"({text})" if isinstance(goal, Or) else text)
+            del waiting[index]
+            break
+        else:
+            raise refusal
+    return ", ".join(texts), bound
 
 
 # ---------------------------------------------------------------------------
@@ -435,9 +541,10 @@ def formula_to_prolog_clause(node: Node, *, negation_as_failure: str = "refuse")
             (a fact), or a bare or ``∀``-closed
             :class:`~unicode_logic_kit.fol.nodes.Implies`\\ ``(body, head)``
             (a rule) whose ``head`` is a single atom and whose ``body`` is
-            built from And/Or/Atom/``Not(Atom)`` only.
+            built from And/Or/Atom/``Not(Atom)``/``Not(∃y Atom)`` only.
         negation_as_failure: ``"refuse"`` (default) — any ``Not`` in the body
-            is refused — or ``"classical"`` to render ``Not(Atom)`` as
+            is refused — or ``"classical"`` to render ``Not(Atom)`` and
+            ``Not(∃y Atom)`` as
             ``\\+ Atom``, asserting that ``\\+`` and classical ¬ agree for
             this clause's program (see the module docstring for exactly
             when that holds).
@@ -448,7 +555,9 @@ def formula_to_prolog_clause(node: Node, *, negation_as_failure: str = "refuse")
     Raises:
         PrologExportError: ``node`` is outside the accepted fragment, its
             head has a variable not bound by its body (not range-restricted),
-            a predicate/constant/function name cannot be rendered soundly, or
+            a negated atom has a variable that no positive goal binds,
+            a predicate/constant/function name cannot be rendered soundly (a predicate
+            Prolog itself defines among them), or
             ``negation_as_failure`` is not one of the documented values.
 
     Example:
@@ -468,7 +577,7 @@ def formula_to_prolog_clause(node: Node, *, negation_as_failure: str = "refuse")
 
     if isinstance(matrix, Atom):
         names = _variable_names(free_variables(matrix))
-        return _render_atom(matrix, names) + "."
+        return _render_head(matrix, names) + "."
 
     if isinstance(matrix, Implies):
         body, head = matrix.left, matrix.right
@@ -488,9 +597,22 @@ def formula_to_prolog_clause(node: Node, *, negation_as_failure: str = "refuse")
                 "head variable does not mean what the universally-quantified "
                 "formula meant (Prolog would leave it ranging over every "
                 "value at that argument position instead)")
-        names = _variable_names(free_variables(matrix))
-        body_text = _render_body(body, names, negation_as_failure)
-        head_text = _render_atom(head, names)
+        names = _variable_names(free_variables(matrix), _local_binders(body))
+        head_text = _render_head(head, names)
+        # A head variable that a positive goal binds is not taken as given: a negated goal
+        # waits for that goal, so the clause also answers a call that leaves it open.
+        given = frozenset(free_variables(head)) - _surely_bound(body)
+        try:
+            body_text, _ = _render_body(body, names, negation_as_failure, given)
+        except _NotBoundYet as exc:
+            unbound_str = ", ".join(sorted(v.name for v in exc.variables))
+            raise PrologExportError(
+                f"formula_to_prolog_clause: the variable(s) {unbound_str} of "
+                f"{exc.goal.to_unicode_str()!r} occur in no positive goal that could give them "
+                "a value before it: '\\+ G' fails as soon as ANY instance of G is provable, so "
+                "the clause would say ¬∃ where the formula says ∃ ¬. Quantify the variable "
+                "inside the negation (¬∃y …) if that is what is meant, or add a positive goal "
+                "that ranges over it.") from None
         return f"{head_text} :- {body_text}."
 
     hint = _unsupported_hint(matrix)
