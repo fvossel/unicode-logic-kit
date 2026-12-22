@@ -88,6 +88,13 @@ against future redeclaration, but never applied, so a formula that tries to
 use it as an operator still fails to parse, just at that later point rather
 than at the declaration.
 
+A command outside the lists says how Prover9 searches, not what the problem is.
+`set`, `clear`, `assign`, `op` and the term orderings (`lex`, `function_order`,
+`predicate_order`) are read or skipped; `if(Prover9). ... end_if.` and
+`if(Mace4). ... end_if.`, which the Prover9 GUI writes, are conditional input: the
+first block belongs to the file, the second does not. Every other command
+(`redeclare`, `skolem`, `list(weights)`, …) is refused by name.
+
 A quantifier binds the symbol it names, whatever its case (`all x P(x)` and
 `all X P(X)` are one formula). A name that no quantifier binds is a variable or a
 constant by the convention of the file, and the reader takes the convention from
