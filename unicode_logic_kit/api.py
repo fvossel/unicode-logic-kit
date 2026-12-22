@@ -1262,7 +1262,9 @@ def translate(term, from_logic: str, to_logic: str,
     ``signature=`` for the sorted one, ``mode=``/``bridges=`` for the
     quantified-modal one); one that no edge on the path accepts raises
     ``ValueError`` naming what is accepted, so an option can never be
-    ignored into a different question.
+    ignored into a different question. ``axioms=`` is read by every path: it
+    takes premises in the source logic that go with ``term``, which come back
+    translated in the result's ``axioms``, with the side conditions of their own.
 
     The result's ``axioms`` are the translation's SIDE CONDITIONS, already
     in the target logic, and belong in the premises::

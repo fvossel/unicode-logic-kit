@@ -181,15 +181,15 @@ def test_an_upstream_axiom_is_carried_through_the_remaining_edges():
         guarantee="faithful", axioms=lambda t: (f"cx({t})",)))
     result = registry.translate("f", "a", "c")
     assert result.result == "c(b(f))"
-    # ax(f) was produced in b and must be mapped by b_to_c; cx is produced by
-    # the second edge from the term IT was handed.
-    assert result.axioms == ("c(ax(f))", "cx(b(f))")
+    # ax(f) was produced in b and must be mapped by b_to_c. Two terms cross b_to_c,
+    # b(f) and ax(f), and cx is what the edge owes for each of them.
+    assert result.axioms == ("c(ax(f))", "cx(b(f))", "cx(ax(f))")
     assert result.guarantee == "validity"          # the weaker of the two
     assert result.path == ("a_to_b", "b_to_c")
 
 
 def test_carry_translates_a_term_without_collecting_axioms_again():
-    # Used when the term IS an axiom: its edge's axioms were collected once.
+    # The bare image, for a caller who has the side conditions already.
     assert DEFAULT_REGISTRY.carry(SORTED.parse("∀x:Human M(x)"), "msfol", "fol"
                                   ).to_unicode_str() == "∀x (Human(x) → M(x))"
 

@@ -42,8 +42,9 @@ baseline-subset check.
 
 from collections import deque
 from dataclasses import dataclass
+from functools import reduce
 from inspect import Parameter, signature
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 __all__ = [
     "Comorphism", "TranslationResult", "ComorphismRegistry",
@@ -90,6 +91,24 @@ def weakest_guarantee(values) -> Optional[str]:
     return max(values, key=GUARANTEES.index)
 
 
+def _distinct(terms) -> Tuple[Any, ...]:
+    """``terms`` without repetitions (by ``==``: a term need not be hashable), in order."""
+    kept: List[Any] = []
+    for term in terms:
+        if term not in kept:
+            kept.append(term)
+    return tuple(kept)
+
+
+def _parts(joined: Any, join: type) -> Tuple[Any, ...]:
+    """The terms of ``reduce(join, terms)``, when the first of them is no ``join`` itself."""
+    parts: List[Any] = []
+    while isinstance(joined, join):
+        parts.append(joined.right)
+        joined = joined.left
+    return (joined, *reversed(parts))
+
+
 @dataclass(frozen=True)
 class Comorphism:
     """One directed translation edge between two logic labels.
@@ -100,7 +119,9 @@ class Comorphism:
     Łukasiewicz logic. ``note`` documents conventions a consumer must know
     (free anchors, fragment limits), and ``axioms`` / ``options`` are the
     side-condition producer and the option names this edge reads — see
-    :meth:`side_axioms`.
+    :meth:`side_axioms`. ``together`` joins two terms of the source logic into
+    one that states both; an edge declares it when what it returns for a term
+    depends on the other terms of the question, see :meth:`cross`.
     """
 
     name: str
@@ -112,6 +133,7 @@ class Comorphism:
     guarantee: Optional[str] = None
     axioms: Optional[Callable[..., Tuple[Any, ...]]] = None
     options: FrozenSet[str] = frozenset()
+    together: Optional[Callable[[Any, Any], Any]] = None
 
     def __post_init__(self):
         if self.guarantee is not None and self.guarantee not in GUARANTEES:
@@ -158,6 +180,34 @@ class Comorphism:
         if self.axioms is None:
             return ()
         return tuple(self.axioms(term, **self._for(self.axioms, options)))
+
+    def cross(self, terms: Sequence[Any], **options) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+        """The images of ``terms``, and the side axioms the edge owes for ALL of them.
+
+        ``terms`` are the terms of ONE question (a goal and the premises that go
+        with it). A premise needs its side conditions like the goal does: the
+        sort of ``∀x:Human M(x)`` is non-empty whichever side it stands on.
+
+        An edge without ``together`` maps the terms one by one and collects the
+        side axioms of each, every axiom once. With ``together`` the terms cross
+        as one joined term, whose image is the conjunction of theirs. The two
+        modal edges need that: all images of a question must name the same free
+        world, and a frame condition that links two relations (``N ⊆ T``) is
+        owed when one of them stands in the goal and the other in a premise.
+        """
+        for_apply = self._for(self.apply, options)
+        if self.together is None or len(terms) < 2:
+            return (tuple(self.apply(term, **for_apply) for term in terms),
+                    _distinct(axiom for term in terms
+                              for axiom in self.side_axioms(term, **options)))
+        joined = reduce(self.together, terms)
+        rest = self.apply(joined, **for_apply)
+        images: List[Any] = []
+        for _ in terms[1:]:
+            images.append(rest.right)
+            rest = rest.left
+        images.append(rest)
+        return tuple(reversed(images)), _distinct(self.side_axioms(joined, **options))
 
 
 @dataclass(frozen=True)
@@ -287,10 +337,9 @@ class ComorphismRegistry:
     def carry(self, term: Any, source: str, target: str, **options) -> Any:
         """Translate ``term`` along the path WITHOUT collecting side axioms.
 
-        For a term that IS a side axiom: it has to be expressed in the target
-        logic like any other term, but the edges' own axioms were already
-        collected once by the :meth:`translate` call that produced it, and
-        collecting them again per axiom would multiply them.
+        The bare image, for a caller who has the side conditions already. A
+        premise that goes with a term belongs in :meth:`translate`'s ``axioms=``
+        instead: it owes side conditions of its own, which this method drops.
         """
         path = self.find_path(source, target)
         accepted = {name for edge in path for name in edge.options}
@@ -305,8 +354,8 @@ class ComorphismRegistry:
             term = edge.apply(term, **edge._for(edge.apply, mine))
         return term
 
-    def translate(self, term: Any, source: str, target: str,
-                  **options) -> TranslationResult:
+    def translate(self, term: Any, source: str, target: str, *,
+                  axioms: Sequence[Any] = (), **options) -> TranslationResult:
         """Apply the (composed) translation ``source``→``target`` to ``term``.
 
         ``options`` are forwarded to the edges on the path that DECLARE them in
@@ -315,11 +364,16 @@ class ComorphismRegistry:
         path and what it does accept — a silently ignored option would answer a
         different question than the caller asked.
 
-        Side axioms accumulate along the path: each edge contributes its own
-        (computed from the term it is handed), and the axioms collected so far
-        are carried through the edge as well, since they are terms of its source
-        logic. An edge that cannot carry an axiom raises; the path is then not
-        usable for that term, rather than quietly dropping the condition.
+        ``axioms`` are premises in the SOURCE logic that go with ``term`` (what a
+        :class:`~unicode_logic_kit.logic.Sentence` carries); they come back
+        translated, first among the result's ``axioms``.
+
+        Side axioms accumulate along the path: the axioms collected so far are
+        carried through each edge, since they are terms of its source logic, and
+        the edge contributes the side conditions of every term that crosses it,
+        the carried ones included (:meth:`Comorphism.cross`). An edge that cannot
+        carry an axiom raises; the path is then not usable for that term, rather
+        than quietly dropping the condition.
         """
         path = self.find_path(source, target)
         accepted = {name for edge in path for name in edge.options}
@@ -330,26 +384,26 @@ class ComorphismRegistry:
                 f"{source!r}→{target!r} (path "
                 f"{[e.name for e in path]}, accepted: {sorted(accepted)})")
         result = term
-        axioms: Tuple[Any, ...] = ()
+        premises: Tuple[Any, ...] = tuple(axioms)
         for edge in path:
             mine = {k: v for k, v in options.items() if k in edge.options}
-            fresh = edge.side_axioms(result, **mine)
-            for_apply = edge._for(edge.apply, mine)
             try:
-                carried = tuple(edge.apply(a, **for_apply) for a in axioms)
-            except Exception as exc:                 # pragma: no cover - guard
-                raise ValueError(
-                    f"translate: edge {edge.name!r} cannot carry a side axiom "
-                    f"of an earlier edge on {source!r}→{target!r}; this path "
-                    f"cannot answer the question for this term") from exc
-            result = edge.apply(result, **for_apply)
-            axioms = carried + fresh
+                (image, *carried), fresh = edge.cross((result, *premises), **mine)
+            except Exception as exc:
+                if premises:
+                    edge.cross((result,), **mine)     # the term's own refusal, if it has one
+                    raise ValueError(
+                        f"translate: edge {edge.name!r} cannot carry an axiom that "
+                        f"goes with the term on {source!r}→{target!r}; this path "
+                        f"cannot answer the question for this term ({exc})") from exc
+                raise
+            result, premises = image, _distinct((*carried, *fresh))
         notes = "; ".join(e.note for e in path if e.note)
         return TranslationResult(
             result=result, source=source, target=target,
             path=tuple(e.name for e in path),
             lossy=any(e.lossy for e in path), note=notes,
-            axioms=axioms,
+            axioms=premises,
             # The empty path (source == target) is the identity translation.
             guarantee=("faithful" if not path
                        else weakest_guarantee([e.guarantee for e in path])))
@@ -369,7 +423,8 @@ def _build_default_registry() -> ComorphismRegistry:
     sort discipline among its side axioms.
     """
     from .fol.modal_translation import frame_axioms, standard_translation
-    from .fol.qml import qml_axioms, qml_translate
+    from .fol.nodes import And
+    from .fol.qml import qml_translate, qml_validity_formula
     from .fol._msfl_nodes import sort_axioms, subsort_axioms, to_fol
     from .dl.translate import concept_to_fol, concept_to_modal, _reject_data_concept
     from .drt.export import drs_to_fol
@@ -384,6 +439,15 @@ def _build_default_registry() -> ComorphismRegistry:
         _reject_data_concept(concept, "alc→fol (dl.concept_to_fol)")
         return concept_to_fol(concept)
 
+    def qml_side_axioms(term, **options):
+        # Everything the kit's own validity query assumes about the image, read off
+        # that query, ⋀axioms → ∀w (typing of w → image): the axioms, and the typing
+        # of w for the anchor world, which is free in the image. Both routes then
+        # state one theory, and a guard is never left without the fact it asks for
+        # (World(w), Object(c) of a constant, the typing of a function).
+        query = qml_validity_formula(term, **options)
+        return (*_parts(query.left, And), *_parts(query.right.formula.left, And))
+
     registry = ComorphismRegistry()
     registry.register(Comorphism(
         name="standard_translation", source="modal", target="fol",
@@ -393,6 +457,7 @@ def _build_default_registry() -> ComorphismRegistry:
         # tuple, because TranslationResult.axioms accumulates along a path.
         axioms=lambda term, **options: tuple(frame_axioms(term, **options)),
         options=frozenset({"frame", "systems", "temporal_closure"}),
+        together=And,
         note="anchored at the FREE world variable 'w' — universally close it "
              "(∀w …) for validity questions, existentially for satisfiability; "
              "the frame conditions of every relation the image mentions are in "
@@ -407,17 +472,17 @@ def _build_default_registry() -> ComorphismRegistry:
         name="qml_translate", source="qml", target="fol",
         apply=qml_translate,
         guarantee="faithful",
-        # qml_axioms takes the formula as a KEYWORD and gates its output on the
-        # relations and sorts occurring in it, so the adapter passes it there.
-        axioms=lambda term, **options: tuple(qml_axioms(formula=term, **options)),
+        axioms=qml_side_axioms,
         options=frozenset({"mode", "frame", "systems", "bridges",
                            "temporal_closure"}),
+        together=And,
         note="quantified modal logic: sorted into World/Object with the "
              "existence predicate E; anchored at the free world variable 'w'. "
-             ".axioms carries the sort discipline, the domain regime of mode= "
-             "and the frame conditions — the image answers nothing without "
-             "them (fol.qml.qml_validity_formula bundles all of it into one "
-             "closed sentence instead)",
+             ".axioms carries the sort discipline, the domain regime of mode=, "
+             "the frame conditions and the typing of every free term of the "
+             "image (World(w), Object(c) of a constant c) — the image answers "
+             "nothing without them (fol.qml.qml_validity_formula bundles all "
+             "of it into one closed sentence instead)",
     ))
     registry.register(Comorphism(
         name="to_fol", source="msfol", target="fol",

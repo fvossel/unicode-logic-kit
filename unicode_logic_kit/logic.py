@@ -78,20 +78,20 @@ class Sentence:
         ``options`` are forwarded to the edges on the path that declare them
         (e.g. ``frame=``/``systems=`` for the modal edge, ``signature=`` for the
         sorted one); one that no edge on the path declares raises, so an option
-        can never be silently ignored into a different question. Side axioms
-        accumulate: those of this sentence are carried through the path as well,
-        because they are terms of its own logic.
+        can never be silently ignored into a different question. A sentence that
+        is in ``target`` already comes back unchanged, and there no edge is left
+        to read an option: every one is refused. Side axioms accumulate: those of
+        this sentence cross the path with its term, because they are terms of its
+        own logic, and what THEY need in the target logic is collected as well.
         """
-        if target == self.logic:
+        if target == self.logic and not options:
             return self
         carried = DEFAULT_REGISTRY.translate(self.term, self.logic, target,
-                                             **options)
-        axioms = tuple(DEFAULT_REGISTRY.carry(a, self.logic, target, **options)
-                       for a in self.axioms)
+                                             axioms=self.axioms, **options)
         notes = "; ".join(n for n in (self.note, carried.note) if n)
         return Sentence(
             term=carried.result, logic=target,
-            axioms=axioms + carried.axioms,
+            axioms=carried.axioms,
             guarantee=weakest_guarantee([self.guarantee, carried.guarantee]),
             path=self.path + carried.path, note=notes)
 

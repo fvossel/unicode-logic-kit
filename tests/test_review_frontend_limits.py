@@ -16,7 +16,7 @@ from unicode_logic_kit._deadline import current_deadline, instant, run_until, ti
 
 #: Longer than any platform's timer can wait: ``TIMEOUT_MAX`` is at most 2**63 nanoseconds,
 #: which is 9.2e9 seconds, and these are 1e13 seconds, no end, and an int no float can hold.
-UNREACHABLE = [10 ** 16, math.inf, 10 ** 400]
+UNREACHABLE = [pytest.param(10 ** 16, id="1e16"), math.inf, pytest.param(10 ** 400, id="1e400")]
 
 
 @pytest.fixture
