@@ -345,7 +345,9 @@ PROPERTY = "rdf;Property"
     (typed("X", "rdfs;Class", "rdfs;Datatype"), 0),
     (typed("X", PROPERTY, "owl;ObjectProperty"), 0), (typed("X", "owl;DatatypeProperty", PROPERTY), 0),
     (typed("X", "owl;AnnotationProperty", PROPERTY), 0), (typed("X", "owl;OntologyProperty", PROPERTY), 0),
-    (typed("X", "owl;TransitiveProperty", PROPERTY), 1), (typed("X", "owl;SymmetricProperty", PROPERTY), 1),
+    (typed("X", "owl;TransitiveProperty", PROPERTY), 1),
+    (typed("X", "owl;InverseFunctionalProperty", PROPERTY), 1),
+    (typed("X", "owl;ObjectProperty", "owl;SymmetricProperty", PROPERTY), 1),
     (typed("X", "owl;ObjectProperty", "owl;FunctionalProperty", PROPERTY), 1),
     (below('<owl:Class>' + SOME_B[len("<owl:Restriction>"):-len("</owl:Restriction>")]
            + '<rdf:type rdf:resource="&owl;Restriction"/></owl:Class>'), 1),
@@ -360,9 +362,12 @@ def test_a_type_a_more_specific_one_makes_redundant_is_read_with_it(body, accept
     assert read(plain).functional_text == result.functional_text       # it says nothing more
 
 
-@pytest.mark.parametrize("body", [typed("X", "rdfs;Class"), typed("X", PROPERTY)])
+@pytest.mark.parametrize("body", [typed("X", "rdfs;Class"), typed("X", PROPERTY),
+                                  typed("X", "owl;SymmetricProperty", PROPERTY),
+                                  typed("X", "owl;ReflexiveProperty", PROPERTY)])
 def test_the_general_type_alone_declares_nothing(body):
-    # rdfs:Class is no class declaration of OWL 2, and rdf:Property leaves the kind open.
+    # rdfs:Class is no class declaration of OWL 2, and rdf:Property leaves the kind open. Table 5
+    # of the mapping removes rdf:Property beside seven types, and these two are not among them.
     result = read(body)
     assert not result.ok and [r.keyword for r in result.refused] == ["rdf:type"]
 

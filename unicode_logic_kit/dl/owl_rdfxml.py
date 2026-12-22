@@ -628,16 +628,17 @@ _OBJECT_CHARACTERISTICS = {
     OWL + "ReflexiveProperty": "ReflexiveObjectProperty",
     OWL + "IrreflexiveProperty": "IrreflexiveObjectProperty",
 }
-# "Triples to be Removed for Backwards Compatibility with OWL 1 DL" (OWL 2 Mapping to
-# RDF Graphs, section 3): the type of the key says nothing beside one of its values. (The
-# row for rdf:List is applied where a list is read.)
+# Table 5, "Triples to be Removed for Backwards Compatibility with OWL 1 DL" (OWL 2 Mapping
+# to RDF Graphs, section 3.1): the type of the key says nothing beside one of its values. The
+# table names no other pair. (Its row for rdf:List is applied where a list is read.)
 _REDUNDANT_BESIDE = {
-    RDFS + "Class": frozenset({OWL + "Class", OWL + "DeprecatedClass", RDFS + "Datatype",
-                               OWL + "DataRange", OWL + "Restriction"}),
+    RDFS + "Class": frozenset({OWL + "Class", RDFS + "Datatype", OWL + "DataRange",
+                               OWL + "Restriction"}),
     OWL + "Class": frozenset({OWL + "Restriction"}),
     RDF + "Property": frozenset({
-        OWL + "ObjectProperty", OWL + "DatatypeProperty", OWL + "AnnotationProperty",
-        OWL + "OntologyProperty", OWL + "FunctionalProperty", *_OBJECT_CHARACTERISTICS}),
+        OWL + "ObjectProperty", OWL + "FunctionalProperty", OWL + "InverseFunctionalProperty",
+        OWL + "TransitiveProperty", OWL + "DatatypeProperty", OWL + "AnnotationProperty",
+        OWL + "OntologyProperty"}),
 }
 # rdf:type objects of a node that is read as part of something else.
 _STRUCTURAL_TYPES = frozenset({
