@@ -271,7 +271,9 @@ is correct and ruinously expensive. Two tools address it, and they take the
 
 `simplify_for_checking` drops inequalities that are redundant under the
 `all_different` convention (separately introduced existential variables denote
-distinct individuals), reporting each removal with its justification:
+distinct individuals), reporting each removal with its justification. An `∃` whose
+variable no longer occurs stays when it is nested with another `∃`: under the
+convention it still demands one more individual.
 
 ```python
 from unicode_logic_kit import chem, simplify_for_checking
