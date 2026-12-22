@@ -36,11 +36,24 @@ P(xa, xa)``); where each is bound by a quantifier of its own and they never meet
 (``(![Xa]: p(Xa)) & (![XA]: q(XA))``) the reading is the same formula and is
 unchanged. No renaming is invented: rename one of the two.
 
+The variables of a ``cnf(...)`` statement are universal in TPTP, and the kit reads a
+free variable as one unknown element, so a clause is read as its universal closure:
+``cnf(c, axiom, p(X) | q(X,Y)).`` is ``∀x ∀y (P(x) ∨ Q(x, y))``, the variables in the
+order they first occur. A bare formula (:func:`parse_tptp_formula`) has no statement
+kind around it, so its free variables stay free: that is how to read the literals of a
+clause without the closure.
+
 Single-quoted atoms (``'http___example_org_Thing'``) — the form OWL→FOL translators
-emit for IRIs — are accepted as functor / predicate / constant names: the quotes are
-stripped and the ``\\'`` / ``\\\\`` escapes unescaped. The resulting names may contain
-characters that are not legal MSFLParser tokens, so call
-:func:`unicode_logic_kit.fol.sanitize_names` before re-parsing the rendered Unicode.
+emit for IRIs — are accepted as functor / predicate / constant / statement names: the
+quotes are stripped and the ``\\'`` / ``\\\\`` escapes unescaped (``'foo'`` and ``foo`` are
+one TPTP word). The resulting names may contain characters that are not legal MSFLParser
+tokens, so call :func:`unicode_logic_kit.fol.sanitize_names` before re-parsing the rendered
+Unicode. Two readings of a quoted name would change the text and are REFUSED by name
+(:mod:`unicode_logic_kit.fol._source_symbols`): ``'Foo'`` next to ``foo`` as predicates or
+sorts of one text, which the capitalising would make one symbol, and a quoted name the kit
+reads as a comparison, an arithmetic function or a truth constant (``'='(a,b)``,
+``'+'(a,b)``, ``'$true'``), which in TPTP is an ordinary symbol without a meaning. Every
+statement of a problem counts for the first, those of the included files too.
 
 Scope: the first-order ``fof`` fragment, ``cnf`` clauses, and TF0 (monomorphic
 typed first-order) ``tff`` — see :func:`parse_tff_problem` below for the typed
@@ -88,7 +101,8 @@ purely via nested includes. A selection list (``include('path', [name1,
 name2])``) imports only those formulas, matched by their own TPTP statement
 name, and refuses a name absent from the included file; a missing include
 file names the path and every root tried; a circular include chain names
-the whole chain. A selection list on a file that also declares TFF
+the whole chain. A name that several statements of the included file carry selects all of
+them, in the order of the file. A selection list on a file that also declares TFF
 vocabulary (a ``tff(name, type, ...).`` statement) is refused — see
 :func:`parse_tff_problem`'s docstring.
 
@@ -149,16 +163,17 @@ Earley for every parse.
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Type
 
 from lark import Lark, Transformer, Tree
 from lark.exceptions import UnexpectedInput, VisitError
 
 from ._fol_nodes import _numeral_from_text
+from ._source_symbols import SourceSymbols, capitalise_first as _cap
 from .nodes import (
     Node, Variable, Constant, Number, Function,
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
-    SortedQuantifier, SortedConstant,
+    SortedQuantifier, SortedConstant, free_variables,
 )
 from .naming import ParsingError
 from .signature import Signature, PredicateDecl, FunctionDecl, ConstantDecl
@@ -236,7 +251,8 @@ _GRAMMAR = r"""
 file: (stmt | include_stmt)+
 stmt: LOWER "(" fof_name "," LOWER "," formula ["," annotation_term ["," annotation_term]] ")" "."
     | LOWER "(" fof_name "," LOWER "," tff_type_decl ["," annotation_term ["," annotation_term]] ")" "."  -> stmt_type
-fof_name: LOWER | NUMBER
+// TPTP's name: an atomic_word (quoted or not) or an integer.
+fof_name: LOWER | SQ | NUMBER
 
 // --- include directives: "include('path')." / "include('path', [n1,n2])." ---
 // Resolved by _resolve_includes AFTER transforming (splicing in the named
@@ -308,7 +324,9 @@ termlist: term ("," term)*
 // (TF1 polymorphism and THF are NOT extensions of this: tff_poly_decl below
 // always raises, and "thf(" is refused at the statement-keyword check —
 // see the module docstring and _TptpTransformer.stmt_type/tff_poly_decl.)
-tff_type_decl: (LOWER | SQ) ":" tff_top_type
+// TPTP lets the typing stand in parentheses: "( human: $tType )".
+?tff_type_decl: (LOWER | SQ) ":" tff_top_type  -> tff_typing
+              | "(" tff_type_decl ")"
 
 ?tff_top_type: DOLLAR_TTYPE                              -> tff_sort_decl
              | "!>" "[" tyvarlist "]" ":" tff_poly_monotype -> tff_poly_decl
@@ -354,11 +372,6 @@ NUMBER: /-?[0-9]+(\.[0-9]+)?/
 """
 
 
-def _cap(name: str) -> str:
-    """Capitalise the first letter (invert to_tptp's predicate lower-casing)."""
-    return name[:1].upper() + name[1:] if name else name
-
-
 def _functor_name(token) -> str:
     """Return the bare functor/constant name from a LOWER or single-quoted token.
 
@@ -383,10 +396,15 @@ def _functor_name(token) -> str:
 _ARITHMETIC_SORTS = frozenset({"$int", "$rat", "$real"})
 
 
+# ``symbol`` in the three records is the symbol as the text names it (without quotes):
+# what decides whether two declarations are about one TF0 symbol, whatever kind each
+# declares it to be. ``name`` is the kit's name for it.
+
 @dataclass(frozen=True)
 class _TffSortDecl:
     """A parsed ``tff(name, type, S: $tType).`` sort declaration."""
 
+    symbol: str
     name: str
 
 
@@ -396,6 +414,7 @@ class _TffPredDecl:
     resolved sort (``None`` for ``$i``, else a capitalised kit-level sort
     name -- see :func:`_resolve_type_str`)."""
 
+    symbol: str
     name: str
     arg_sorts: Tuple[Optional[str], ...]
 
@@ -406,6 +425,7 @@ class _TffFuncDecl:
     means a 0-ary function, i.e. a constant, in :func:`parse_tff_problem`'s
     Signature assembly)."""
 
+    symbol: str
     name: str
     arg_sorts: Tuple[Optional[str], ...]
     result_sort: Optional[str]
@@ -449,6 +469,17 @@ def _resolve_type_str(type_str: str, *, context: str) -> Optional[str]:
     return _cap(type_str)
 
 
+def _universal_closure(formula: Node) -> Node:
+    """``formula`` with a ``∀`` for each of its free variables, in the order they first
+    occur: the reading TPTP gives the variables of a clause."""
+    free = free_variables(formula)
+    ordered = dict.fromkeys(
+        node for node in formula.walk() if isinstance(node, Variable) and node in free)
+    for variable in reversed(ordered):
+        formula = Quantifier("∀", variable, formula)
+    return formula
+
+
 class _TptpTransformer(Transformer):
     """Turn the Lark parse tree into the toolkit AST."""
 
@@ -466,6 +497,8 @@ class _TptpTransformer(Transformer):
                 "(only fof, cnf, and tff are supported)."
             )
         name, role, formula = str(items[1]), str(items[2]), items[3]
+        if keyword == "cnf":
+            formula = _universal_closure(formula)
         # items[4] / items[5]: the optional 4th (source) / 5th (useful_info)
         # annotation fields (None when absent -- see the grammar's
         # annotation_term rule). This reader models the statement's own
@@ -500,7 +533,7 @@ class _TptpTransformer(Transformer):
         return decl
 
     def fof_name(self, items):
-        return str(items[0])
+        return _functor_name(items[0])
 
     # --- include directives (spliced in by _resolve_includes, post-parse) ---
     def include_stmt(self, items):
@@ -634,25 +667,26 @@ class _TptpTransformer(Transformer):
         return list(items)
 
     # --- TF0 type declarations ---
-    def tff_type_decl(self, items):
+    def tff_typing(self, items):
         name_tok, shape_payload = items
         name = _functor_name(name_tok)
         shape, payload = shape_payload
         if shape == "sort":
-            return _TffSortDecl(_cap(name))
+            return _TffSortDecl(name, _cap(name))
         if shape == "nullary":
             if payload == "$o":
-                return _TffPredDecl(_cap(name), ())
-            return _TffFuncDecl(name, (), _resolve_type_str(payload, context="this symbol's"))
+                return _TffPredDecl(name, _cap(name), ())
+            return _TffFuncDecl(
+                name, name, (), _resolve_type_str(payload, context="this symbol's"))
         if shape == "mapping":
             domain, result = payload
             arg_sorts = tuple(
                 _resolve_type_str(t, context=f"an argument of {name!r}'s") for t in domain)
             if result == "$o":
-                return _TffPredDecl(_cap(name), arg_sorts)
+                return _TffPredDecl(name, _cap(name), arg_sorts)
             return _TffFuncDecl(
-                name, arg_sorts, _resolve_type_str(result, context=f"{name!r}'s result"))
-        raise AssertionError(f"tff_type_decl: unreachable shape {shape!r}")  # pragma: no cover
+                name, name, arg_sorts, _resolve_type_str(result, context=f"{name!r}'s result"))
+        raise AssertionError(f"tff_typing: unreachable shape {shape!r}")  # pragma: no cover
 
     def tff_sort_decl(self, items):
         return ("sort", None)
@@ -786,16 +820,68 @@ def _refuse_out_of_scope_syntax(text: str, *, problem: bool) -> None:
         raise _Tf1PolymorphismError(_TF1_REFUSAL)
 
 
-#: Parse-tree nodes whose ``VAR`` tokens are not variables of a formula: the
+#: Parse-tree nodes that hold no symbol and no variable of the problem: the
 #: discarded 4th/5th annotation fields of a statement (an opaque term may carry
-#: one), the statement's name, and the declarations that are not formulas.
-_NOT_A_FORMULA = frozenset({
-    "annotation_term", "annotation_term_list", "fof_name", "include_stmt",
-    "name_list", "stmt_type",
+#: a word or a variable) and the names of statements.
+_NO_SYMBOLS = frozenset({
+    "annotation_term", "annotation_term_list", "fof_name", "include_stmt", "name_list",
 })
 
+#: Parse-tree nodes whose ``VAR`` tokens are not variables of a formula: the ones
+#: above and the declarations that are not formulas.
+_NOT_A_FORMULA = _NO_SYMBOLS | {"stmt_type"}
 
-def _refuse_merged_variables(tree) -> None:
+
+def _refuse_symbols_that_change_meaning(tree, symbols: SourceSymbols) -> None:
+    """Enter every predicate, proposition, function and sort of ``tree`` into ``symbols``,
+    which refuses two that would become one kit symbol and a quoted name that the kit gives
+    a meaning (see :mod:`unicode_logic_kit.fol._source_symbols`).
+
+    This looks at the parse tree because only the tree still says what the text wrote: a
+    :class:`Node` holds the kit name, and :class:`_TptpTransformer` builds it from the same
+    tokens. ``symbols`` is the record of the whole problem, so a caller that reads several
+    texts of one problem (a file and what it includes) passes the same one to each.
+    """
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, Tree) or node.data in _NO_SYMBOLS:
+            continue
+        kind = node.data
+        if kind == "pred_app":
+            symbols.predicate(_functor_name(node.children[0]), len(node.children[1].children))
+        elif kind == "prop_atom":
+            symbols.predicate(_functor_name(node.children[0]), 0)
+        elif kind == "func_app":
+            symbols.function(_functor_name(node.children[0]))
+        elif kind == "plain_type":
+            symbols.sort(_functor_name(node.children[0]))
+        elif kind == "tff_typing":
+            _enter_declared_symbol(node, symbols)
+        stack.extend(reversed(node.children))
+
+
+def _enter_declared_symbol(typing, symbols: SourceSymbols) -> None:
+    """The symbol a ``name: type`` declares. (The sorts its type names are nodes of their own.)"""
+    token, shape = typing.children
+    name = _functor_name(token)
+    if shape.data == "tff_sort_decl":
+        symbols.sort(name)
+        return
+    if shape.data == "tff_symbol_decl":
+        domain, result = shape.children[0].children
+        arity = 1 if domain.data == "domain_single" else len(domain.children[0].children)
+    elif shape.data == "tff_nullary_decl":
+        arity, result = 0, shape.children[0]
+    else:                                    # tff_poly_decl: refused by the transformer
+        return
+    if result.data == "dollar_type" and str(result.children[0]) == "$o":
+        symbols.predicate(name, arity)
+    elif arity:
+        symbols.function(name)
+
+
+def _refuse_merged_variables(tree, error: Type[ParsingError] = TptpParsingError) -> None:
     """Refuse, by name, a formula in which lower-casing turns two TPTP variables
     into one.
 
@@ -833,7 +919,7 @@ def _refuse_merged_variables(tree) -> None:
             if not isinstance(node, Tree) or node.data in _NOT_A_FORMULA:
                 continue
             if node.data == "var":
-                _check_variable_occurrence(str(node.children[0]), binders, free)
+                _check_variable_occurrence(str(node.children[0]), binders, free, error)
             elif node.data in ("forall", "exists"):
                 varlist, body = node.children
                 for typed_var in varlist.children:
@@ -844,7 +930,8 @@ def _refuse_merged_variables(tree) -> None:
                     stack.append((child, binders))
 
 
-def _check_variable_occurrence(spelling: str, binders: Any, free: Dict[str, str]) -> None:
+def _check_variable_occurrence(spelling: str, binders: Any, free: Dict[str, str],
+                               error: Type[ParsingError]) -> None:
     """One occurrence of the TPTP variable ``spelling`` under ``binders`` — see
     :func:`_refuse_merged_variables`."""
     lowered = spelling.lower()
@@ -857,15 +944,16 @@ def _check_variable_occurrence(spelling: str, binders: Any, free: Dict[str, str]
             by_name = scope
         scope = scope[1]
     if by_name is not None and by_name is not exact:
-        _refuse_variable_pair(by_name[0], spelling, lowered)
+        _refuse_variable_pair(by_name[0], spelling, lowered, error)
     if by_name is None:
         first = free.setdefault(lowered, spelling)
         if first != spelling:
-            _refuse_variable_pair(first, spelling, lowered)
+            _refuse_variable_pair(first, spelling, lowered, error)
 
 
-def _refuse_variable_pair(one: str, other: str, lowered: str) -> None:
-    raise TptpParsingError(
+def _refuse_variable_pair(one: str, other: str, lowered: str,
+                          error: Type[ParsingError]) -> None:
+    raise error(
         f"SYNTAX_ERROR: the TPTP variables {one!r} and {other!r} are different "
         f"variables that differ only by letter case, and this reader turns a "
         f"TPTP variable into a kit variable by lower-casing it: both would "
@@ -874,8 +962,28 @@ def _refuse_variable_pair(one: str, other: str, lowered: str) -> None:
         f"than letter case.")
 
 
-def _parse(text: str, parser: Lark, what: str, *, fast: Optional[Lark] = None):
+class _Dialect(NamedTuple):
+    """What differs between the languages that are read by :func:`_parse`: TPTP itself and
+    an extension of its grammar (QMLTP). Everything else, and every check that keeps the
+    reading faithful, is the same code for all of them."""
+
+    name: str                                       #: what the messages call the language
+    error: Type[ParsingError]                       #: the reader's refusal class
+    transformer: Transformer
+    refuse_out_of_scope: Callable[..., None]        #: ``(text, problem=...)``, before the parse
+    explain_failure: Callable[[str], None]          #: ``(text)``, raises if it knows better
+
+
+_TPTP = _Dialect("TPTP", TptpParsingError, _TRANSFORMER, _refuse_out_of_scope_syntax,
+                 _refuse_hets_theory_header)
+
+
+def _parse(text: str, parser: Lark, what: str, *, fast: Optional[Lark] = None,
+           symbols: Optional[SourceSymbols] = None, dialect: _Dialect = _TPTP):
     """Parse + transform with unified error handling (unwrapping lark's VisitError).
+
+    ``symbols`` is the record of the problem ``text`` is a part of; a text that stands on
+    its own needs none. ``dialect`` says which language ``parser`` reads.
 
     ``fast`` is the LALR(1) twin of ``parser``; it is tried first and Earley
     takes over on ``UnexpectedInput``, so no text that parsed before stops
@@ -887,7 +995,7 @@ def _parse(text: str, parser: Lark, what: str, *, fast: Optional[Lark] = None):
     error with a better one, and can never turn a text that parses into a
     refusal.
     """
-    _refuse_out_of_scope_syntax(text, problem=what == "problem")
+    dialect.refuse_out_of_scope(text, problem=what == "problem")
     tree = None
     if fast is not None:
         try:
@@ -897,15 +1005,17 @@ def _parse(text: str, parser: Lark, what: str, *, fast: Optional[Lark] = None):
     if tree is None:
         try:
             tree = parser.parse(text)
-        except TptpParsingError:
+        except dialect.error:
             raise
         except Exception as exc:
-            _refuse_hets_theory_header(text)
-            raise TptpParsingError(
-                f"SYNTAX_ERROR: could not parse TPTP {what}: {exc}")
-    _refuse_merged_variables(tree)
+            dialect.explain_failure(text)
+            raise dialect.error(
+                f"SYNTAX_ERROR: could not parse {dialect.name} {what}: {exc}")
+    _refuse_merged_variables(tree, dialect.error)
+    _refuse_symbols_that_change_meaning(
+        tree, SourceSymbols(dialect.name, dialect.error) if symbols is None else symbols)
     try:
-        return _TRANSFORMER.transform(tree)
+        return dialect.transformer.transform(tree)
     except VisitError as exc:
         original = exc.orig_exc
         # NotImplementedError alongside ParsingError: the TF0-scope refusals
@@ -915,7 +1025,7 @@ def _parse(text: str, parser: Lark, what: str, *, fast: Optional[Lark] = None):
         # this unwrap exactly like ParsingError's already does.
         if isinstance(original, (ParsingError, NotImplementedError)):
             raise original
-        raise TptpParsingError(f"SYNTAX_ERROR: in TPTP {what}: {original}")
+        raise dialect.error(f"SYNTAX_ERROR: in {dialect.name} {what}: {original}")
 
 
 # =============================================================================
@@ -958,7 +1068,8 @@ def _locate_include(file_name: str, base_dir: str, search_paths) -> str:
 def _apply_selection(items: list, selection: Tuple[str, ...], file_name: str) -> list:
     """Filter an included file's already-resolved ``items`` down to
     ``selection``, by each :class:`TptpFormula`'s own TPTP statement name,
-    in the order ``selection`` names them (not the file's own order).
+    in the order ``selection`` names them (not the file's own order). A name that several
+    statements carry selects every one of them, in the file's order.
 
     Raises:
         TptpParsingError: ``items`` contains anything other than
@@ -979,9 +1090,9 @@ def _apply_selection(items: list, selection: Tuple[str, ...], file_name: str) ->
             "selection list cannot be matched against it; include the "
             "whole file (drop the selection list) instead."
         )
-    by_name = {}
+    by_name: Dict[str, List[TptpFormula]] = {}
     for formula in items:
-        by_name.setdefault(formula.name, formula)
+        by_name.setdefault(formula.name, []).append(formula)
     selected = []
     for name in selection:
         if name not in by_name:
@@ -990,12 +1101,12 @@ def _apply_selection(items: list, selection: Tuple[str, ...], file_name: str) ->
                 f"{name!r}, which is not a formula name in {file_name!r} "
                 f"(available: {sorted(by_name)!r})."
             )
-        selected.append(by_name[name])
+        selected.extend(by_name[name])
     return selected
 
 
 def _resolve_includes(items: list, base_dir: Optional[str], search_paths,
-                       chain: Tuple[Tuple[str, str], ...]) -> list:
+                       chain: Tuple[Tuple[str, str], ...], symbols: SourceSymbols) -> list:
     """Recursively splice every :class:`_IncludeDirective` in ``items`` with
     the (itself include-resolved) statements of the file it names, in place
     — preserving surrounding statement order.
@@ -1005,7 +1116,8 @@ def _resolve_includes(items: list, base_dir: Optional[str], search_paths,
     used both to detect a cycle (a repeated ``real_path``) and to name the
     full trail in the resulting error. :func:`_load_and_resolve` seeds it
     with the loaded file's own path; a bare-text :func:`parse_tptp` call
-    starts it empty.
+    starts it empty. ``symbols`` is the record ``items`` were read with: the
+    included files are part of the same problem and are entered into it.
 
     Raises:
         TptpParsingError: an include is encountered with ``base_dir=None``
@@ -1038,10 +1150,10 @@ def _resolve_includes(items: list, base_dir: Optional[str], search_paths,
         with open(path, "r", encoding="utf-8") as handle:
             sub_text = handle.read()
         sub_items = _parse(sub_text, _FILE_PARSER, "problem",
-                           fast=_FILE_PARSER_FAST)
+                           fast=_FILE_PARSER_FAST, symbols=symbols)
         sub_resolved = _resolve_includes(
             sub_items, os.path.dirname(path), search_paths,
-            chain + ((item.file_name, real),))
+            chain + ((item.file_name, real),), symbols)
         if item.selection is not None:
             sub_resolved = _apply_selection(sub_resolved, item.selection, item.file_name)
         resolved.extend(sub_resolved)
@@ -1082,26 +1194,42 @@ def _load_and_resolve(path: str, search_paths) -> Tuple[list, str]:
     real_path = os.path.realpath(path)
     with open(path, "r", encoding="utf-8") as handle:
         text = handle.read()
-    items = _parse(text, _FILE_PARSER, "problem", fast=_FILE_PARSER_FAST)
-    items = _resolve_includes(
-        items, os.path.dirname(path), search_paths, ((path, real_path),))
+    items = _read_problem(text, os.path.dirname(path), search_paths, ((path, real_path),))
     return items, text
 
 
-def parse_tptp_formula(text: str) -> Node:
+def _read_problem(text: str, base_dir: Optional[str], search_paths,
+                  chain: Tuple[Tuple[str, str], ...] = ()) -> list:
+    """The statements of the problem ``text`` with every include resolved, all of them
+    read into ONE record of symbols."""
+    symbols = SourceSymbols(_TPTP.name, _TPTP.error)
+    items = _parse(text, _FILE_PARSER, "problem", fast=_FILE_PARSER_FAST, symbols=symbols)
+    return _resolve_includes(items, base_dir, search_paths, chain, symbols)
+
+
+def parse_tptp_formula(text: str, *, symbols: Optional[SourceSymbols] = None) -> Node:
     """Parse a single bare TPTP FOF/CNF formula (no ``fof(...)`` wrapper) into a Node.
 
     Args:
-        text: a TPTP formula, e.g. ``"![X]: (p(X) => q(X))"``.
+        text: a TPTP formula, e.g. ``"![X]: (p(X) => q(X))"``. A variable that no
+            quantifier binds stays free (only a whole ``cnf(...)`` statement says that its
+            variables are universal).
+        symbols: the record of the text this formula is a part of, for a caller that takes
+            a problem or a derivation apart itself and reads its formulas one by one:
+            ``SourceSymbols("TPTP", TptpParsingError)``
+            (:mod:`unicode_logic_kit.fol._source_symbols`), the same one for every formula, so
+            that ``foo`` in one of them and ``'Foo'`` in another are refused as they are
+            within one. ``None`` reads ``text`` as a text of its own.
 
     Returns:
         The formula as a toolkit :class:`Node`.
 
     Raises:
-        ParsingError: if ``text`` is not a well-formed TPTP formula.
+        ParsingError: if ``text`` is not a well-formed TPTP formula, or a symbol of it
+            cannot be read without changing what the text says (see the module docstring).
     """
     return _parse(text, _FORMULA_PARSER, "formula",
-                  fast=_FORMULA_PARSER_FAST)
+                  fast=_FORMULA_PARSER_FAST, symbols=symbols)
 
 
 def parse_tptp(text: str, *, base_dir: Optional[str] = None, search_paths=()) -> list:
@@ -1140,9 +1268,7 @@ def parse_tptp(text: str, *, base_dir: Optional[str] = None, search_paths=()) ->
             cannot be resolved (``base_dir=None``, a missing file, or a
             circular chain; see "Includes").
     """
-    items = _parse(text, _FILE_PARSER, "problem", fast=_FILE_PARSER_FAST)
-    items = _resolve_includes(items, base_dir, search_paths, ())
-    return _finalize_formulas(items)
+    return _finalize_formulas(_read_problem(text, base_dir, search_paths))
 
 
 def load_tptp(path: str, *, search_paths=()) -> list:
@@ -1163,10 +1289,14 @@ def load_tptp(path: str, *, search_paths=()) -> list:
     return _finalize_formulas(items)
 
 
-def _conflict(kind: str, name: str, existing, new) -> TptpParsingError:
+def _conflict(symbol: str, existing: Tuple[str, Any], new: Tuple[str, Any]) -> TptpParsingError:
+    (first_kind, first), (kind, decl) = existing, new
     return TptpParsingError(
-        f"SYNTAX_ERROR: {kind} '{name}' is declared more than once with "
-        f"different types ({existing!r} vs {new!r})."
+        f"SYNTAX_ERROR: {first_kind} '{symbol}' is declared more than once with "
+        f"different types ({first!r} vs {decl!r}); a TF0 symbol has one type."
+        if first_kind == kind else
+        f"SYNTAX_ERROR: '{symbol}' is declared more than once with different types: as a "
+        f"{first_kind} ({first!r}) and as a {kind} ({decl!r}); a TF0 symbol has one type."
     )
 
 
@@ -1184,33 +1314,31 @@ def _build_signature_and_formulas(items: list) -> Tuple[Signature, List[TptpForm
     functions: Dict[str, FunctionDecl] = {}
     constants: Dict[str, ConstantDecl] = {}
     const_sorts: Dict[str, str] = {}
+    # TF0 gives a symbol ONE type, so there is one table for the declarations of every kind,
+    # keyed by the symbol: a function and a constant of one name are two types of it too.
+    declared: Dict[str, Tuple[str, Any]] = {}
 
     for d in decls:
         if isinstance(d, _TffSortDecl):
+            kind, decl = "sort", d.name
             sorts.add(d.name)
         elif isinstance(d, _TffPredDecl):
-            new_decl = PredicateDecl(d.name, len(d.arg_sorts), d.arg_sorts)
-            existing = predicates.get(d.name)
-            if existing is not None and existing != new_decl:
-                raise _conflict("predicate", d.name, existing, new_decl)
-            predicates[d.name] = new_decl
+            kind, decl = "predicate", PredicateDecl(d.name, len(d.arg_sorts), d.arg_sorts)
+            predicates[d.name] = decl
+        elif isinstance(d, _TffFuncDecl) and not d.arg_sorts:
+            kind, decl = "constant", ConstantDecl(d.name, d.result_sort)
+            constants[d.name] = decl
+            if d.result_sort is not None:
+                const_sorts[d.name] = d.result_sort
         elif isinstance(d, _TffFuncDecl):
-            if not d.arg_sorts:
-                new_const = ConstantDecl(d.name, d.result_sort)
-                existing_const = constants.get(d.name)
-                if existing_const is not None and existing_const != new_const:
-                    raise _conflict("constant", d.name, existing_const, new_const)
-                constants[d.name] = new_const
-                if d.result_sort is not None:
-                    const_sorts[d.name] = d.result_sort
-            else:
-                new_func = FunctionDecl(d.name, len(d.arg_sorts), d.arg_sorts, d.result_sort)
-                existing_func = functions.get(d.name)
-                if existing_func is not None and existing_func != new_func:
-                    raise _conflict("function", d.name, existing_func, new_func)
-                functions[d.name] = new_func
+            kind, decl = "function", FunctionDecl(
+                d.name, len(d.arg_sorts), d.arg_sorts, d.result_sort)
+            functions[d.name] = decl
         else:  # pragma: no cover -- file/stmt_type can only produce the three above
             raise AssertionError(f"parse_tff_problem: unreachable decl type {type(d).__name__!r}")
+        first = declared.setdefault(d.symbol, (kind, decl))
+        if first != (kind, decl):
+            raise _conflict(d.symbol, first, (kind, decl))
 
     for decl in predicates.values():
         sorts.update(s for s in decl.arg_sorts if s is not None)
@@ -1303,9 +1431,7 @@ def parse_tff_problem(
             (``$int``/``$rat``/``$real``) — see :func:`_resolve_type_str` /
             ``_TptpTransformer.tff_poly_decl``.
     """
-    items = _parse(text, _FILE_PARSER, "problem", fast=_FILE_PARSER_FAST)
-    items = _resolve_includes(items, base_dir, search_paths, ())
-    return _build_signature_and_formulas(items)
+    return _build_signature_and_formulas(_read_problem(text, base_dir, search_paths))
 
 
 def load_tff_problem(path: str, *, search_paths=()) -> Tuple[Signature, List[TptpFormula]]:

@@ -1014,7 +1014,8 @@ appeared. Resolution tries, in order: the including file's own directory,
 then each root in `search_paths` (`load_tptp(path, search_paths=(...))`),
 then `os.environ["TPTP"]` if set — the convention external TPTP tooling
 itself uses for the library root. `include('path', [name1, name2])`
-imports only those formulas, by their own TPTP statement name. A missing
+imports only those formulas, by their own TPTP statement name (every formula
+that carries it, when several do). A missing
 file, an unresolvable name, or a circular include chain (`A` includes `B`
 includes `A`) each raise `TptpParsingError` naming the path or chain, never
 silently drop or loop; {func}`~unicode_logic_kit.fol.tptp_input.parse_tff_problem`
@@ -1027,6 +1028,27 @@ combination is refused by name rather than guessed at. The optional 4th
 `fof(name, role, formula, file(...), [...])` — parse and are silently
 discarded, in every reader (`fof`/`cnf`/`tff` alike): this reader models a
 statement's FORMULA, never its provenance metadata.
+
+The variables of a `cnf(...)` statement are universal in TPTP, and a free
+variable is one unknown element for the kit, so a clause is read as its universal
+closure. A bare formula given to `parse_tptp_formula` keeps its free variables:
+
+```python
+from unicode_logic_kit import parse_tptp, parse_tptp_formula
+
+print(parse_tptp("cnf(c, axiom, ~p(X) | q(X,Y)).")[0].formula.to_unicode_str())
+# → ∀x ∀y (¬P(x) ∨ Q(x, y))
+print(parse_tptp_formula("~p(X) | q(X,Y)").to_unicode_str())
+# → ¬P(x) ∨ Q(x, y)
+```
+
+A reader may change how a symbol is spelled, never which symbols there are. The
+TPTP, QMLTP and Prolog readers capitalise the first letter of a predicate or sort,
+so a text (a formula, or a problem with all its includes) that uses both `foo` and
+`'Foo'` is refused by name instead of being read with one symbol. A quoted name has
+no meaning in these languages, so one that the kit would read as a comparison, an
+arithmetic function or a truth constant (`'='(a,b)`, `'+'(a,b)`, `'$true'`) is
+refused too.
 
 ## HETS
 

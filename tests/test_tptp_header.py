@@ -14,7 +14,7 @@ import dataclasses
 
 import pytest
 
-from unicode_logic_kit.fol.nodes import Atom, Not, Or, Variable, Constant
+from unicode_logic_kit.fol.nodes import Atom, Not, Or, Quantifier, Variable, Constant
 from unicode_logic_kit.fol.tptp_input import (
     parse_tptp,
     parse_tptp_formula,
@@ -174,8 +174,9 @@ def test_tptp_header_with_cnf_statements():
     assert result.header.status == "Unsatisfiable"
     assert result.header.rating == pytest.approx(1.00)
     assert len(result.formulas) == 1
-    assert result.formulas[0].formula == Or(
-        Not(Atom("P", [Variable("x")])), Atom("Q", [Variable("x")]))
+    # The variable of a clause is universal: the statement says ∀x (¬P(x) ∨ Q(x)).
+    assert result.formulas[0].formula == Quantifier("∀", Variable("x"), Or(
+        Not(Atom("P", [Variable("x")])), Atom("Q", [Variable("x")])))
 
 
 # ---------------------------------------------------------------------------

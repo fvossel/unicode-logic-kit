@@ -66,6 +66,11 @@ overriding only ``stmt`` (accept ``qmf``, not ``fof``/``cnf``/``tff``),
 ``include(...)`` — refused by name), and the four new modal rules. This
 reader can therefore never disagree with :mod:`fol.tptp_input` about how to
 read a classical connective, quantifier or term — the SAME code decides both.
+The same holds for the steps around the transformer: parsing goes through
+:func:`fol.tptp_input._parse` with this language's own grammar, error class and
+transformer, so what that reader refuses because the kit's name for a symbol
+would change what the text says (two variables that differ only by letter case,
+``foo`` next to ``'Foo'``, a quoted ``'='``) is refused here too.
 
 Scope — the mono-modal alethic fragment only, matching
 :mod:`unicode_logic_kit.atp.tptp_ncl`'s own writer-side boundary (see that
@@ -101,12 +106,12 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from lark import Lark
-from lark.exceptions import VisitError
 
 from .nodes import Node, Box, Diamond
 from .naming import ParsingError
 from .tptp_input import (
-    _GRAMMAR as _TPTP_GRAMMAR, _TptpTransformer, _functor_name,
+    _GRAMMAR as _TPTP_GRAMMAR, _QUOTED_OR_COMMENT, _Dialect, _TptpTransformer,
+    _functor_name, _parse,
 )
 
 __all__ = [
@@ -225,25 +230,34 @@ class _QmltpTransformer(_TptpTransformer):
 
 _FORMULA_PARSER = Lark(_GRAMMAR, start="formula", parser="earley")
 _FILE_PARSER = Lark(_GRAMMAR, start="file", parser="earley")
-_TRANSFORMER = _QmltpTransformer()
+
+# A top-level "tpi(...)" statement's own payload (a bracketed
+# name/system-pair list, e.g. "modal([cumulative,rigid,local],
+# [(fool,s4),(a,s4)])") does not fit this reader's reused fof/tff TERM
+# grammar at all (a "[...]" list or a "(name,system)" pair is not a legal
+# TPTP term) -- so a real multi-modal file fails to parse with a generic,
+# unhelpful "no terminal matches '['" syntax error before _QmltpTransformer
+# .stmt ever runs (that method's own "keyword == 'tpi'" check is kept as a
+# defensive fallback for the rare tpi(...) whose payload WOULD otherwise
+# parse). This cheap pre-scan catches the real construct up front and
+# refuses it BY NAME instead. A statement opens the text or follows the "."
+# that ends the one before it, wherever its lines break: "tpi(X)" on a line of
+# its own inside a formula is the atom of a predicate that is called tpi.
+_TPI_STATEMENT_RE = re.compile(r"(?:\A|\.)\s*tpi\s*\(")
 
 
-def _parse(text: str, parser: Lark, what: str):
-    """Parse + transform with unified error handling (unwrapping lark's
-    VisitError) -- the exact mirror of fol.tptp_input._parse."""
-    try:
-        tree = parser.parse(text)
-    except QmltpParsingError:
-        raise
-    except Exception as exc:
-        raise QmltpParsingError(f"SYNTAX_ERROR: could not parse QMLTP {what}: {exc}")
-    try:
-        return _TRANSFORMER.transform(tree)
-    except VisitError as exc:
-        original = exc.orig_exc
-        if isinstance(original, (ParsingError, NotImplementedError)):
-            raise original
-        raise QmltpParsingError(f"SYNTAX_ERROR: in QMLTP {what}: {original}")
+def _refuse_multi_modal_directives(text: str, *, problem: bool) -> None:
+    """Refuse a ``tpi(...)`` statement by name before the grammar is tried. Quoted atoms and
+    comments are taken out first, so neither is ever taken for a statement."""
+    if problem and "tpi" in text and _TPI_STATEMENT_RE.search(_QUOTED_OR_COMMENT.sub(" ", text)):
+        raise NotImplementedError(
+            "qmltp_input: 'tpi(...)' multi-modal set_logic directives (the "
+            "MML domain) are outside this reader's supported mono-modal "
+            "fragment -- see module docstring 'Scope'.")
+
+
+_QMLTP = _Dialect("QMLTP", QmltpParsingError, _QmltpTransformer(),
+                  _refuse_multi_modal_directives, lambda text: None)
 
 
 # =============================================================================
@@ -359,7 +373,7 @@ def parse_qmltp_formula(text: str) -> Node:
         NotImplementedError: ``text`` uses an indexed ``#box(...)``/
             ``#dia(...)`` connective — see module docstring 'Scope'.
     """
-    return _parse(text, _FORMULA_PARSER, "formula")
+    return _parse(text, _FORMULA_PARSER, "formula", dialect=_QMLTP)
 
 
 # A header field line: optional leading whitespace, '%', optional whitespace,
@@ -469,20 +483,6 @@ def _parse_qmltp_header(text: str) -> QmltpHeader:
     )
 
 
-# A top-level "tpi(...)" statement's own payload (a bracketed
-# name/system-pair list, e.g. "modal([cumulative,rigid,local],
-# [(fool,s4),(a,s4)])") does not fit this reader's reused fof/tff TERM
-# grammar at all (a "[...]" list or a "(name,system)" pair is not a legal
-# TPTP term) -- so a real multi-modal file fails to parse with a generic,
-# unhelpful "no terminal matches '['" syntax error before _QmltpTransformer
-# .stmt ever runs (that method's own "keyword == 'tpi'" check is kept as a
-# defensive fallback for the rare tpi(...) whose payload WOULD otherwise
-# parse). This cheap pre-scan catches the real construct up front and
-# refuses it BY NAME instead.
-# (?:^|(?<=\r)): a line also starts after a bare CR, which (?m)^ ignores.
-_TPI_STATEMENT_RE = re.compile(r"(?:^|(?<=\r))\s*tpi\s*\(", re.MULTILINE)
-
-
 def parse_qmltp(text: str) -> QmltpProblem:
     """Parse a whole QMLTP problem into its formulas *and* its header metadata.
 
@@ -502,12 +502,7 @@ def parse_qmltp(text: str) -> QmltpProblem:
             directive, or an indexed ``#box(...)``/``#dia(...)``
             connective) — see module docstring 'Scope'.
     """
-    if _TPI_STATEMENT_RE.search(text):
-        raise NotImplementedError(
-            "qmltp_input: 'tpi(...)' multi-modal set_logic directives (the "
-            "MML domain) are outside this reader's supported mono-modal "
-            "fragment -- see module docstring 'Scope'.")
-    items = _parse(text, _FILE_PARSER, "problem")
+    items = _parse(text, _FILE_PARSER, "problem", dialect=_QMLTP)
     return QmltpProblem(formulas=tuple(items), header=_parse_qmltp_header(text))
 
 
