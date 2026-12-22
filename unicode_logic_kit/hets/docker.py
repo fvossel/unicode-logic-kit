@@ -111,12 +111,12 @@ backend).
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import shutil
 import subprocess
 import time
-import urllib.error
 import urllib.request
 import uuid
 from typing import Optional, Tuple
@@ -213,8 +213,8 @@ def _probe_health(url: str, timeout: float = _HEALTH_TIMEOUT) -> bool:
             url.rstrip("/") + _VERSION_PATH, timeout=timeout
         ) as resp:
             return 200 <= resp.status < 300
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
+    except (OSError, http.client.HTTPException, ValueError):
+        return False        # a URLError is an OSError; another service may not speak HTTP
 
 
 class HetsContainer:
@@ -263,7 +263,8 @@ class HetsContainer:
 
         cmd = [docker_bin, "run", "-d", "--rm", "-p", f"{self.port}:8000",
                "--name", self.name, HETS_IMAGE]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        # the docker client writes UTF-8, and its message is quoted, not parsed
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             stderr = (proc.stderr or "").strip()
             if _DAEMON_DOWN_RE.search(stderr):
@@ -327,7 +328,7 @@ class HetsContainer:
         if not self._started:
             return
         docker_bin = shutil.which("docker") or "docker"
-        subprocess.run([docker_bin, "stop", self.name], capture_output=True, text=True)
+        subprocess.run([docker_bin, "stop", self.name], capture_output=True)
         self._started = False
 
     def __enter__(self) -> "HetsContainer":

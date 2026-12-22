@@ -93,6 +93,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import uuid
@@ -201,7 +202,7 @@ class OwlTptpResult:
       reasons. Non-``None`` means ``-Y`` was needed, and names the
       sublogic gap.
     * ``console`` — HETS' stdout and stderr for the run that produced
-      :attr:`tptp`, verbatim.
+      :attr:`tptp` (a byte that is no UTF-8 shown as U+FFFD).
     * ``theory`` — the ``-o th`` text — the TRANSLATED theory.
     * ``pretty`` — the ``-o pp.dol`` text — HETS' pretty-printed rendering of the
       SOURCE ontology, and the only one of the three outputs that
@@ -289,11 +290,42 @@ def _resolve_container(container, start_container: bool
         "equivalent.")
 
 
-def _exec(docker: str, container: str, command: str, timeout: float) -> Tuple[int, str]:
-    """Run one shell command inside the container; return (exit code, console)."""
-    argv = [docker, "exec", container, "sh", "-c", command]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+def _run_utf8(argv: List[str], timeout: float) -> Tuple[int, str, str]:
+    """Run a program that writes UTF-8 (HETS and the docker client do); return its exit
+    code, stdout and stderr.
+
+    The encoding is named, because Python's default is the machine's locale, in which
+    the same bytes are other characters or none. A byte that is no UTF-8 is kept as a
+    lone surrogate, so that it can neither end the read nor empty the text: a caller
+    that hands the text on asks :func:`_verbatim`, one that quotes it in a message
+    :func:`_readable`.
+    """
+    proc = subprocess.run(argv, capture_output=True, encoding="utf-8",
+                          errors="surrogateescape", timeout=timeout)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _verbatim(text: str, what: str) -> str:
+    """``text``, or a refusal when ``what`` it was read from is not UTF-8 throughout."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RuntimeError(
+            f"hets: {what} is not UTF-8 text (byte 0x{ord(text[exc.start]) & 0xff:02x} after "
+            f"{exc.start} characters), so it cannot be returned as HETS wrote it.") from None
+    return text
+
+
+def _readable(text: str) -> str:
+    """``text`` with every byte that was no UTF-8 shown as the replacement character."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _exec(docker: str, container: str, command: str, timeout: float) -> Tuple[int, str, str]:
+    """Run one shell command inside the container; return (exit code, stdout, stderr).
+
+    ``command`` is a line for ``sh``: every name in it goes through ``shlex.quote``."""
+    return _run_utf8([docker, "exec", container, "sh", "-c", command], timeout)
 
 
 def _hets_command(remote_in: str, remote_out: str, comorphism: str,
@@ -314,13 +346,16 @@ def _hets_command(remote_in: str, remote_out: str, comorphism: str,
     silently leave every CURIE unexpanded. All three come out of ONE
     ``hets-server`` run — verified live; adding ``pp.dol`` costs no extra
     invocation.
+
+    Each argument is quoted for the shell the line is run by: the file has the name the
+    caller gave it, which may hold a space, a parenthesis or a ``;``.
     """
     parts = ["hets-server", "-v2", "-a", "none"]
     if lossy:
         parts.append("-Y")
     parts += ["-t", comorphism, "-o", "th,tptp,pp.dol",
               "-O", remote_out, remote_in]
-    return " ".join(parts)
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 def _refuse_bad_comorphism(comorphism: str) -> None:
@@ -408,17 +443,28 @@ def _pick_output(run: _Run, suffix: str) -> Tuple[str, str]:
         "yourself.")
 
 
-def _node_from_filename(basename: str, suffix: str) -> str:
+def _node_from_filename(basename: str, suffix: str, source: str) -> str:
     """Recover the development-graph node IRI from HETS' output file name.
 
     HETS writes ``<stem>_<percent-encoded node IRI><suffix>``, e.g.
-    ``oeo-hets_https%3A%2F%2Fopenenergyplatform.org%2Fontology%2Foeo%2F.tptp``.
+    ``oeo-hets_https%3A%2F%2Fopenenergyplatform.org%2Fontology%2Foeo%2F.tptp``, where
+    ``<stem>`` is the name of the file it read, ``source``, without its extension. The
+    stem is a known prefix and is removed as one: it may hold an underscore itself. A
+    file named after the stem alone is the node of that name.
     """
     import urllib.parse
 
-    stem = basename[:-len(suffix)] if basename.endswith(suffix) else basename
-    _, sep, encoded = stem.partition("_")
-    return urllib.parse.unquote(encoded) if sep else stem
+    name = basename[:-len(suffix)] if basename.endswith(suffix) else basename
+    stem = posixpath.splitext(source)[0]
+    if name == stem:
+        return name
+    if not name.startswith(stem + "_"):
+        raise RuntimeError(
+            f"hets: hets-server read {source!r} and wrote {basename!r}, which does not "
+            f"begin with {stem + '_'!r}, so the development-graph node the file is about "
+            f"cannot be told from its name. Give the ontology file a plain name (letters, "
+            f"digits, '-', '_') and translate it again.")
+    return urllib.parse.unquote(name[len(stem) + 1:])
 
 
 def _run_hets(docker: str, container: str, remote_dir: str, remote_in: str,
@@ -427,20 +473,19 @@ def _run_hets(docker: str, container: str, remote_dir: str, remote_in: str,
     out_dir = posixpath.join(remote_dir, "out_lossy" if lossy else "out_probe")
     command = _hets_command(remote_in, out_dir, comorphism, lossy)
     argv = [docker, "exec", container, "sh", "-c",
-            f"mkdir -p {out_dir} && cd {remote_dir} && {command}"]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    console = (proc.stdout or "") + (proc.stderr or "")
-    _code, listing = _exec(docker, container,
-                           f"ls -1 {out_dir} 2>/dev/null || true", timeout)
+            f"mkdir -p {shlex.quote(out_dir)} && cd {shlex.quote(remote_dir)} && {command}"]
+    returncode, stdout, stderr = _run_utf8(argv, timeout)
+    _code, listing, _ = _exec(docker, container,
+                              f"ls -1 {shlex.quote(out_dir)} 2>/dev/null || true", timeout)
     outputs = {}
-    for name in (line.strip() for line in listing.splitlines()):
-        if not name:
+    for name in listing.splitlines():
+        if not name.strip():
             continue
-        code, text = _exec(docker, container,
-                           f"cat {posixpath.join(out_dir, name)}", timeout)
+        code, text, _ = _exec(docker, container,
+                              f"cat {shlex.quote(posixpath.join(out_dir, name))}", timeout)
         if code == 0:
-            outputs[name] = text
-    return _Run(argv=argv, returncode=proc.returncode, console=console,
+            outputs[name] = _verbatim(text, f"the file {name!r} HETS wrote")
+    return _Run(argv=argv, returncode=returncode, console=_readable(stdout + stderr),
                 out_dir=out_dir, outputs=outputs)
 
 
@@ -458,7 +503,8 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
 
     Args:
         path: a local OWL file (RDF/XML or functional syntax — whatever HETS
-            reads). It is copied into the container and removed again.
+            reads), of any name. It is copied into the container under that name
+            and removed again.
         lossy: ``True`` (the default) runs the NON-LOSSY translation first as
             a probe and only falls back to ``-Y`` when HETS complains about
             the sublogic, so a loss is always REPORTED on
@@ -494,8 +540,8 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
             HETS refused the comorphism for this theory.
         HetsOwlNormalizationError: HETS refused the ontology because an
             annotation subject is undeclared.
-        RuntimeError: a bad comorphism spelling, or HETS exited without
-            writing a ``.tptp``.
+        RuntimeError: a bad comorphism spelling, HETS exited without
+            writing a ``.tptp``, or a file it wrote is not UTF-8 text.
     """
     _refuse_bad_comorphism(comorphism)
     docker = _docker_bin()
@@ -504,15 +550,13 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
     local_name = os.path.basename(path) or "ontology.owl"
     remote_in = posixpath.join(remote_dir, local_name)
     try:
-        _exec(docker, container_name, f"mkdir -p {remote_dir}", timeout)
-        copy = subprocess.run(
-            [docker, "cp", path, f"{container_name}:{remote_in}"],
-            capture_output=True, text=True, timeout=timeout)
-        if copy.returncode != 0:
+        _exec(docker, container_name, f"mkdir -p {shlex.quote(remote_dir)}", timeout)
+        code, _, problem = _run_utf8(
+            [docker, "cp", path, f"{container_name}:{remote_in}"], timeout)
+        if code != 0:
             raise RuntimeError(
                 f"hets: `docker cp {path} {container_name}:{remote_in}` failed "
-                f"(exit {copy.returncode}): "
-                f"{(copy.stderr or '').strip()!r}")
+                f"(exit {code}): {_readable(problem).strip()!r}")
 
         probe = _run_hets(docker, container_name, remote_dir, remote_in,
                           comorphism, lossy=False, timeout=timeout)
@@ -560,7 +604,7 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
             _pretty_name, pretty_text = _pick_output(run, ".pp.dol")
         except RuntimeError:
             pretty_text = ""
-        node = _node_from_filename(tptp_name, ".tptp")
+        node = _node_from_filename(tptp_name, ".tptp", local_name)
 
         symbols = None
         omitted = None
@@ -591,7 +635,7 @@ def owl_to_tptp(path: str, *, lossy: bool = True,
         # Never leave anything behind in a container this kit does not own,
         # and never write outside /tmp.
         try:
-            _exec(docker, container_name, f"rm -rf {remote_dir}", timeout)
+            _exec(docker, container_name, f"rm -rf {shlex.quote(remote_dir)}", timeout)
         except Exception:
             pass
         if owned is not None:

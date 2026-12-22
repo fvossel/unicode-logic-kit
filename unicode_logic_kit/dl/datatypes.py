@@ -60,7 +60,9 @@ different one for a different value:
   of one denotes a value at all nor that it is the ``xsd:token`` of the same
   text: they are REFUSED by name, like ``xsd:float``;
 * every other literal becomes ``Constant('"abc"^^xsd:string')`` — its own
-  OWL text, kept verbatim, which is the convention :mod:`unicode_logic_kit.dl`
+  OWL text, kept verbatim for a string and *collapsed* for the other datatypes of
+  XSD (white space around an ``xsd:dateTime`` is no part of the value; white space
+  is XSD's four characters and nothing else, for a number as well), which is the convention :mod:`unicode_logic_kit.dl`
   already follows for IRI-shaped names. The unicode syntax writes a constant of
   any name in single quotes when its bare word would not read back as that
   constant, so this one prints ``'"abc"^^xsd:string'`` and reads back through
@@ -94,10 +96,11 @@ approximation this kit does not do.
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Callable, Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from ..fol._fol_nodes import _numeral_from_text
 from ..fol.nodes import And, Atom, Constant, Node, Not, Number, Or
+from ._folding import fold_chain
 
 __all__ = [
     "Literal", "DataRange", "Datatype", "DatatypeRestriction", "DataOneOf",
@@ -292,13 +295,23 @@ def _whitespace_collapse(text: str) -> str:
     return re.sub(" +", " ", _whitespace_replace(text)).strip(" ")
 
 
-#: The datatypes whose lexical form is whitespace-processed before it denotes a
-#: value, with the processing. ``xsd:string`` (and ``rdf:PlainLiteral``) PRESERVE.
+#: What XSD's whitespace processing makes of a lexical form before it denotes a value.
+#: ``xsd:string`` and ``xsd:normalizedString`` keep it or *replace*; every other datatype
+#: of XSD has ``whiteSpace = collapse``. The two of RDF, ``rdf:PlainLiteral`` and
+#: ``rdf:XMLLiteral``, have no such facet, and neither has a datatype the ontology
+#: defines, as far as this kit can tell: they keep the text as it is written.
 _WHITESPACE_PROCESSING: Dict[str, Callable[[str], str]] = {
-    "xsd:normalizedString": _whitespace_replace,
-    "xsd:token": _whitespace_collapse,
-    "xsd:anyURI": _whitespace_collapse,
-}
+    name: _whitespace_collapse for name in _PARENTS if name.startswith("xsd:")}
+_WHITESPACE_PROCESSING["xsd:normalizedString"] = _whitespace_replace
+del _WHITESPACE_PROCESSING["xsd:string"]
+
+
+def processed_lexical(lexical: str, datatype: str) -> str:
+    """``lexical`` after the whitespace processing of ``datatype`` (a canonical name): the
+    text XSD's lexical-to-value map is applied to, and the only thing in this package
+    that decides which characters around a literal do not count."""
+    process = _WHITESPACE_PROCESSING.get(datatype)
+    return lexical if process is None else process(lexical)
 
 #: ``xsd:string`` subtypes with no lexical constraint beyond the whitespace
 #: processing: their literal denotes the ``xsd:string`` value of the processed text.
@@ -364,12 +377,13 @@ class Literal:
         self._check_well_typed()
 
     def _check_well_typed(self) -> None:
-        text = self.lexical.strip()
+        text = processed_lexical(self.lexical, self.datatype)
         if self.datatype in _INTEGER_TYPES:
             low, high = _INTEGER_TYPES[self.datatype]
+            # Compared as decimals: int() refuses a text of some thousand digits.
             if not _INTEGER_LEXICAL.fullmatch(text) or not (
-                    (low is None or int(text) >= low)
-                    and (high is None or int(text) <= high)):
+                    (low is None or Decimal(text) >= low)
+                    and (high is None or Decimal(text) <= high)):
                 raise UnsupportedDatatypeError(
                     f"dl.Literal: {self.lexical!r} is not a well-typed "
                     f"{self.datatype} literal (an ill-typed literal denotes no "
@@ -390,20 +404,14 @@ class Literal:
     # -- text ------------------------------------------------------------- #
 
     def canonical_lexical(self) -> str:
-        """The lexical form the TERM is named after: ``xsd:boolean`` is folded
-        onto ``true``/``false`` (``"1"`` and ``"true"`` are one value), the three
-        datatypes whose whitespace facet is not *preserve* are folded onto the
-        text XSD's whitespace processing makes of the lexical form
-        (``xsd:normalizedString`` *replace*, ``xsd:token`` and ``xsd:anyURI``
-        *collapse*) and every other datatype keeps the lexical form it was
-        written with.
+        """The lexical form the TERM is named after: the text XSD's whitespace
+        processing makes of the lexical form for the datatype
+        (:func:`processed_lexical`), with ``xsd:boolean`` folded
+        onto ``true``/``false`` (``"1"`` and ``"true"`` are one value). A datatype
+        without such processing keeps the lexical form it was written with.
         """
-        if self.datatype == "xsd:boolean":
-            return _BOOLEAN_CANONICAL[self.lexical.strip()]
-        process = _WHITESPACE_PROCESSING.get(self.datatype)
-        if process is not None:
-            return process(self.lexical)
-        return self.lexical
+        text = processed_lexical(self.lexical, self.datatype)
+        return _BOOLEAN_CANONICAL[text] if self.datatype == "xsd:boolean" else text
 
     def to_unicode(self) -> str:
         """The OWL 2 text of the literal: ``"400"^^xsd:integer`` or
@@ -425,7 +433,7 @@ class Literal:
         if self.datatype not in EXACT_NUMBER_DATATYPES:
             return None
         try:
-            return Decimal(self.lexical.strip())
+            return Decimal(processed_lexical(self.lexical, self.datatype))
         except InvalidOperation:        # pragma: no cover - checked at construction
             return None
 
@@ -686,14 +694,6 @@ def _paren_range(dr: DataRange) -> str:
 # The first-order image of a data range
 # --------------------------------------------------------------------------- #
 
-def _fold(ctor, parts: Iterable[Node]) -> Node:
-    parts = list(parts)
-    acc = parts[0]
-    for part in parts[1:]:
-        acc = ctor(acc, part)
-    return acc
-
-
 def datarange_to_fol(datarange: DataRange, term: Node) -> Node:
     """The first-order image ``δ(DR, t)`` of a data range, with ``term`` (a
     ``Variable``, or any other term) standing for the data value under
@@ -723,17 +723,18 @@ def datarange_to_fol(datarange: DataRange, term: Node) -> Node:
         parts = [datarange_to_fol(datarange.base, term)]
         for facet, bound in datarange.facets:
             parts.append(Atom(_ORDER_FACETS[facet], (term, bound.to_term())))
-        return _fold(And, parts)
+        return fold_chain(And, parts)
     if isinstance(datarange, DataOneOf):
-        return _fold(Or, [Atom("=", (term, value.to_term()))
-                          for value in datarange.values])
+        equations: List[Node] = [Atom("=", (term, value.to_term()))
+                                 for value in datarange.values]
+        return fold_chain(Or, equations)
     if isinstance(datarange, DataComplementOf):
         return And(Atom(OWL_DATA, (term,)),
                    Not(datarange_to_fol(datarange.datarange, term)))
     if isinstance(datarange, DataIntersectionOf):
-        return _fold(And, [datarange_to_fol(r, term) for r in datarange.ranges])
+        return fold_chain(And, [datarange_to_fol(r, term) for r in datarange.ranges])
     if isinstance(datarange, DataUnionOf):
-        return _fold(Or, [datarange_to_fol(r, term) for r in datarange.ranges])
+        return fold_chain(Or, [datarange_to_fol(r, term) for r in datarange.ranges])
     raise TypeError(f"datarange_to_fol: unsupported data range {type(datarange).__name__}")
 
 

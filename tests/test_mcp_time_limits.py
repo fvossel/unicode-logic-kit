@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("mcp", reason="optional [mcp] extra not installed")
 
-from unicode_logic_kit.dl.concepts import And, Atomic, Exists, ForAll, Not, Or  # noqa: E402
+from unicode_logic_kit.dl.concepts import And, Atomic, Not, Or  # noqa: E402
 from unicode_logic_kit.mcp import server  # noqa: E402
 
 SEARCH_TOOLS = ["dl_concept_satisfiable", "dl_subsumes", "dl_equivalent", "dl_abox_consistent",
@@ -26,12 +26,20 @@ def test_a_searching_tool_takes_timeout_ms(tool):
     assert parameter.default == 10000
 
 
-def _hard_concept_text(n=14):
-    """The unsatisfiable concept of tests/test_time_limits.py, measured at over 15 s."""
-    c = And(Exists("s", Atomic("E")), ForAll("s", Not(Atomic("E"))))
-    for i in range(n):
-        c = And(Or(Exists("r", Atomic(f"A{i}")), Exists("r", Atomic(f"B{i}"))), c)
-        c = And(Or(Atomic(f"C{i}"), Atomic(f"D{i}")), c)
+def _hard_concept_text(holes=7):
+    """The unsatisfiable concept of tests/test_time_limits.py: one more pigeon than holes,
+    which a search that splits disjunctions refutes in exponentially many steps only."""
+    clauses = []
+    for i in range(holes + 1):
+        somewhere = Atomic(f"P{i}H0")
+        for k in range(1, holes):
+            somewhere = Or(somewhere, Atomic(f"P{i}H{k}"))
+        clauses.append(somewhere)
+    clauses += [Or(Not(Atomic(f"P{i}H{k}")), Not(Atomic(f"P{j}H{k}")))
+                for k in range(holes) for i in range(holes + 1) for j in range(i + 1, holes + 1)]
+    c = clauses[0]
+    for clause in clauses[1:]:
+        c = And(c, clause)
     return c.to_unicode()
 
 

@@ -13,13 +13,12 @@ Public API: :class:`Classification`, :func:`classify`.
 """
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Iterable, List, Optional, Set
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Set
 
-from .concepts import (
-    Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
-    InverseRole, Nominal, HasValue, DATA_CONCEPTS,
+from .concepts import Concept, Atomic, subconcepts
+from .tableau import (
+    TBox, subsumes, _reject_inputs, _reject_role_box, _tbox_class_expressions,
 )
-from .tableau import TBox, subsumes, _reject_beyond_alc, _reject_inputs, _reject_role_box
 from .._deadline import time_limited
 
 
@@ -46,69 +45,15 @@ class Classification:
     """Canonical name -> ALL (transitively closed) super-concept names."""
 
 
-def _atomic_names(concept: Concept, names: Set[str]) -> None:
-    """Recursively collect every :class:`Atomic` name occurring in ``concept`` into ``names``.
+def _atomic_names(concept: Concept) -> Iterator[str]:
+    """Every :class:`Atomic` name occurring in ``concept``.
 
-    Refuses — through the tableau's own concept guard, with
-    :class:`~unicode_logic_kit.dl.tableau.UnsupportedConceptError`, the refusal every
-    other entry point gives — a :class:`~unicode_logic_kit.dl.concepts.Nominal`
-    (caught directly: it is not "atomic-shaped" enough to fall through the
-    isinstance chain below, so it hits the final ``else`` on its own) or an
-    :class:`~unicode_logic_kit.dl.concepts.InverseRole`-valued ``role`` field
-    (checked EXPLICITLY in the ``Exists``/``ForAll``/``AtLeast``/``AtMost``
-    branch below, unlike :func:`unicode_logic_kit.dl.concepts.nnf`'s matching
-    branches, which leave ``role`` untyped on purpose — see that function's
-    docstring): without this explicit check, an ``InverseRole``-only axiom
-    would silently contribute NO names to :func:`classify`'s vocabulary
-    (``Exists``/``ForAll`` only ever recurse into ``.concept``, never inspect
-    ``.role``), so a TBox whose ONLY axiom uses one would classify as an empty,
-    vacuously "fine" hierarchy instead of raising — the one shape in this
-    module where :func:`unicode_logic_kit.dl.tableau.subsumes`'s own
-    ``_reject_beyond_alc`` guard would never even get called to catch it (see
-    :func:`classify`'s docstring: it never calls ``subsumes`` at all when its
-    collected vocabulary is empty).
-
-    A :class:`~unicode_logic_kit.dl.concepts.HasValue` and a data restriction are
-    refused through the tableau's own concept guard, with
-    :class:`~unicode_logic_kit.dl.tableau.UnsupportedConceptError`.
+    A role, an individual, a data property and a data range name no class and
+    contribute nothing. Whether the concept is one the reduction to ``subsumes`` decides
+    is not asked here: :func:`classify` has run the tableau's own concept guard over
+    every class expression before it reads a name.
     """
-    if isinstance(concept, Atomic):
-        names.add(concept.name)
-    elif isinstance(concept, (Top, Bottom)):
-        pass
-    elif isinstance(concept, DATA_CONCEPTS):
-        # A data restriction names a DATA property and a data range, never a
-        # class, so it contributes no name -- but it is outside the fragment the
-        # reduction to ``subsumes`` decides, and with a one-name vocabulary
-        # ``subsumes`` is never called to say so. The tableau's own concept
-        # guard raises the SAME refusal every other entry point gives.
-        _reject_beyond_alc(concept)
-    elif isinstance(concept, HasValue):
-        # Contributes NO class name -- a value restriction names a ROLE and an
-        # INDIVIDUAL, neither of which belongs in a subsumption hierarchy over
-        # named CONCEPTS -- but it is a nominal in disguise, which the reduction
-        # to ``subsumes`` does not decide, and with a one-name vocabulary
-        # ``subsumes`` is never called to say so. The tableau's own concept
-        # guard raises the SAME refusal every other entry point gives.
-        _reject_beyond_alc(concept)
-    elif isinstance(concept, Not):
-        _atomic_names(concept.concept, names)
-    elif isinstance(concept, (And, Or)):
-        _atomic_names(concept.left, names)
-        _atomic_names(concept.right, names)
-    elif isinstance(concept, (Exists, ForAll, AtLeast, AtMost)):
-        if isinstance(concept.role, InverseRole):
-            # An inverse role contributes no class name either, and with a
-            # one-name vocabulary ``subsumes`` is never called to refuse it. The
-            # tableau's own concept guard raises the SAME refusal every other
-            # entry point gives (UnsupportedConceptError, which the MCP tools
-            # return as a structured error; a bare TypeError escaped them).
-            _reject_beyond_alc(concept)
-        _atomic_names(concept.concept, names)
-    else:
-        # A bare Nominal lands here: refused by the same guard, by name.
-        _reject_beyond_alc(concept)
-        raise TypeError(f"classify: unsupported concept {type(concept).__name__}")
+    return (node.name for node in subconcepts(concept) if isinstance(node, Atomic))
 
 
 def _equivalence_classes(names: List[str], holds) -> List[Set[str]]:
@@ -140,11 +85,13 @@ def _equivalence_classes(names: List[str], holds) -> List[Set[str]]:
 def classify(tbox: TBox, concepts: Optional[Iterable[Concept]] = None) -> Classification:
     """Classify every named concept of ``tbox`` into a subsumption hierarchy.
 
-    The vocabulary is every :class:`Atomic` name reachable from ``tbox.inclusions``
-    (walked through ``And``/``Or``/``Not``/``Exists``/``ForAll``), extended with the
-    names occurring in ``concepts`` when given — useful for a name of interest that
-    never appears in an axiom (and so would otherwise be invisible, an isolated node
-    with no parents/children/ancestors and a singleton equivalence class).
+    The vocabulary is every :class:`Atomic` name in a class expression ``tbox`` stores —
+    the two sides of a concept inclusion, the filler of a domain axiom and of a range
+    axiom, at any depth — so the two spellings of one axiom
+    (``ObjectPropertyDomain(r C)`` and ``∃r.⊤ ⊑ C``) give the same hierarchy. It is
+    extended with the names occurring in ``concepts`` when given — useful for a name of
+    interest that never appears in an axiom (and so would otherwise be invisible, an
+    isolated node with no parents/children/ancestors and a singleton equivalence class).
 
     Raises:
         ~unicode_logic_kit.dl.tableau.UnsupportedAxiomError:
@@ -165,21 +112,17 @@ def classify(tbox: TBox, concepts: Optional[Iterable[Concept]] = None) -> Classi
     # concept_satisfiable/abox_consistent open with. A TBox with zero or one
     # named concept never reaches `subsumes`, so inheriting it was not enough.
     _reject_role_box(tbox, None)
-    names: Set[str] = set()
-    for sub, sup in tbox.inclusions:
-        _atomic_names(sub, names)
-        _atomic_names(sup, names)
     extra = list(concepts) if concepts is not None else []
-    for c in extra:
-        _atomic_names(c, names)
-    # The concept-level half of the same guard, over EVERY class expression the
-    # TBox stores (a domain or range filler included -- `_atomic_names` above
-    # reads inclusions only) and over the extra concepts. `subsumes` runs it per
-    # pair, but a vocabulary of fewer than two names makes no such call, and a
-    # knowledge base that every other entry point refuses (an OWL 2 built-in
-    # property name as a restriction's role, a nominal in a domain filler) got a
-    # hierarchy here.
+    # The concept-level half of the same guard, over every class expression the
+    # TBox stores and over the extra concepts. `subsumes` runs it per pair, but a
+    # vocabulary of fewer than two names makes no such call, and a knowledge base
+    # that every other entry point refuses (an OWL 2 built-in property name as a
+    # restriction's role, a nominal in a domain filler, an axiom over an inverse
+    # role that names no class at all) got a hierarchy here.
     _reject_inputs(tbox, None, extra)
+    names: Set[str] = set()
+    for expression in _tbox_class_expressions(tbox) + extra:
+        names.update(_atomic_names(expression))
     ordered = sorted(names)
 
     # The O(n^2) reduction: decide sub/sup for every ordered pair with `subsumes`.

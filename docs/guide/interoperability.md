@@ -1671,7 +1671,11 @@ than written down as advice:
 A third guard falls out of the same reasoning: a **0-ary** predicate cannot be
 attached to one example, so it would hold globally. It is excluded from an
 inferred vocabulary (visibly, and noted in the emitted file) and refused if
-named explicitly.
+named explicitly. The same happens to a predicate whose Prolog name is taken in
+the program the learner loads: by the target, by `pos/1` or `neg/1` of the
+examples file, or by Prolog itself (`Atom/1` would be written `atom/1`, a
+built-in for which a program can state no facts). The number of arguments counts,
+so `Atom/2` is fine.
 
 ### Aleph: the other file layout
 
@@ -1746,25 +1750,29 @@ with the task's own vocabulary, so the predicate names come back **exactly as
 they were emitted** rather than in the importer's capitalised spelling — which
 is what makes the result checkable against the structures it came from.
 
-The way back is where the encoding is checked a second time. Three shapes are
+The way back is where the encoding is checked a second time. These shapes are
 refused instead of translated, each because no formula about a single structure
 means the same thing:
 
 ```python
-from unicode_logic_kit.ilp import clause_to_formula, IlpEncodingError
+from unicode_logic_kit.ilp import clause_to_formula
 
 for clause, why in [
     ("amide(A) :- n(C), atom_in(B, C).",          "names a second example"),
     ("amide(A) :- n(A), atom_in(A, B).",          "example variable survives"),
     ("amide(A) :- n(C), atom_in(A, B), o(B).",    "goal not linked to the example"),
+    ("amide(A) :- atom_in(A, m1_c1), atom_in(A, B), o(B).", "names an individual"),
+    (r"amide(A) :- \+ o(B), atom_in(A, B).",      "negation before its variable has a value"),
 ]:
     try:
-        clause_to_formula(clause)
-    except IlpEncodingError:
+        clause_to_formula(clause, negation_as_failure="classical")
+    except ValueError:      # an IlpEncodingError, or the Prolog reader's own refusal
         print("refused:", why)
 # → refused: names a second example
 # → refused: example variable survives
 # → refused: goal not linked to the example
+# → refused: names an individual
+# → refused: negation before its variable has a value
 ```
 
 The third is the subtle one. In `amide(A) :- n(C), atom_in(A, B), o(B).` nothing
@@ -1774,7 +1782,9 @@ example at once. Reading it as `∃c N(c)` over one structure would turn that
 global claim into a local one, and a clause that covers a negative example would
 come back scoring perfectly — the very outcome the module exists to prevent.
 Linkage propagates through positive goals only, because `\+` binds nothing in
-SLDNF.
+SLDNF. For the same reason a variable under `\+` needs a positive goal to its LEFT that
+binds it (the membership atom will do): Prolog calls the goals in that order, and
+`\+ o(B)` with `B` open asks whether no example at all has an oxygen.
 
 ### Is the task even sound?
 

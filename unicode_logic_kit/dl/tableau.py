@@ -326,12 +326,12 @@ individual is trivially "in ⊤" whether or not the literal concept ``Top()``
 was ever added to its label, matching how the rest of the tableau treats ⊤ as
 inert.
 
-**The three new completion rules**, all confined to their own functions and
-consulted from :func:`_solve` in the same nondeterministic-then-generating
-order the ⊔-rule and ∃-rule already use:
+**The three completion rules**, all confined to their own functions and
+consulted from :func:`_solve` through :func:`_find_restriction`, node by node
+(see "Search order"):
 
-1. **≥-rule** (:func:`_find_atleast`, deterministic *generation*, mirrors the
-   ∃-rule): if ``x : ≥n r.C`` and ``x`` does not already have ``n``
+1. **≥-rule** (:func:`_lacks_witnesses` + :func:`_grow`, deterministic
+   *generation*, one pair of functions with the ∃-rule): if ``x : ≥n r.C`` and ``x`` does not already have ``n``
    pairwise-distinct ``r``-neighbours in ``C``, generate ``n`` FRESH nodes,
    each an ``r``-edge from ``x`` labelled ``C`` (plus the internalised TBox
    concepts, like the ∃-rule), and mark them PAIRWISE distinct from each
@@ -373,8 +373,8 @@ order the ⊔-rule and ∃-rule already use:
    Sattler, "An Overview of Tableau Algorithms for Description Logics",
    *Studia Logica* 2001).
 
-**Termination.** ``_find_atleast``/``_find_choose``/``_find_mergeable`` all
-skip blocked nodes exactly like ``_find_exists`` (a blocked node's
+**Termination.** :func:`_find_restriction` passes over a blocked node for the ∃-,
+the ≥-, the ≤- and the choose-rule alike (a blocked node's
 consistency is guaranteed by its blocker's, so no rule — old or new — is
 ever applied to one). The ≥-rule's generated labels are drawn from the same
 finite subconcept/RBox-role closure ``AtLeast``/``AtMost`` are themselves
@@ -668,20 +668,33 @@ space is visited before the branch closes.
 * **Which disjunction is split** (:func:`_find_disjunction`). A disjunction is
   FORCED when at most one of its alternatives (the leaves of the nested ``⊔``) is
   not already contradicted by its node's label — ``⊥``, or an atom whose
-  complement is in the label. Splitting a forced disjunction costs one step: the
-  branch of a contradicted alternative closes at once and the other alternative
-  is the only way on. So the first forced disjunction is split first, and when none
-  is forced, the first unresolved one. "First" is in node creation order and, in a
+  complement is in the label. A forced disjunction leaves nothing to choose: the one
+  alternative left is added in place, and no branch is opened. So the first forced
+  disjunction comes first, and when none
+  is forced, the first unresolved one is split. "First" is in node creation order and, in a
   label, in the order the label received its concepts. The pigeonhole concept
   PHP(n+1, n) (n+1 pigeons, n holes, every pigeon in some hole, no two in one
   hole) shows the difference: splitting the "no two share hole k" clauses in the
   order they were inserted needs about 9 000 steps for four pigeons and does not
-  finish within the default budget for five, while splitting a forced disjunction
+  finish within the default budget for five, while taking a forced disjunction
   first propagates each pigeon's hole into the clauses of that hole and needs about
-  500 and 25 000.
-* **Which rule fires.** Disjunction, choose, merge, ∃, ≥ — in that order, the
-  deterministic ⊓ / ∀ rules first. Within a rule, nodes are taken oldest first
-  and a node's concepts in insertion order.
+  270 and 17 000.
+* **Which rule fires.** The deterministic ⊓ / ∀ rules first, then a forced
+  disjunction. After them the branch is worked off NODE BY NODE, the oldest first,
+  and not rule by rule: what a node's own restrictions ask for is not kept waiting by
+  anything a younger node leaves open. At one node the order is ∃ and ≥ (they
+  create the witnesses and choose nothing), then the split of a disjunction, then
+  choose, then merge; within a rule, a node's concepts in insertion order.
+  Backtracking is chronological, so every choice made between a restriction and the
+  contradiction it takes part in is multiplied into the search: with
+  ``Functional(hasMother)`` and ``Person ⊑ ∃hasParent.Person``, the contradiction in
+  ``Person ⊓ ≥2 hasMother.Person`` is found in a few steps at the element itself,
+  and only after every combination of the disjunctions of all its ancestors when
+  the ≥-rule waits for the last open ∃.
+* **How the choices are kept.** In a list (:class:`_Choice`), never on Python's
+  stack: the number of choices along a branch is bounded by the step budget, not by
+  the recursion limit. A rule that only adds to the branch is taken back by cutting
+  the branch to its earlier size; a merge rewrites the branch and works on a copy.
 * **Which pair a ≤-restriction merges first.** The ≤-rule tries EVERY candidate
   pair as a branch of its own (see "Qualified number restrictions"), so on a
   branch that closes the order of the pairs changes nothing; the pairs are in
@@ -695,17 +708,20 @@ Public API: :class:`TBox`, :class:`ABox`, :func:`concept_satisfiable`,
 :class:`RoleExpressionError`.
 """
 
+import functools
 from collections.abc import Set as _AbstractSet
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
-from itertools import combinations
+from itertools import combinations, islice
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
+from ._folding import operands
 from .concepts import (
     Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
     InverseRole, Nominal, HasValue, DATA_CONCEPTS, DataHasValue, DataForAll,
-    DataAtLeast, DataAtMost, nnf,
+    DataAtLeast, DataAtMost, builtin_class, nnf, subconcepts,
 )
+from ..fol.nodes import Atom
 from .datatypes import (
     BUILTIN_DATATYPES, DataRange, Datatype, Literal, UnsupportedDatatypeError,
     canonical_datatype_name, datarange_datatypes,
@@ -729,7 +745,11 @@ class UnsupportedConceptError(ValueError):
     :func:`abox_consistent` call contains a :class:`~unicode_logic_kit.dl.concepts.Nominal`,
     a :class:`~unicode_logic_kit.dl.concepts.HasValue` (a nominal in disguise) or an
     :class:`~unicode_logic_kit.dl.concepts.InverseRole`-valued role — the **I**
-    (inverse roles) and **O** (nominals) beyond this tableau's **ALCHQ** fragment
+    (inverse roles) and **O** (nominals) beyond this tableau's **ALCHQ** fragment —
+    or a class name that is no name of an ordinary class: ``Atomic("owl:Thing")`` and
+    ``Atomic("owl:Nothing")``, which OWL 2 gives a fixed meaning (on every route), and in
+    :func:`~unicode_logic_kit.dl.translate.concept_to_modal` a class called like a
+    truth constant
     (see "Inverse roles and nominals (I, O) — refused, not decided" and "Value
     restrictions (ObjectHasValue)" in the module docstring). Raised by
     :func:`_reject_beyond_alc`, named for the exact offending construct, before
@@ -787,8 +807,8 @@ class RoleExpressionError(ValueError):
       ``r ⊑ s``.)
     * one of the four OWL 2 built-in role names (:data:`RESERVED_ROLE_SPELLINGS`)
       — see "The OWL 2 built-in roles" in the module docstring;
-    * a role called ``=`` or ``≠``, which the FOL image would render as the
-      equality atom.
+    * a role called ``=``, ``≠``, ``<``, ``>``, ``≤`` or ``≥``, which the FOL image
+      would render as its own comparison atom.
 
     This is NOT the "builders never refuse" rule being broken (see "The
     axiom-kind table"): that rule is about axiom KINDS, every one of which a
@@ -852,11 +872,12 @@ def is_tautological_role_inclusion(sub_role, super_role) -> bool:
             or reserved_role(sub_role) in RESERVED_BOTTOM_ROLES)
 
 
-#: Role names the FOL image cannot carry as ordinary predicates: it renders an
-#: atom named ``=`` / ``≠`` as the equality / disequality of its two arguments
-#: (that is how ``⊤`` and ``⊥`` are spelled), so a role called that would be
-#: silently read as a different axiom. No OWL source can produce such a name.
-_EQUALITY_ROLE_NAMES: FrozenSet[str] = frozenset({"=", "≠"})
+#: Role names the FOL image cannot carry as ordinary predicates, because an atom of
+#: that name over two terms IS a comparison to it: ``=`` / ``≠`` (that is how ``⊤`` and
+#: ``⊥`` are spelled) and the four ordering atoms ``< > ≤ ≥`` a facet of a data range
+#: becomes. A role called that would be merged with the image's own atom and silently
+#: read as a different axiom. The set is the AST's own table of comparison atoms.
+_COMPARISON_ROLE_NAMES: FrozenSet[str] = frozenset(Atom.INFIX_PREDS_P9)
 
 
 def _inverse_advice(kind: Optional[str], role: str) -> str:
@@ -929,15 +950,17 @@ def _inverse_advice(kind: Optional[str], role: str) -> str:
             "for one).")
 
 
-def _equality_name_message(where: str, name: str) -> str:
-    """The refusal for a role (or property) called ``=`` or ``≠`` — see
-    :data:`_EQUALITY_ROLE_NAMES`."""
+def _comparison_name_message(where: str, name: str) -> str:
+    """The refusal for a role (or property) called like a comparison atom — see
+    :data:`_COMPARISON_ROLE_NAMES`."""
+    kind = {"=": "EQUALITY", "≠": "DISEQUALITY"}.get(name, "ORDERING")
+    use = ("it is how ⊤ and ⊥ are spelled" if name in ("=", "≠") else
+           "it is what a facet such as xsd:maxInclusive becomes")
     return (f"{where}: {name!r} is the name of the "
-            f"{'EQUALITY' if name == '=' else 'DISEQUALITY'} atom the FOL image "
-            f"renders (it is how ⊤ and ⊥ are spelled), not a role name: every "
+            f"{kind} atom the FOL image "
+            f"renders ({use}), not a role name: every "
             f"image of an axiom over it would be printed as "
-            f"{'x = y' if name == '=' else 'x ≠ y'}, a different axiom, and no "
-            f"OWL ontology can produce such a name. Give the role an ordinary "
+            f"x {name} y, a different axiom. Give the role an ordinary "
             f"name.")
 
 
@@ -997,8 +1020,8 @@ def _check_role_name(value, *, where: str, allow_inverse: bool = False,
         raise RoleExpressionError(
             f"{where}: expected a role NAME (str), got "
             f"{type(value).__name__} {value!r}.")
-    if value in _EQUALITY_ROLE_NAMES:
-        raise RoleExpressionError(_equality_name_message(where, value))
+    if value in _COMPARISON_ROLE_NAMES:
+        raise RoleExpressionError(_comparison_name_message(where, value))
     builtin = reserved_role(value)
     if builtin is None:
         return
@@ -1011,10 +1034,16 @@ def _check_role_name(value, *, where: str, allow_inverse: bool = False,
                   "property ALCHQ relies on and this kit does not have.")
     else:
         what = "the empty property: it relates no pair at all"
+        # The empty DATA property has no spelling with an object restriction: that
+        # would make P an object property as well, which every image refuses.
         remedy = ("An inclusion OUT OF it is a tautology, and "
                   "dl.parse_owl_functional consumes that shape as a documented "
-                  "no-op; 'P is empty' is the concept inclusion ⊤ ⊑ ∀P.⊥, "
-                  "which this kit does decide.")
+                  "no-op; 'P is empty' is the concept inclusion "
+                  + ("⊤ ⊑ ≤0 P.rdfs:Literal (dl.TBox.add(dl.Top(), dl.DataAtMost(0, "
+                     "'P', dl.Datatype('rdfs:Literal')))), which the FOL image "
+                     "states (dl.kb_to_fol with api.prove)."
+                     if "Data" in builtin else
+                     "⊤ ⊑ ∀P.⊥, which this kit does decide."))
     raise RoleExpressionError(
         f"{where}: {value!r} is an OWL 2 BUILT-IN property ({builtin} — "
         f"{what}), not an ordinary role name: ALCHQ (this kit's in-house DL "
@@ -1148,8 +1177,8 @@ def _reject_concept_role(concept, *, where: str) -> None:
         return
     plain = role.role if isinstance(role, InverseRole) else role
     if isinstance(plain, str):
-        if plain in _EQUALITY_ROLE_NAMES:
-            raise RoleExpressionError(_equality_name_message(where, plain))
+        if plain in _COMPARISON_ROLE_NAMES:
+            raise RoleExpressionError(_comparison_name_message(where, plain))
         builtin = reserved_role(plain)
         if builtin is not None:
             raise RoleExpressionError(
@@ -1160,16 +1189,41 @@ def _reject_concept_role(concept, *, where: str) -> None:
 
 def _reject_concept_roles_deep(concept: Concept, *, where: str) -> None:
     """:func:`_reject_concept_role` over ``concept`` and every sub-concept —
-    for a route (the external one) that has no recursive guard of its own over
-    the whole fragment, the way :func:`_reject_beyond_alc` is the tableau's."""
-    stack = [concept]
-    while stack:
-        node = stack.pop()
+    for a caller (an OWL writer, an external route) that has no recursive guard of its
+    own over the whole fragment, the way :func:`_reject_beyond_alc` is the tableau's."""
+    for node in subconcepts(concept):
         _reject_concept_role(node, where=where)
-        for attribute in ("concept", "left", "right"):
-            child = getattr(node, attribute, None)
-            if isinstance(child, Concept):
-                stack.append(child)
+
+
+def _reject_builtin_class(concept: Concept, *, where: str) -> None:
+    """Refuse, by name, an :class:`~unicode_logic_kit.dl.concepts.Atomic` called
+    ``owl:Thing`` or ``owl:Nothing`` (:func:`~unicode_logic_kit.dl.concepts.builtin_class`):
+    OWL 2 fixes what those two classes are, and an ordinary class of that name is
+    another concept with another verdict (``∃r.owl:Nothing`` would be satisfiable). The
+    class twin of :func:`_reject_concept_role`'s built-in property names, and like it
+    a check of ``concept`` ITSELF, which every route that reads a class name runs."""
+    if not isinstance(concept, Atomic):
+        return
+    builtin = builtin_class(concept.name)
+    if builtin is None:
+        return
+    glyph, constructor, what = (
+        ("⊤", "dl.Top()", "everything") if isinstance(builtin, Top)
+        else ("⊥", "dl.Bottom()", "nothing"))
+    raise UnsupportedConceptError(
+        f"{where}: {concept.name!r} is an OWL 2 BUILT-IN class ({glyph}, {what}), and "
+        f"dl.Atomic({concept.name!r}) would be read as an ORDINARY class of that name — "
+        f"a different concept, with a different verdict. Write {constructor}, which is "
+        f"what the OWL readers and dl.parse_concept read the name as.")
+
+
+def _reject_concept_names_deep(concept: Concept, *, where: str) -> None:
+    """:func:`_reject_concept_role` and :func:`_reject_builtin_class` over ``concept`` and
+    every sub-concept, for the external routes: each of them would create an ordinary
+    entity for a name whose meaning OWL 2 fixes."""
+    for node in subconcepts(concept):
+        _reject_concept_role(node, where=where)
+        _reject_builtin_class(node, where=where)
 
 
 def _builtin_in_assertion_message(where: str, kind: str, entry, name: str,
@@ -1228,7 +1282,7 @@ def _reject_abox_roles(abox: Optional["ABox"], *, where: str) -> None:
     for field_name, kind, index in _ABOX_PROPERTY_FIELDS:
         for entry in getattr(abox, field_name):
             name = entry[index]
-            if isinstance(name, str) and name not in _EQUALITY_ROLE_NAMES:
+            if isinstance(name, str) and name not in _COMPARISON_ROLE_NAMES:
                 builtin = reserved_role(name)
                 if builtin is not None:
                     raise RoleExpressionError(_builtin_in_assertion_message(
@@ -2635,7 +2689,8 @@ class _OrderedSet(dict):
 
     A ``dict`` subclass, so that membership, iteration and ``len`` stay at the
     speed of the built-in container; only the set operations the tableau uses
-    are spelled out (``add``, ``update``, ``|=``, ``>=`` and ``copy``).
+    are spelled out (``add``, ``update``, ``|=``, ``>=``, ``==`` and ``copy``), and
+    ``truncate``, which takes the newest members back out.
     """
 
     __slots__ = ()
@@ -2656,6 +2711,17 @@ class _OrderedSet(dict):
     def __ge__(self, other) -> bool:
         """Superset test, as for a ``set`` (``other`` may be any set-like)."""
         return self.keys() >= (other.keys() if isinstance(other, dict) else other)
+
+    def __eq__(self, other) -> bool:
+        """Equality as a ``set``: the same members, in whatever order."""
+        return self.keys() == (other.keys() if isinstance(other, dict) else other)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def truncate(self, length: int) -> None:
+        """Take out the members added last until ``length`` are left."""
+        while len(self) > length:
+            self.popitem()
 
     def copy(self) -> "_OrderedSet":
         duplicate = _OrderedSet()
@@ -2711,17 +2777,19 @@ class _Branch:
     """
 
     __slots__ = ("label", "edges", "order", "counter", "distinct",
-                 "self_distinct", "negative_edges")
+                 "self_distinct", "negative_edges", "_successors", "_indexed_edges",
+                 "_partners", "_indexed_pairs")
 
     def __init__(self):
         self.label = {}                  # node -> ordered set of concepts
         self.edges = _OrderedSet()       # (src, role, dst), in insertion order
         self.order = []                  # nodes in creation order (for blocking)
         self.counter = 0
-        self.distinct = set()            # frozenset({a, b}) pairs forced distinct
+        self.distinct = _OrderedSet()    # frozenset({a, b}) pairs forced distinct
         self.self_distinct = False       # an individual asserted distinct from ITSELF
         self.negative_edges = set()      # (src, role, dst) FORBIDDEN by a
                                          # NegativeObjectPropertyAssertion
+        self.reindex()
 
     def copy(self) -> "_Branch":
         b = _Branch.__new__(_Branch)
@@ -2729,10 +2797,63 @@ class _Branch:
         b.edges = self.edges.copy()
         b.order = list(self.order)
         b.counter = self.counter
-        b.distinct = set(self.distinct)
+        b.distinct = self.distinct.copy()
         b.self_distinct = self.self_distinct
         b.negative_edges = set(self.negative_edges)
+        b.reindex()
         return b
+
+    def size(self) -> Tuple[Tuple[int, ...], int, int, int]:
+        """How much the branch holds: what :meth:`shrink` needs to take back everything
+        that is added after this call.
+
+        Every rule but a merge only ADDS (a concept to a label, a node, an edge, a
+        distinctness pair), and every container keeps the order of insertion, so the
+        state at an earlier point is a prefix of each of them and no copy is needed to
+        come back to it. A merge rewrites the branch and is done on a copy
+        (:func:`_next_way`).
+        """
+        return (tuple(len(self.label[node]) for node in self.order),
+                len(self.edges), len(self.distinct), self.counter)
+
+    def shrink(self, size: Tuple[Tuple[int, ...], int, int, int]) -> None:
+        """Back to the state :meth:`size` was taken in."""
+        labels, edges, distinct, self.counter = size
+        for node in self.order[len(labels):]:
+            del self.label[node]
+        del self.order[len(labels):]
+        for node, length in zip(self.order, labels):
+            self.label[node].truncate(length)
+        if len(self.edges) > edges or len(self.distinct) > distinct:
+            self.edges.truncate(edges)
+            self.distinct.truncate(distinct)
+            self.reindex()
+
+    def reindex(self) -> None:
+        """Forget the two indexes, after an edge or a distinctness pair was removed or
+        rewritten. Each takes in what was added since it was last asked, so nothing has
+        to be told about an addition."""
+        self._successors: Dict[_Node, List[Tuple[str, _Node]]] = {}
+        self._indexed_edges = 0
+        self._partners: Dict[_Node, Set[_Node]] = {}
+        self._indexed_pairs = 0
+
+    def successors(self, node: "_Node") -> List[Tuple[str, "_Node"]]:
+        """``(role, destination)`` of every edge out of ``node``, in insertion order."""
+        if self._indexed_edges < len(self.edges):
+            for source, role, destination in islice(self.edges, self._indexed_edges, None):
+                self._successors.setdefault(source, []).append((role, destination))
+            self._indexed_edges = len(self.edges)
+        return self._successors.get(node, [])
+
+    def partners(self, node: "_Node") -> Set["_Node"]:
+        """Every node ``node`` is FORCED distinct from."""
+        if self._indexed_pairs < len(self.distinct):
+            for a, b in islice(self.distinct, self._indexed_pairs, None):
+                self._partners.setdefault(a, set()).add(b)
+                self._partners.setdefault(b, set()).add(a)
+            self._indexed_pairs = len(self.distinct)
+        return self._partners.get(node, set())
 
     def add_node(self, node: "_Node") -> None:
         if node not in self.label:
@@ -2937,8 +3058,8 @@ def _has_entailed_edge(branch: _Branch, rbox: _RBox, source: _Node, role,
     destination)`` — the one reader of this function.
     """
     ancestors_of = rbox.ancestors
-    return any(s == source and d == destination and role in ancestors_of(r)
-               for (s, r, d) in branch.edges)
+    return any(d == destination and role in ancestors_of(r)
+               for r, d in branch.successors(source))
 
 
 def _clash(branch: _Branch, rbox: _RBox) -> bool:
@@ -2994,9 +3115,7 @@ def _saturate(branch: _Branch, rbox: _RBox) -> bool:
                         branch.label[node].add(part)
                         changed = True
             elif isinstance(c, ForAll):
-                for (s, role, d) in branch.edges:
-                    if s != node:
-                        continue
+                for role, d in branch.successors(node):
                     role_ancestors = rbox.ancestors(role)
                     if c.role not in role_ancestors:
                         continue                      # rule H: role ⊑* c.role fails
@@ -3027,18 +3146,34 @@ def _contradicted(label: "_OrderedSet", c: Concept) -> bool:
     return False
 
 
+def _refuted(label: "_OrderedSet", c: Concept) -> bool:
+    """True iff every alternative of ``c`` (the leaves of the nested ``⊔``, or ``c``
+    itself) is :func:`_contradicted` at a node carrying ``label``."""
+    return all(_contradicted(label, leaf) for leaf in operands(c, Or))
+
+
+def _settled(label: "_OrderedSet", disjunction: Or) -> bool:
+    """True iff ``disjunction`` already holds at a node carrying ``label``: an
+    alternative of it, at any depth of the nested ``⊔``, is ⊤ or in the label. Nothing is
+    left to choose then, whichever of its two sides the alternative stands in."""
+    stack = [disjunction.right, disjunction.left]
+    while stack:
+        part = stack.pop()
+        if isinstance(part, Top) or part in label:
+            return True
+        if isinstance(part, Or):
+            stack.append(part.right)
+            stack.append(part.left)
+    return False
+
+
 def _is_forced(label: "_OrderedSet", disjunction: Concept) -> bool:
     """True iff at most ONE alternative of ``disjunction`` can still hold at a node
     carrying ``label``. The alternatives are the leaves of the (nested) ``⊔``;
     one is out when :func:`_contradicted`."""
     alive = 0
-    stack = [disjunction]
-    while stack:
-        alternative = stack.pop()
-        if isinstance(alternative, Or):
-            stack.append(alternative.right)
-            stack.append(alternative.left)
-        elif not _contradicted(label, alternative):
+    for alternative in operands(disjunction, Or):
+        if not _contradicted(label, alternative):
             alive += 1
             if alive > 1:
                 return False
@@ -3046,22 +3181,23 @@ def _is_forced(label: "_OrderedSet", disjunction: Concept) -> bool:
 
 
 def _find_disjunction(branch: _Branch):
-    """An unresolved ``x : C ⊔ D`` (neither disjunct present yet), or None.
+    """An unresolved ``x : C ⊔ D`` (no alternative of it holds yet, :func:`_settled`), or
+    None.
 
     Which one is a fixed rule, because the ⊔-rule may be applied to any of them and
     the verdict never depends on the choice, while the size of the search does
     ("Search order" in the module docstring): the first unresolved disjunction
     that is FORCED comes first (:func:`_is_forced`: at most one alternative is not
-    already contradicted by its node's label, so one branch of the split dies at
-    once and the other is the only way on), and if there is none, the first
-    unresolved disjunction. "First" is in node creation order, then in the order
-    a label received its concepts: a function of the insertion order alone.
+    already contradicted by its node's label, so there is nothing to choose), and if
+    there is none, the first unresolved disjunction. "First" is in node creation order,
+    then in the order a label received its concepts: a function of the insertion order
+    alone.
     """
     first: Optional[Tuple[_Node, Concept]] = None
     for node in branch.order:
         label = branch.label[node]
         for c in label:
-            if not isinstance(c, Or) or c.left in label or c.right in label:
+            if not isinstance(c, Or) or _settled(label, c):
                 continue
             if first is None:
                 first = (node, c)
@@ -3108,23 +3244,56 @@ def _blocked(branch: _Branch, node: _Node) -> bool:
     """
     if not isinstance(node, _Generated):
         return False                     # named / root individuals are never blocked
-    idx = branch.order.index(node)
     lbl = branch.label[node]
-    return any(branch.label[other] >= lbl
-               for other in branch.order[:idx] if isinstance(other, _Generated))
+    for other in branch.order:
+        if other == node:
+            break
+        if isinstance(other, _Generated) and branch.label[other] >= lbl:
+            return True
+    return False
 
 
-def _find_exists(branch: _Branch):
-    """An unsatisfied, unblocked ``x : ∃r.C`` to generate a witness for, or None."""
+def _find_restriction(branch: _Branch, rbox: _RBox, before: Optional[_Node]):
+    """What the restrictions of the oldest node with something left to do ask for, or
+    None. ``before`` is the node of the first open disjunction (None when there is none):
+    it and the nodes created before it are looked at, and of its own restrictions only
+    those that leave nothing to choose.
+
+    Returns ``((node, restriction), [])`` for a restriction whose witnesses are missing
+    (the ∃- and the ≥-rule, see :func:`_grow`) and ``(None, ways)`` for a choice (the
+    choose-rule, then the ≤-rule). A blocked node is passed over: its blocker answers
+    for it.
+    """
     for node in branch.order:
-        if _blocked(branch, node):
-            continue
-        for c in branch.label[node]:
-            if isinstance(c, Exists):
-                if not any(s == node and role == c.role and c.concept in branch.label[d]
-                           for (s, role, d) in branch.edges):
-                    return node, c
+        restrictions = [c for c in branch.label[node]
+                        if isinstance(c, (Exists, AtLeast, AtMost))]
+        if restrictions and not _blocked(branch, node):
+            for c in restrictions:
+                if _lacks_witnesses(branch, rbox, node, c):
+                    return (node, c), []
+            if node != before:
+                choose = _find_choose(branch, rbox, node, restrictions)
+                if choose is not None:
+                    neighbour, concept, neg_concept = choose
+                    return None, [(neighbour, concept), (neighbour, neg_concept)]
+                pairs = _find_mergeable(branch, rbox, node, restrictions)
+                if pairs:
+                    return None, [_merge_order(branch, a, b) for a, b in pairs]
+        if node == before:
+            return None
     return None
+
+
+def _lacks_witnesses(branch: _Branch, rbox: _RBox, node: _Node, c: Concept) -> bool:
+    """True iff ``node : c`` is an ``∃r.C`` or a ``≥n r.C`` without its successors: the
+    trigger of the ∃-rule and of the ≥-rule."""
+    if isinstance(c, Exists):
+        return not any(role == c.role and _in_concept(branch, d, c.concept)
+                       for role, d in branch.successors(node))
+    if isinstance(c, AtLeast) and c.n > 0:
+        witnesses = _concept_neighbours(branch, rbox, node, c.role, c.concept)
+        return not _has_pairwise_distinct_subset(branch, witnesses, c.n)
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -3149,7 +3318,7 @@ def _role_neighbours(branch: _Branch, rbox: _RBox, x: _Node, role: str) -> List[
     lookup crashes the very next step). ``dict.fromkeys`` dedups while preserving
     the (branch-``edges``-set-determined) enumeration order.
     """
-    return list(dict.fromkeys(d for (s, r, d) in branch.edges if s == x and role in rbox.ancestors(r)))
+    return list(dict.fromkeys(d for r, d in branch.successors(x) if role in rbox.ancestors(r)))
 
 
 def _in_concept(branch: _Branch, node: _Node, concept: Concept) -> bool:
@@ -3174,83 +3343,99 @@ def _marked_distinct(branch: _Branch, a: _Node, b: _Node) -> bool:
 def _has_pairwise_distinct_subset(branch: _Branch, nodes: List[_Node], k: int) -> bool:
     """True iff some size-``k`` subset of ``nodes`` is pairwise FORCED-distinct.
 
-    Brute-force over ``C(len(nodes), k)`` combinations — deciding "is there a
-    pairwise-distinct k-subset" is a clique-existence question in general, but the
-    node sets this reasoner ever builds stay small at the scale it targets (see the
-    module docstring's "Qualified number restrictions" section), so this is fine in
-    practice; it is not meant for adversarially large ``n``.
+    A clique of size ``k`` in the graph of the distinctness pairs, searched for along
+    those pairs only: a node with fewer than ``k - 1`` partners is in no such set and is
+    dropped first, and the rest is grown one node at a time among the common partners of
+    the nodes taken so far. So where no two nodes are marked distinct the answer is there
+    at once, however many of them there are. A partial set is given up when its
+    candidates can be split into fewer groups of mutually unmarked nodes than it still
+    needs members, since a pairwise distinct set takes at most one from each group.
     """
-    if k <= 0:
-        return True
-    if len(nodes) < k:
+    if k <= 1:
+        return len(nodes) >= k
+    if len(nodes) < k or not branch.distinct:
         return False
-    for combo in combinations(nodes, k):
-        if all(_marked_distinct(branch, a, b) for a, b in combinations(combo, 2)):
+    among = set(nodes)
+    partners = {node: branch.partners(node) & among for node in nodes}
+    scarce = [node for node in partners if len(partners[node]) < k - 1]
+    while scarce:
+        for node in scarce:
+            for partner in partners.pop(node):
+                partners[partner].discard(node)
+        scarce = [node for node in partners if len(partners[node]) < k - 1]
+    pending: List[Tuple[int, List[_Node]]] = [(k, list(partners))]
+    while pending:
+        needed, candidates = pending.pop()
+        if needed == 0:
             return True
+        if len(candidates) < needed:
+            continue
+        together = set(candidates)
+        if all(len(partners[node] & together) == len(together) - 1 for node in candidates):
+            return True                        # every two of them are marked distinct
+        groups: List[Set[_Node]] = []
+        for node in candidates:
+            for group in groups:
+                if group.isdisjoint(partners[node]):
+                    group.add(node)
+                    break
+            else:
+                groups.append({node})
+        if len(groups) < needed:
+            continue
+        first, rest = candidates[0], candidates[1:]
+        pending.append((needed, rest))
+        pending.append((needed - 1, [node for node in rest if node in partners[first]]))
     return False
 
 
-def _find_atleast(branch: _Branch, rbox: _RBox):
-    """An unsatisfied, unblocked ``x : ≥n r.C`` needing fresh witnesses, or None
-    (mirrors :func:`_find_exists`; the ≥-rule itself is applied in :func:`_solve`).
+@functools.lru_cache(maxsize=4096)
+def _complement(concept: Concept) -> Concept:
+    """``¬concept`` in negation normal form."""
+    return nnf(Not(concept))
+
+
+def _find_choose(branch: _Branch, rbox: _RBox, node: _Node, restrictions: Sequence[Concept]):
+    """An ``r``-neighbour of ``node`` with neither ``C`` nor ``¬C`` decided for a number
+    restriction ``≥n r.C`` / ``≤n r.C`` among ``restrictions``, or None — the
+    choose-rule's trigger (see the module docstring; needed for the ≤-rule's
+    completeness). Returns ``(neighbour, C, ¬C)``.
     """
-    for node in branch.order:
-        if _blocked(branch, node):
-            continue
-        for c in branch.label[node]:
-            if isinstance(c, AtLeast) and c.n > 0:
-                witnesses = _concept_neighbours(branch, rbox, node, c.role, c.concept)
-                if not _has_pairwise_distinct_subset(branch, witnesses, c.n):
-                    return node, c
+    for c in restrictions:
+        if isinstance(c, (AtLeast, AtMost)) and not isinstance(c.concept, Top):
+            neg_concept = _complement(c.concept)
+            for neighbour in _role_neighbours(branch, rbox, node, c.role):
+                lbl = branch.label[neighbour]
+                if c.concept not in lbl and neg_concept not in lbl:
+                    return neighbour, c.concept, neg_concept
     return None
 
 
-def _find_choose(branch: _Branch, rbox: _RBox):
-    """An ``r``-neighbour of a number-restricted node with neither ``C`` nor ``¬C``
-    decided, or None — the choose-rule's trigger (see the module docstring; needed
-    for the ≤-rule's completeness). Returns ``(neighbour, C, ¬C)``.
-    """
-    for node in branch.order:
-        if _blocked(branch, node):
-            continue
-        for c in branch.label[node]:
-            if isinstance(c, (AtLeast, AtMost)) and not isinstance(c.concept, Top):
-                neg_concept = nnf(Not(c.concept))
-                for neighbour in _role_neighbours(branch, rbox, node, c.role):
-                    lbl = branch.label[neighbour]
-                    if c.concept not in lbl and neg_concept not in lbl:
-                        return neighbour, c.concept, neg_concept
-    return None
-
-
-def _find_mergeable(branch: _Branch, rbox: _RBox):
-    """An ``x : ≤n r.C`` with more than ``n`` ``r``-neighbours in ``C``, together
-    with every candidate NON-distinct pair among them, or None. By this point
+def _find_mergeable(branch: _Branch, rbox: _RBox, node: _Node,
+                    restrictions: Sequence[Concept]) -> List[Tuple[_Node, _Node]]:
+    """Every candidate NON-distinct pair among the ``r``-neighbours in ``C`` of the first
+    ``≤n r.C`` of ``node`` that has more than ``n`` of them, or ``[]``. By this point
     :func:`_clash` has already ruled out ``n+1`` of them being pairwise distinct, so
-    (pigeonhole) at least one non-distinct pair is guaranteed to exist whenever this
-    returns non-None — see the module docstring for why WHICH pair to merge must be
+    (pigeonhole) at least one non-distinct pair is guaranteed to exist whenever there are
+    too many — see the module docstring for why WHICH pair to merge must be
     tried as separate branches rather than picked once.
     """
-    for node in branch.order:
-        if _blocked(branch, node):
-            continue
-        for c in branch.label[node]:
-            if isinstance(c, AtMost):
-                witnesses = _concept_neighbours(branch, rbox, node, c.role, c.concept)
-                if len(witnesses) <= c.n:
-                    continue
-                # ``a != b`` is defense in depth: ``_role_neighbours`` already
-                # dedups by destination, so ``witnesses`` should never contain the
-                # same node twice, but a future duplicate-producing path (here or
-                # in a caller) must fail safe by skipping the degenerate self-pair
-                # rather than handing it to ``_merge`` (see ``_role_neighbours``'s
-                # docstring for what a self-merge does to the branch).
-                pairs = [(a, b) for i, a in enumerate(witnesses)
-                         for b in witnesses[i + 1:]
-                         if a != b and not _marked_distinct(branch, a, b)]
-                if pairs:
-                    return node, c, pairs
-    return None
+    for c in restrictions:
+        if isinstance(c, AtMost):
+            witnesses = _concept_neighbours(branch, rbox, node, c.role, c.concept)
+            if len(witnesses) <= c.n:
+                continue
+            # ``a != b`` is defense in depth: ``_role_neighbours`` already
+            # dedups by destination, so ``witnesses`` should never contain the
+            # same node twice, but a future duplicate-producing path (here or
+            # in a caller) must fail safe by skipping the degenerate self-pair
+            # rather than handing it to ``_merge`` (see ``_role_neighbours``'s
+            # docstring for what a self-merge does to the branch).
+            pairs = [(a, b) for a, b in combinations(witnesses, 2)
+                     if a != b and not _marked_distinct(branch, a, b)]
+            if pairs:
+                return pairs
+    return []
 
 
 def _merge_order(branch: _Branch, a: _Node, b: _Node) -> Tuple[_Node, _Node]:
@@ -3294,12 +3479,13 @@ def _merge(branch: _Branch, keep: _Node, drop: _Node) -> None:
     branch.label[keep] |= branch.label[drop]
     branch.edges = _OrderedSet((keep if s == drop else s, r, keep if d == drop else d)
                                for (s, r, d) in branch.edges)
+    branch.reindex()
     # The FORBIDDEN edges travel with the node exactly as the real ones do, so
     # `assert_same(b, c)` + `r(a, c)` + `¬r(a, b)` clashes after the merge.
     branch.negative_edges = {
         (keep if s == drop else s, r, keep if d == drop else d)
         for (s, r, d) in branch.negative_edges}
-    new_distinct = set()
+    new_distinct = _OrderedSet()
     for pair in branch.distinct:
         a, b = tuple(pair)
         a2, b2 = (keep if a == drop else a), (keep if b == drop else b)
@@ -3312,92 +3498,114 @@ def _merge(branch: _Branch, keep: _Node, drop: _Node) -> None:
     branch.order.remove(drop)
 
 
+#: One way on from a choice: ``(node, concept)`` puts the concept into the node's label,
+#: ``(keep, drop)`` with two nodes makes one of them.
+_Way = Tuple[_Node, Union[Concept, _Node]]
+
+
+class _Choice:
+    """A point of the search where a rule had more than one way on: the branch, its size
+    at that point, and the ways that are still to be tried, the next one LAST."""
+
+    __slots__ = ("branch", "size", "ways")
+
+    def __init__(self, branch: _Branch, ways: List[_Way]) -> None:
+        self.branch = branch
+        self.size = branch.size()
+        self.ways = ways[::-1]
+
+
+def _next_way(choices: List[_Choice]) -> Optional[_Branch]:
+    """The branch of the newest open choice with its next way taken, or ``None`` when no
+    choice is open. A choice whose last way is taken is closed."""
+    if not choices:
+        return None
+    choice = choices[-1]
+    node, what = choice.ways.pop()
+    if not choice.ways:
+        choices.pop()
+    branch = choice.branch
+    branch.shrink(choice.size)
+    if isinstance(what, Concept):
+        branch.label[node].add(what)
+        return branch
+    # Everything else only adds to a branch, and shrink() takes it back; a merge
+    # rewrites it. So it is done on a copy while an open choice still needs the
+    # original (the choices that share one branch are neighbours on the stack).
+    if choices and choices[-1].branch is branch:
+        branch = branch.copy()
+    _merge(branch, node, what)
+    return branch
+
+
+def _grow(branch: _Branch, node: _Node, restriction: Union[Exists, AtLeast],
+          tbox_concepts: List[Concept]) -> None:
+    """The ∃-rule and the ≥-rule: the fresh witnesses ``restriction`` asks for at
+    ``node`` (one, or ``n`` of them marked pairwise distinct)."""
+    count = restriction.n if isinstance(restriction, AtLeast) else 1
+    witnesses = [branch.fresh() for _ in range(count)]
+    for witness in witnesses:
+        branch.edges.add((node, restriction.role, witness))
+        branch.label[witness].update(tbox_concepts)
+        branch.label[witness].add(restriction.concept)
+    for first, second in combinations(witnesses, 2):
+        branch.mark_distinct(first, second)
+
+
 def _solve(branch: _Branch, tbox_concepts: List[Concept], rbox: _RBox, ctx: _Ctx) -> bool:
-    """Return True iff the branch can be completed without a clash (i.e. is consistent)."""
+    """Return True iff the branch can be completed without a clash (i.e. is consistent).
+
+    One loop over one branch. The choices still open are kept in a list, not on the
+    interpreter's stack, so the number of choices along a branch is bounded by the step
+    budget and the memory, never by Python's recursion limit. Which rule fires is the
+    "Search order" of the module docstring.
+    """
+    choices: List[_Choice] = []
     while True:
         ctx.tick()
         if _clash(branch, rbox):
-            return False
+            resumed = _next_way(choices)
+            if resumed is None:
+                return False
+            branch = resumed
+            continue
         if _saturate(branch, rbox):
             continue
-        if _clash(branch, rbox):
-            return False
 
         disjunction = _find_disjunction(branch)
+        ways: List[_Way] = []
         if disjunction is not None:
             node, c = disjunction
-            for option in (c.left, c.right):
-                child = branch.copy()
-                child.label[node].add(option)
-                if _solve(child, tbox_concepts, rbox, ctx):
-                    return True
-            return False
+            label = branch.label[node]
+            sides = [side for side in (c.left, c.right) if not _refuted(label, side)]
+            if len(sides) < 2:                 # nothing to choose between
+                label.add(sides[0] if sides else Bottom())
+                continue
+            ways = [(node, side) for side in sides]
 
-        choose = _find_choose(branch, rbox)
-        if choose is not None:
-            neighbour, concept, neg_concept = choose
-            for option in (concept, neg_concept):
-                child = branch.copy()
-                child.label[neighbour].add(option)
-                if _solve(child, tbox_concepts, rbox, ctx):
-                    return True
-            return False
-
-        mergeable = _find_mergeable(branch, rbox)
-        if mergeable is not None:
-            _node, _c, pairs = mergeable
-            for (a, b) in pairs:
-                keep, drop = _merge_order(branch, a, b)
-                child = branch.copy()
-                _merge(child, keep, drop)
-                if _solve(child, tbox_concepts, rbox, ctx):
-                    return True
-            return False
-
-        existential = _find_exists(branch)
-        if existential is not None:
-            node, c = existential
-            witness = branch.fresh()
-            branch.edges.add((node, c.role, witness))
-            branch.label[witness].update(tbox_concepts)
-            branch.label[witness].add(c.concept)
-            continue
-
-        atleast = _find_atleast(branch, rbox)
-        if atleast is not None:
-            node, c = atleast
-            witnesses = [branch.fresh() for _ in range(c.n)]
-            for w in witnesses:
-                branch.edges.add((node, c.role, w))
-                branch.label[w].update(tbox_concepts)
-                branch.label[w].add(c.concept)
-            for i in range(len(witnesses)):
-                for j in range(i + 1, len(witnesses)):
-                    branch.mark_distinct(witnesses[i], witnesses[j])
-            continue
-
-        return True                      # saturated and clash-free → consistent
+        step = _find_restriction(branch, rbox, None if disjunction is None else disjunction[0])
+        if step is not None:
+            missing, step_ways = step
+            if missing is not None:
+                at, restriction = missing
+                _grow(branch, at, restriction, tbox_concepts)
+                continue
+            ways = step_ways
+        if not ways:
+            return True                        # saturated and clash-free → consistent
+        choices.append(_Choice(branch, ways))
+        following = _next_way(choices)
+        assert following is not None           # a choice with a way was just opened
+        branch = following
 
 
 def _collect_number_restriction_roles(concept: Concept, roles: Set[str]) -> None:
-    """Recursively gather every role name used in an ``AtLeast``/``AtMost`` anywhere
+    """Gather every role name used in an ``AtLeast``/``AtMost`` anywhere
     inside ``concept`` into ``roles`` (see :func:`_check_simple_roles`).
     """
-    if isinstance(concept, (Top, Bottom, Atomic)):
-        return
-    if isinstance(concept, Not):
-        _collect_number_restriction_roles(concept.concept, roles)
-    elif isinstance(concept, (And, Or)):
-        _collect_number_restriction_roles(concept.left, roles)
-        _collect_number_restriction_roles(concept.right, roles)
-    elif isinstance(concept, (Exists, ForAll)):
-        _collect_number_restriction_roles(concept.concept, roles)
-    elif isinstance(concept, (AtLeast, AtMost)):
-        roles.add(concept.role)
-        _collect_number_restriction_roles(concept.concept, roles)
-    else:
-        raise TypeError(
-            f"_collect_number_restriction_roles: unsupported concept {type(concept).__name__}")
+    for node in subconcepts(concept):
+        if isinstance(node, (AtLeast, AtMost)):
+            roles.add(node.role)
 
 
 def _is_simple_role(role: str, rbox: _RBox) -> bool:
@@ -3630,8 +3838,9 @@ def _has_value_message(concept: HasValue) -> str:
 
 
 def _reject_beyond_alc(concept: Concept) -> None:
-    """Raise :class:`UnsupportedConceptError` if ``concept`` (recursively) contains
-    a :class:`~unicode_logic_kit.dl.concepts.Nominal`, a
+    """Raise :class:`UnsupportedConceptError` if ``concept`` contains, at any depth,
+    a :class:`~unicode_logic_kit.dl.concepts.Nominal`, a class name OWL 2 fixes the
+    meaning of (:func:`_reject_builtin_class`), a
     :class:`~unicode_logic_kit.dl.concepts.HasValue` (a nominal in disguise — see
     "Value restrictions (ObjectHasValue)" in the module docstring) or an
     :class:`~unicode_logic_kit.dl.concepts.InverseRole`-valued ``role`` field — the
@@ -3647,6 +3856,12 @@ def _reject_beyond_alc(concept: Concept) -> None:
     reduce (an empty ABox, vocabulary or name list) there is no call to inherit
     it from.
     """
+    for node in subconcepts(concept):
+        _reject_construct_beyond_alc(node)
+
+
+def _reject_construct_beyond_alc(concept: Concept) -> None:
+    """:func:`_reject_beyond_alc` for ``concept`` itself, its parts left to the walk."""
     if isinstance(concept, Nominal):
         raise UnsupportedConceptError(
             f"dl.tableau: Nominal concepts ({{{concept.individual}}}) are outside "
@@ -3654,28 +3869,24 @@ def _reject_beyond_alc(concept: Concept) -> None:
             "decides them. Use dl.owl_reasoner's external, HermiT-backed reasoner "
             "instead.")
     if not isinstance(concept, DATA_CONCEPTS):
-        # An OWL 2 built-in property name (or an equality name, or no name at
-        # all) as the role of THIS node. A data restriction is refused as a
-        # whole below, with its own, more fundamental message.
+        # An OWL 2 built-in property name (or the name of a comparison atom, or
+        # no name at all) as the role of THIS node. A data restriction is refused
+        # as a whole below, with its own, more fundamental message.
         _reject_concept_role(concept, where="dl.tableau")
-    if isinstance(concept, (Top, Bottom, Atomic)):
+    _reject_builtin_class(concept, where="dl.tableau")
+    if isinstance(concept, (Top, Bottom, Atomic, Not, And, Or)):
         return
-    if isinstance(concept, Not):
-        _reject_beyond_alc(concept.concept)
-    elif isinstance(concept, HasValue):
+    if isinstance(concept, HasValue):
         # A nominal in disguise: refused exactly as a bare Nominal is (see
         # "Value restrictions (ObjectHasValue)" in the module docstring for the
         # counterexample). Reached AFTER _reject_concept_role above, so a
         # value restriction over an OWL 2 built-in property keeps its more
         # specific refusal.
         raise UnsupportedConceptError(_has_value_message(concept))
-    elif isinstance(concept, (And, Or)):
-        _reject_beyond_alc(concept.left)
-        _reject_beyond_alc(concept.right)
-    elif isinstance(concept, (Exists, ForAll, AtLeast, AtMost)):
+    if isinstance(concept, (Exists, ForAll, AtLeast, AtMost)):
         _reject_inverse_role_field(concept.role)
-        _reject_beyond_alc(concept.concept)
-    elif isinstance(concept, DATA_CONCEPTS):
+        return
+    if isinstance(concept, DATA_CONCEPTS):
         raise UnsupportedConceptError(
             f"dl.tableau: the data restriction {type(concept).__name__} "
             f"({concept.to_unicode()}) is outside ALCHQ (this kit's in-house DL "
@@ -3687,8 +3898,7 @@ def _reject_beyond_alc(concept: Concept) -> None:
             f"(see kb.refutation_is_decisive: the image is sound, not "
             f"complete). A facet entailment over the data ranges alone is "
             f"decided by atp.z3_arith.")
-    else:
-        raise TypeError(f"_reject_beyond_alc: unsupported concept {type(concept).__name__}")
+    raise TypeError(f"_reject_beyond_alc: unsupported concept {type(concept).__name__}")
 
 
 def _reject_inverse_role_field(role) -> None:
@@ -3777,9 +3987,10 @@ def concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None) -> bool:
             number restriction, targets a non-simple role.
         RoleExpressionError: a stored role-box entry is not a usable role (a
             ``TBox`` assembled by hand), or ``concept`` / an inclusion uses an
-            OWL 2 built-in property name (``owl:topObjectProperty`` …) or a role
-            called ``=`` as the role of a restriction — an ordinary role of that
-            name would be a different restriction, with a different verdict.
+            OWL 2 built-in property name (``owl:topObjectProperty`` …) or the name
+            of a comparison atom (``=``, ``≤`` …) as the role of a restriction — an
+            ordinary role of that name would be a different restriction, with a
+            different verdict.
 
     The anonymous root node is called ``"_root"``, not ``"a"``: it stands for
     "SOME element", existentially quantified, whereas an individual name denotes
@@ -3887,7 +4098,8 @@ def abox_consistent(abox: ABox, tbox: Optional[TBox] = None) -> bool:
         RoleExpressionError: a stored role-box entry is not a usable role (a
             ``TBox`` assembled by hand), or an ABox assertion / a class
             expression uses an OWL 2 built-in property name
-            (``owl:bottomObjectProperty`` …) or a role called ``=`` — read as an
+            (``owl:bottomObjectProperty`` …) or the name of a comparison atom
+            (``=``, ``≤`` …) — read as an
             ordinary role it answers a different question (a pair related by the
             EMPTY property is inconsistent; by an ordinary role it is not).
 

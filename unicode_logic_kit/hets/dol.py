@@ -135,7 +135,10 @@ _CASL_KEYWORDS = frozenset({
     "when", "with", "within",
 })
 
-_SIMPLE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+#: One word of CASL: groups of letters, digits and primes joined by SINGLE underscores.
+#: ``__`` is a token of its own (the place of an argument in a mixfix symbol), and no word
+#: ends in an underscore.
+_SIMPLE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9']*(?:_[A-Za-z0-9']+)*")
 
 
 def _check_casl_word(name: str, kind: str) -> None:
@@ -144,8 +147,9 @@ def _check_casl_word(name: str, kind: str) -> None:
     "Name validation" section."""
     if not _SIMPLE_ID_RE.fullmatch(name):
         raise ValueError(
-            f"hets.dol: {kind} {name!r} is not a simple CASL identifier "
-            "matching [A-Za-z][A-Za-z0-9_]*."
+            f"hets.dol: {kind} {name!r} is not a simple CASL identifier (groups of "
+            "letters, digits and primes joined by single underscores, starting with a "
+            "letter)."
         )
     if name in _CASL_KEYWORDS:
         raise ValueError(
@@ -319,7 +323,7 @@ def to_dol_library(name: str, specs: "OrderedDict[str, DolSpec]") -> str:
 # "_gz0"/"_gw"/"_gu"/"_gv"/"_gt", and the argument variables
 # _signature_typing_facts mints for a function's typing fact, "_a0") start
 # with an underscore, which is not a legal CASL SIMPLE-ID
-# ([A-Za-z][A-Za-z0-9_]*) — casl_export's own honesty convention is to
+# (_SIMPLE_ID_RE above) — casl_export's own honesty convention is to
 # REFUSE a bad identifier rather than silently rename it (see its "Reserved
 # words and identifier hygiene" docstring section), which is exactly right
 # for a name the CALLER chose, but qml's fresh names are an internal
@@ -378,27 +382,14 @@ def _casl_sanitize_stem(name: str) -> str:
     already claimed in the same namespace, so injectivity is enforced exactly
     once, in one place).
 
-    Strips every LEADING underscore first — the shape this shim was written for
-    (see the section comment above): the fresh names
-    :mod:`unicode_logic_kit.fol.qml` used to generate were ``_w0`` / ``_gz0`` /
-    ``_a0``, each an ordinary, already-legal identifier once that convention is
-    peeled off. Since 0.30.0 that module mints ``w0`` / ``v0`` style names
-    instead (they have to be legal for the KIT's own parser too), so no CALLER
-    in this repository still hands this function such a name — the rule stays
-    for any other one that might. What is left over is then re-checked against
-    CASL's own SIMPLE-ID grammar, and this is the part that is still reached:
-    a candidate that does not start with an ASCII letter (all-underscore, or
-    digit-leading) is prefixed with ``v``, and any remaining illegal character
-    is folded to ``_`` — which is what happens to ``fol.qml``'s ``·`` mark on a
-    user predicate named like one of its own relations (``R`` -> ``R·`` ->
-    ``R_``), the one shape of illegal CASL identifier this route still emits.
+    The groups of letters, digits and primes of ``name``, joined by single
+    underscores: ``_w0`` gives ``w0``, ``a__b`` gives ``a_b``, and ``fol.qml``'s ``·`` mark
+    on a user predicate named like one of its own relations (``R`` -> ``R·``) goes, which
+    gives ``R`` and, next to that relation, ``R_2``. A candidate that does not start with an
+    ASCII letter is prefixed with ``v``, and a name without a single such group is ``id``.
     """
-    candidate = name.lstrip("_") or "id"
-    if not (candidate[0].isascii() and candidate[0].isalpha()):
-        candidate = "v" + candidate
-    return "".join(
-        ch if (ch.isascii() and (ch.isalnum() or ch == "_")) else "_"
-        for ch in candidate)
+    candidate = "_".join(re.findall(r"[A-Za-z0-9']+", name)) or "id"
+    return candidate if candidate[0].isalpha() else "v" + candidate
 
 
 class _CaslIdentifierShim:
