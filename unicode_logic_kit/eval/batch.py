@@ -58,7 +58,7 @@ import os
 import pickle
 import tempfile
 from dataclasses import fields, is_dataclass
-from typing import Any, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..atp.protocol import (
     _DEFAULT_CHAINS, ERROR, UNKNOWN, BackendUnavailable, Verdict, default_chain, get_backend,
@@ -98,22 +98,22 @@ def _resolve_one(value) -> "tuple[Optional[Node], Optional[str]]":
     return None, f"unsupported formula/premise type: {type(value).__name__}"
 
 
-def _resolve_task(task: dict):
+def _resolve_task(task: dict) -> Tuple[Any, Optional[Node], List[Node], Optional[str]]:
     """Resolve a task dict to ``(id, formula, premises, error)``.
 
-    ``error`` is ``None`` on success; on failure ``formula``/``premises`` are
-    ``None`` and ``error`` is a human-readable message (formula error, or
+    ``error`` is ``None`` on success; on failure ``formula`` is ``None``, ``premises``
+    is empty and ``error`` is a human-readable message (formula error, or
     ``"premise <i>: ..."`` for a bad premise).
     """
     task_id = task["id"]
     formula, err = _resolve_one(task["formula"])
     if err is not None:
-        return task_id, None, None, err
+        return task_id, None, [], err
     premises: List[Node] = []
     for i, raw in enumerate(task.get("premises") or []):
         node, perr = _resolve_one(raw)
-        if perr is not None:
-            return task_id, None, None, f"premise {i}: {perr}"
+        if node is None:
+            return task_id, None, [], f"premise {i}: {perr}"
         premises.append(node)
     return task_id, formula, premises, None
 
@@ -453,7 +453,7 @@ def batch_decide(tasks: Iterable[dict], *,
     jobs = max(1, min(int(jobs), _MAX_JOBS))
 
     resolved = [_resolve_task(task) for task in tasks]
-    results: List[Optional[dict]] = [None] * len(resolved)
+    results: Dict[int, dict] = {}       # by position in `tasks`
 
     # Pass 1: parse errors -> immediate results; cache lookups -> immediate
     # hits; everything else queued for the decide step (sequential or pool).
@@ -463,9 +463,10 @@ def batch_decide(tasks: Iterable[dict], *,
         if err is not None:
             results[i] = _error_result(task_id, err)
             continue
+        assert formula is not None          # a task without an error has its formula
         key = (_cache_key(formula, premises, backends, logic, timeout, options)
                if cache_dir else None)
-        if key is not None:
+        if cache_dir and key is not None:
             cached_dict = _cache_read(cache_dir, key)
             if cached_dict is not None:
                 results[i] = {"id": task_id, "verdict": cached_dict, "cached": True}
@@ -503,9 +504,9 @@ def batch_decide(tasks: Iterable[dict], *,
                 _cache_write(cache_dir, key, verdict_dict)
             results[idx] = {"id": task_id, "verdict": verdict_dict, "cached": False}
 
-    assert all(r is not None for r in results)     # every index was filled exactly once
+    in_order = [results[i] for i in range(len(resolved))]      # every index was filled once
 
     if results_path:
-        append_rows(results_path, results)
+        append_rows(results_path, in_order)
 
-    return results
+    return in_order

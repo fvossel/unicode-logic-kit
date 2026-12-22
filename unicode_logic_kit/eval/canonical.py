@@ -96,10 +96,10 @@ extend to them.
 """
 
 import dataclasses
-from typing import Any, FrozenSet, List, NamedTuple, Tuple, Type
+from typing import Any, FrozenSet, List, NamedTuple, Tuple, Type, Union
 
 from unicode_logic_kit.fol.nodes import (
-    Node, Variable,
+    Node, Variable, Atom, Function,
     And, Or, Xor, Iff, Implies,
     Not, Quantifier, SortedQuantifier,
     Count, Cardinality, SortedCount, SortedCardinality,
@@ -110,6 +110,7 @@ from unicode_logic_kit.fol.nodes import (
     free_variables,
 )
 from unicode_logic_kit.fol.simplify_check import is_flat
+from unicode_logic_kit.semantics._names import nullary_functions_as_constants
 from unicode_logic_kit.semantics.tnorm import get_tnorm
 
 
@@ -150,7 +151,7 @@ def _sees_overwritten(binder: Node) -> bool:
 
 
 # Involutive negations: ``op(op(x)) == x``. LukNegation is one when its t-norm says so.
-def _involutive_negations(tnorm: str) -> tuple:
+def _involutive_negations(tnorm: str) -> Tuple[Type[Union[Not, LukNegation]], ...]:
     """The negation classes ``op`` with ``op(op(x)) == x`` when fuzzy nodes are read by ``tnorm``."""
     neg = get_tnorm(tnorm).neg
     return (Not, LukNegation) if neg(neg(0.5)) == 0.5 else (Not,)
@@ -251,10 +252,10 @@ def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> No
         )
 
     if isinstance(node, Lambda):
-        fresh = LambdaVar(_fresh_canonical_name(counter, avoid))
+        param = LambdaVar(_fresh_canonical_name(counter, avoid))
         inner = dict(lam_env)
-        inner[node.param.name] = fresh
-        return Lambda(fresh, _alpha(node.body, var_env, inner, counter, avoid))
+        inner[node.param.name] = param
+        return Lambda(param, _alpha(node.body, var_env, inner, counter, avoid))
 
     # Count / Cardinality also bind a logical Variable over their matrix (Count
     # additionally carries the op code and the symbolic bound n, both copied
@@ -314,10 +315,11 @@ class _Reading(NamedTuple):
     """What the structural pass needs to know about the whole formula."""
 
     free: FrozenSet[str]                        #: the names free in it
-    involutive: Tuple[Type[Node], ...]          #: the negations that cancel in pairs
+    #: the negations that cancel in pairs
+    involutive: Tuple[Type[Union[Not, LukNegation]], ...]
 
 
-def _flatten(node: Node, cls: type) -> List[Node]:
+def _flatten(node: Any, cls: Type[Node]) -> List[Node]:
     """Collect the operands of a maximal same-class commutative chain.
 
     Walks the left/right spine of ``node`` (assumed an instance of ``cls``),
@@ -463,7 +465,9 @@ def _sort_key(operand: Node, levels: dict, free: FrozenSet[str]) -> tuple:
     detail: List[str] = []
     local_depth = [0]  # monotonic binder counter; immune to shadowing
 
-    def overwritten(binder: Node, local: dict) -> List[str]:
+    def overwritten(binder: Any, local: dict) -> List[str]:
+        # ``binder`` is a node that binds an object variable: any of the classes with a
+        # ``variable`` and a ``formula``, which have no common base below ``Node``
         name = binder.variable.name
         if not _sees_overwritten(binder):
             return []
@@ -577,9 +581,9 @@ def _sort_key(operand: Node, levels: dict, free: FrozenSet[str]) -> tuple:
             rec(n.formula, inner)
             return
         skeleton.append(cls_name)
-        if cls_name == "Atom":
+        if isinstance(n, Atom):
             skeleton.append(n.predicate)
-        elif cls_name == "Function":
+        elif isinstance(n, Function):
             skeleton.append(n.name)
         detail.append(cls_name)
         detail.extend(_loose_fields(n))
@@ -723,6 +727,7 @@ def canonicalize(node: Node, *, tnorm: str = "lukasiewicz") -> Node:
     single ``_alpha_normalize`` pass assigns canonical bound-variable names over
     the now-stable structure.
     """
+    node = nullary_functions_as_constants(node)         # foo() is the constant foo
     reading = _Reading(frozenset(v.name for v in free_variables(node)),
                        _involutive_negations(tnorm))
     return _alpha_normalize(_structural(node, {}, reading))

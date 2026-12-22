@@ -24,22 +24,14 @@ from typing import Dict, Optional, Tuple
 from unicode_logic_kit.fol.nodes import (
     Node,
     Variable,
-    Constant,
     Function,
     Atom,
     Lambda,
     Application,
     LambdaVar,
-    SortedConstant,
     free_variables,
 )
-# The node types that carry a sort name (SortedQuantifier, SortedConstant,
-# SortedCount, SortedCardinality): one definition, shared with the reduction to
-# plain FOL, so a sorted node added there is read here too.
-from unicode_logic_kit.fol._msfl_nodes import _SORTED_NODE_TYPES
-# The two truth constants are the logical constants true and false, not predicates
-# of the user's: one definition, shared with every route that reads them.
-from unicode_logic_kit.fol._truth_constants import is_truth_constant
+from unicode_logic_kit.fol.signature import _vocabulary
 
 
 # ---------------------------------------------------------------------------
@@ -141,43 +133,24 @@ class _Inventory:
     has_lambdas: bool = False
 
 
-# Comparison atoms (=, ≠, <, >, ≤, ≥) and arithmetic functions (+, -, *, /) are
-# built-in operators, not user predicate/function symbols, so they are excluded
-# from the inventories and from arity-consistency checking. So are the two truth
-# constants (the nullary atoms ``$true`` / ``⊤`` and ``$false`` / ``⊥``): a
-# formula that mentions ``⊥`` uses no predicate named ``$false``, and the
-# nullary constant never conflicts with a user predicate spelled like it that
-# takes arguments.
-_BUILTIN_PREDS = frozenset({"=", "≠", "<", ">", "≤", "≥"})
-_BUILTIN_FUNCS = frozenset({"+", "-", "*", "/"})
-
-
 def _collect(node: Node, inv: _Inventory) -> None:
-    """Walk ``node`` in pre-order, recording every symbol into ``inv``.
+    """Record every symbol of ``node`` into ``inv``.
 
-    Uses ``node.walk()`` (the shared pre-order traversal) so that any future
-    structural node type is covered without changes here. Each occurrence is
-    classified purely by node type; nothing is mutated on the input.
+    What a symbol of the user's is, and of which kind, is decided by the walk the
+    signatures are built from: the built-in operators and the truth constants are
+    none, a predicate bound by ``∀P`` / ``∃P`` is a variable, and a function of no
+    arguments is the constant of its name.
     """
-    for n in node.walk():
-        if isinstance(n, (Lambda, Application, LambdaVar)):
-            inv.has_lambdas = True
-
-        if isinstance(n, Atom):
-            if n.predicate not in _BUILTIN_PREDS and not is_truth_constant(n):
-                inv.pred_arities.setdefault(n.predicate, set()).add(len(n.args))
+    inv.has_lambdas = any(isinstance(n, (Lambda, Application, LambdaVar)) for n in node.walk())
+    for kind, name, n in _vocabulary(node):
+        if kind == "sort":
+            inv.sorts.add(name)
+        elif kind == "constant":
+            inv.constants.add(name)
         elif isinstance(n, Function):
-            if n.name not in _BUILTIN_FUNCS:
-                inv.func_arities.setdefault(n.name, set()).add(len(n.args))
-        elif isinstance(n, Constant):
-            inv.constants.add(n.name)
-        elif isinstance(n, SortedConstant):
-            inv.constants.add(n.name)
-            inv.sorts.add(n.sort)
-        elif isinstance(n, _SORTED_NODE_TYPES):
-            # SortedQuantifier, and the sorted counting quantifier and cardinality
-            # term: a sort that occurs only in one of the last two is a sort used.
-            inv.sorts.add(n.sort)
+            inv.func_arities.setdefault(name, set()).add(len(n.args))
+        elif isinstance(n, Atom):
+            inv.pred_arities.setdefault(name, set()).add(len(n.args))
 
 
 def _arity_conflicts(inv: _Inventory) -> Dict[Tuple[str, str], Tuple[int, ...]]:

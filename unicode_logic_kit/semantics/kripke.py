@@ -247,7 +247,9 @@ end of this module for the fixpoint algorithms and the deadlock convention.
 import shutil
 import subprocess
 from itertools import product
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import (
+    Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union,
+)
 
 from ..fol.nodes import (
     Node,
@@ -955,7 +957,7 @@ def _refuse_unread_atoms(formula: Node, caller: str) -> None:
             reject_equality(node, caller)
 
 
-def _count_satisfying(binder: Node, model: KripkeModel, world: World,
+def _count_satisfying(binder: Union[Count, Cardinality], model: KripkeModel, world: World,
                       names: EvaluationNames) -> int:
     """How many individuals of the domain of ``world`` satisfy the matrix of ``binder``.
 
@@ -972,10 +974,13 @@ def _count_satisfying(binder: Node, model: KripkeModel, world: World,
 def _compare_cardinalities(atom: Atom, model: KripkeModel, world: World,
                            names: EvaluationNames) -> bool:
     """The value at ``world`` of a comparison with a cardinality operand: arithmetic on counts."""
-    left, right = (
-        operand.value if isinstance(operand, Number)
-        else _count_satisfying(operand, model, world, names)
-        for operand in atom.args)
+    def number(operand: Node) -> Any:
+        if isinstance(operand, Number):
+            return operand.value
+        assert isinstance(operand, Cardinality)     # the entry refused every other operand
+        return _count_satisfying(operand, model, world, names)
+
+    left, right = (number(operand) for operand in atom.args)
     if atom.predicate in EQUALITY_PREDICATES:
         return (left == right) == (atom.predicate == "=")
     return _ORDER_OPS[atom.predicate](left, right)

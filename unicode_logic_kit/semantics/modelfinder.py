@@ -246,8 +246,8 @@ class _Signature:
             self._constant(node.name)
             self.sorts.add(node.sort)
             self.sorted_constants.setdefault(node.name, set()).add(node.sort)
-        elif isinstance(node, Constant):
-            self._constant(node.name)
+        elif isinstance(node, Constant) or (isinstance(node, Function) and not node.args):
+            self._constant(node.name)       # foo() is the constant foo
         elif isinstance(node, Number):
             # one constant per VALUE: ``1`` and ``1.0`` are the same numeral
             self._numeral(node.value)

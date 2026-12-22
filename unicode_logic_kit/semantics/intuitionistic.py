@@ -100,7 +100,9 @@ from ..fol._free_parameters import parameterize
 from ..fol._numeral_symbols import numerals_as_constants, numeral_name
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import reject_equality_in
-from ._names import EvaluationNames, refuse_alike_individuals
+from ._names import (
+    EvaluationNames, nullary_functions_as_constants, refuse_alike_individuals,
+)
 from .._deadline import time_limited
 
 
@@ -219,7 +221,7 @@ def _reject_second_order(formula: Node) -> None:
     for node in formula.walk():
         if isinstance(node, SecondOrderQuantifier):
             raise ValueError("intuitionistic: second-order quantifiers are not supported.")
-        if isinstance(node, Function):
+        if isinstance(node, Function) and node.args:
             raise ValueError(
                 "intuitionistic: function terms are not supported in the first-order "
                 "Kripke search; use predicates over variables and constants.")
@@ -427,6 +429,7 @@ def _read_first_order_terms(formula: Node) -> Node:
     * a variable that is free is a parameter, read as a constant named like the variable
       (see the module docstring), and a free variable spelled like a constant of the
       formula is refused by name;
+    * a function of no arguments is the constant of its name;
     * any other kind of term is refused by name.
 
     Raises:
@@ -434,6 +437,7 @@ def _read_first_order_terms(formula: Node) -> Node:
             variable and a constant are.
         ValueError: an atom holds a term of a kind the search does not read.
     """
+    formula = nullary_functions_as_constants(formula)
     [formula], _ = numerals_as_constants([formula], where="int_countermodel",
                                          spell=numeral_name)
     [formula], _ = parameterize([formula], after_variables=True)

@@ -110,16 +110,36 @@ class FreeModel:
     predicates: Mapping[Tuple[str, int], FrozenSet[Tuple[Any, ...]]] = field(default_factory=dict)
 
 
+def _constant_value(name: str, model: FreeModel):
+    """What the constant ``name`` denotes in ``model``, or :data:`NONDENOTING`.
+
+    A function of no arguments is the constant of its name, so a model may hold it in
+    ``constants`` or as the function ``(name, 0)``; two different objects are refused.
+    """
+    value = model.constants.get(name, NONDENOTING)
+    called = model.functions.get((name, 0), {}).get((), NONDENOTING)
+    if value is NONDENOTING:
+        return called
+    if called is not NONDENOTING and called != value:
+        raise ValueError(
+            f"free_logic: the model gives the constant {name!r} two values: {value!r} in "
+            f"`constants` and {called!r} as the function {name!r}/0. A function of no arguments "
+            "is the constant of its name.")
+    return value
+
+
 def _term_value(term: Node, model: FreeModel, assignment: Mapping[str, Any]):
     """Evaluate a term to an outer-domain element, or :data:`NONDENOTING`."""
     if isinstance(term, Variable):
         return assignment.get(term.name, NONDENOTING)
     if isinstance(term, Constant):
-        return model.constants.get(term.name, NONDENOTING)
+        return _constant_value(term.name, model)
     if isinstance(term, Number):
         # a numeral is the constant of its VALUE (1 and 1.0 are one), absent = non-denoting
         return model.constants.get(numeral_key(term.value), NONDENOTING)
     if isinstance(term, Function):
+        if not term.args:
+            return _constant_value(term.name, model)
         args = tuple(_term_value(a, model, assignment) for a in term.args)
         if any(v is NONDENOTING for v in args):
             return NONDENOTING
@@ -260,11 +280,14 @@ def _term_key(term: Node, model: FreeModel, assignment: Mapping[str, Any]) -> Tu
     value = _term_value(term, model, assignment)
     if value is not NONDENOTING:
         return ("val", value)
-    if isinstance(term, Function):
+    if isinstance(term, Function) and term.args:
         return ("fn", term.name, tuple(_term_key(a, model, assignment) for a in term.args))
     if isinstance(term, Number):
         return ("num", numeral_key(term.value))
-    return (type(term).__name__, term.name)         # a constant, or a free variable without a value
+    if isinstance(term, Variable):
+        return ("var", term.name)                   # a free variable without a value
+    assert isinstance(term, (Constant, Function))   # _term_value refused every other term
+    return ("const", term.name)
 
 
 def _is_gap_candidate(atom: Atom) -> bool:
@@ -459,7 +482,7 @@ def _signature(node: Node) -> Tuple[set, set, set]:
     predicates: set = set()
 
     def scan(n: Node) -> None:
-        if isinstance(n, Constant):
+        if isinstance(n, Constant) or (isinstance(n, Function) and not n.args):
             constants.add(n.name)
         elif isinstance(n, Number):
             constants.add(numeral_key(n.value))

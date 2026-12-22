@@ -451,7 +451,9 @@ def _term_value(term: Node, structure: FiniteStructure, assignment: Assignment,
     of term value, kept apart" for why the two are never merged."""
     if isinstance(term, Variable):
         return assignment[term.name]
-    if isinstance(term, Constant):
+    if isinstance(term, Constant) or (isinstance(term, Function) and not term.args):
+        # A function of no arguments is the constant of its name. It is not read off a unary
+        # relation as f(x) is off a binary one: that key is the predicate of the same name.
         return structure.constants[term.name]
     if isinstance(term, Function):
         return _function_value(term, structure, assignment, ctx)
@@ -639,7 +641,7 @@ def _requirements(formula: Node) -> Tuple[Tuple[str, str, int], ...]:
         if isinstance(node, Variable):
             if node.name not in bound:
                 need("variable", node.name)
-        elif isinstance(node, Constant):
+        elif isinstance(node, Constant) or (isinstance(node, Function) and not node.args):
             need("constant", node.name)
         elif isinstance(node, Function):
             for argument in node.args:
@@ -782,7 +784,8 @@ def _resolved_individual(
     need its own soundness argument (the indexing heuristic was designed and
     proven sound only for predicate atoms over bare terms — see the module
     docstring) and is not attempted here."""
-    if isinstance(term, Constant) and term.name in structure.constants:
+    if (isinstance(term, Constant) or (isinstance(term, Function) and not term.args)) \
+            and term.name in structure.constants:
         return structure.constants[term.name]
     if isinstance(term, Variable) and term.name in assignment:
         return assignment[term.name]

@@ -372,13 +372,13 @@ def align_symbols(prediction: Node, reference: Node,
 
     def rec(n: Node) -> Node:
         n = n.map_children(rec)
+        if isinstance(n, (Constant, SortedConstant)) or (isinstance(n, Function) and not n.args):
+            # a function of no arguments is the constant of its name
+            return replace(n, name=const_map[n.name]) if n.name in const_map else n
         if isinstance(n, Function):
             key = (n.name, len(n.args))
             if key in func_map:
                 return replace(n, name=func_map[key][0])
-        elif isinstance(n, (Constant, SortedConstant)):
-            if n.name in const_map:
-                return replace(n, name=const_map[n.name])
         return n
 
     return _on_free_predicates(rec(prediction), rename_predicate)

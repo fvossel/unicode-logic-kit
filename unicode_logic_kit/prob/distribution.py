@@ -133,6 +133,7 @@ from ..fol._atom_keys import AtomKeys
 from ..fol._msfl_nodes import free_variables, key_text
 from ..fol._truth_constants import FALSE, TRUE, truth_value
 from ..semantics._modal_reject import is_equality_atom
+from ..semantics._names import nullary_functions_as_constants
 from ._bdd import BDDManager, weighted_model_count, FALSE as _BDD_FALSE, TRUE as _BDD_TRUE
 from .._deadline import time_limited
 
@@ -219,6 +220,7 @@ class ProbFact:
     def __post_init__(self):
         if not isinstance(self.atom, Atom):
             raise ValueError(f"ProbFact: atom must be an Atom, got {type(self.atom).__name__}.")
+        object.__setattr__(self, "atom", nullary_functions_as_constants(self.atom))
         if truth_value(self.atom) is not None:
             raise ValueError(
                 f"ProbFact: {self.atom.to_unicode_str()!r} is a truth constant, which is "
@@ -265,8 +267,11 @@ class ProbProgram:
 
     def __post_init__(self):
         object.__setattr__(self, "facts", tuple(self.facts))
-        object.__setattr__(self, "rules", tuple(self.rules))
-        object.__setattr__(self, "hard_facts", tuple(self.hard_facts))
+        # foo() is the constant foo, an individual of the universe like any other constant
+        for clauses in ("rules", "hard_facts"):
+            object.__setattr__(self, clauses, tuple(
+                nullary_functions_as_constants(c) if isinstance(c, Node) else c
+                for c in getattr(self, clauses)))
         for f in self.facts:
             if not isinstance(f, ProbFact):
                 raise ValueError(f"ProbProgram: facts must be ProbFact, got {type(f).__name__}.")
@@ -734,6 +739,7 @@ def query(program: ProbProgram, goal: Node, *, max_choice_facts: int = 16,
             holds a sorted constant; or if ``goal`` has a free variable, or a term that is
             no variable, constant or numeral.
     """
+    goal = nullary_functions_as_constants(goal)
     universe = _universe([*(f.atom for f in program.facts), *program.rules,
                           *program.hard_facts, goal])
 

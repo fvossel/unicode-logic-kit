@@ -100,25 +100,22 @@ Fragment supported here (deliberately narrower than
 :func:`~unicode_logic_kit.atp.finite_domain.fragment_check`'s)
 ------------------------------------------------------------------
 ``Atom``, ``Not``, ``And``, ``Or``, ``Xor``, ``Implies``, ``Iff``,
-``Quantifier`` (unsorted ``∀``/``∃`` only), ``Count``, over
+``Contrast`` (truth-functionally ``And``), ``Quantifier`` (unsorted ``∀``/``∃`` only), ``Count``, over
 ``Variable``/``Constant``/``Number``/``Function`` terms — exactly the
 fragment :mod:`~unicode_logic_kit.semantics.tarski` (via
 :mod:`~unicode_logic_kit.semantics.modelfinder`) evaluates, because that
 evaluator is this module's own verification oracle below: supporting a
 construct here that the oracle cannot check would mean shipping an
 un-cross-checked code path, which is what this whole module exists to avoid.
-Two constructs :func:`~unicode_logic_kit.atp.finite_domain.fragment_check` DOES
-admit are refused here for exactly that reason: ``Cardinality`` (the oracle's
+One construct :func:`~unicode_logic_kit.atp.finite_domain.fragment_check` DOES
+admit is refused here: ``Cardinality`` (the oracle's
 :func:`~unicode_logic_kit.semantics.tarski.term_value` can evaluate it as a
 term, but only inside an equality/order comparison whose VALUE is an
 arithmetic integer, not a domain individual — plumbing that through this
 module's term encoding, which only ever produces domain-individual variables,
 is a distinct unit of work with its own risk of a subtly wrong aggregate,
 and it is not needed for circumscription premises, which reason about
-predicate extensions, not counts) and ``Contrast`` (the oracle does not
-evaluate it at all — :func:`~unicode_logic_kit.semantics.tarski.satisfies` has
-no case for it — so there is no oracle to verify against even if this module
-encoded it). A sentence outside this fragment raises ``ValueError`` naming
+predicate extensions, not counts). A sentence outside this fragment raises ``ValueError`` naming
 the offending node type rather than silently mis-encoding it.
 
 Public API: :func:`asp_minimal_models`, :func:`asp_find_model`.
@@ -129,12 +126,12 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..fol.nodes import (
     Node, Variable, Constant, Number, Function,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Count,
+    Atom, Not, And, Or, Xor, Implies, Iff, Contrast, Quantifier, Count,
     SecondOrderQuantifier,
 )
 from ..fol._fol_nodes import numeral_key
 from ..fol._truth_constants import truth_value as _truth_value
-from .tarski import Structure, _FORALL, _EXISTS
+from .tarski import Structure, constant_value, _FORALL, _EXISTS
 from ..fol._free_parameters import parameterize
 from .modelfinder import _Signature
 from .nonmonotonic import _circ_profile, _circumscribed_keys, _strictly_below, _fixed_key
@@ -150,7 +147,7 @@ __all__ = ["asp_minimal_models", "asp_find_model", "asp_holds_so"]
 # types, exactly why.
 # =============================================================================
 
-_ALLOWED_FORMULA_TYPES = (Atom, Not, And, Or, Xor, Implies, Iff, Quantifier, Count)
+_ALLOWED_FORMULA_TYPES = (Atom, Not, And, Or, Xor, Implies, Iff, Contrast, Quantifier, Count)
 _ALLOWED_TERM_TYPES = (Variable, Constant, Number, Function)
 
 
@@ -228,7 +225,7 @@ def _check_fragment(sentences: Iterable[Node]) -> None:
     Raises:
         ValueError: naming the first offending node type (or quantifier
             spelling) encountered, and — for a well-known excluded
-            construct (``Cardinality``, ``Contrast``, the sorted family,
+            construct (``Cardinality``, the sorted family,
             …) — why it is excluded (see the module docstring).
     """
     for sentence in sentences:
@@ -243,9 +240,9 @@ def _check_fragment(sentences: Iterable[Node]) -> None:
             raise ValueError(
                 f"asp_models: {type(node).__name__} is not in the fragment this "
                 "module encodes (unsorted classical FOL — Atom/Not/And/Or/Xor/"
-                "Implies/Iff/Quantifier/Count over Variable/Constant/Number/"
+                "Implies/Iff/Contrast/Quantifier/Count over Variable/Constant/Number/"
                 "Function terms; see the module docstring's 'Fragment supported "
-                "here' section for why Cardinality/Contrast/the sorted and modal "
+                "here' section for why Cardinality/the sorted and modal "
                 "families are excluded)."
             )
 
@@ -445,8 +442,8 @@ class _AspEncoder:
 
         for name, asp in self.const_asp.items():
             # Constants are never second-order-bound either.
-            if name in structure.constants:
-                value = structure.constants[name]
+            if name in structure.constants or (name, 0) in structure.functions:
+                value = constant_value(name, structure)
             elif name in self.numerals:
                 # A numeral the structure does not override is its own value, as in
                 # tarski.term_value.
@@ -493,7 +490,7 @@ class _AspEncoder:
                     "before encoding."
                 )
             return var_of[term.name]
-        if isinstance(term, Constant):
+        if isinstance(term, Constant) or (isinstance(term, Function) and not term.args):
             v = self._fresh_var()
             body.append(f"{self.const_asp[term.name]}({v})")
             return v
@@ -556,7 +553,7 @@ class _AspEncoder:
         elif isinstance(node, Not):
             inner_ref, _ = self.encode(node.formula, var_of)
             self._rule(head_ref, dom_lits + [f"not {inner_ref}"])
-        elif isinstance(node, And):
+        elif isinstance(node, (And, Contrast)):
             l_ref, _ = self.encode(node.left, var_of)
             r_ref, _ = self.encode(node.right, var_of)
             self._rule(head_ref, dom_lits + [l_ref, r_ref])
@@ -592,7 +589,10 @@ class _AspEncoder:
             var_of2[node.variable.name] = inner_var
             inner_ref, _ = self.encode(node.formula, var_of2)
             op = {"ge": ">=", "le": "<=", "eq": "="}[node.op]
-            agg = f"#count{{ {inner_var} : dom({inner_var}), {inner_ref} }} {op} {node.n.value}"
+            # clingo's integers have 32 bits and wrap around
+            from ..atp.finite_domain import bound_at_size
+            bound = bound_at_size(int(node.n.value), self.size)
+            agg = f"#count{{ {inner_var} : dom({inner_var}), {inner_ref} }} {op} {bound}"
             self._rule(head_ref, dom_lits + [agg])
         else:
             raise ValueError(

@@ -39,12 +39,12 @@ from typing import (
 
 from ..fol.nodes import (
     Node,
-    Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
+    Atom, Not, And, Or, Xor, Implies, Iff, Contrast, Quantifier,
     SortedQuantifier, SecondOrderQuantifier, Count, SortedCount,
     Lambda, LambdaVar, PredicateTerm, Variable,
     analyse_signatures,
 )
-from ..fol._ho_nodes import INDIVIDUAL, Signatures
+from ..fol._ho_nodes import INDIVIDUAL, Signatures, rename_predicates_apart
 from ..fol._so_nodes import ConflictingArityError
 from .secondorder import check_higher_order_formula
 from .tarski import (
@@ -190,9 +190,8 @@ def _read(formula: Node) -> Tuple[Node, _Reading]:
     if known is not None:
         return known[1], known[2]
     check_higher_order_formula(formula, "semantics.thirdorder")
-    # The step the higher-order exporters take before the same analysis, for the same reason.
-    from ..hol._ho_common import rename_apart
-    (apart,), written = rename_apart([formula])
+    # The analysis goes by name, and a bound predicate's name is local to its quantifier.
+    (apart,), written = rename_predicates_apart([formula])
     signatures = analyse_signatures([apart])
     for node in apart.walk():
         if isinstance(node, SecondOrderQuantifier):
@@ -216,7 +215,7 @@ def _evaluate_to(formula: Node, structure: Structure, assignment: Mapping[str, A
     if isinstance(formula, Not):
         return not _evaluate_to(formula.formula, structure, assignment,
                                 pred_binding, signatures)
-    if isinstance(formula, And):
+    if isinstance(formula, (And, Contrast)):
         return (_evaluate_to(formula.left, structure, assignment, pred_binding, signatures)
                 and _evaluate_to(formula.right, structure, assignment, pred_binding, signatures))
     if isinstance(formula, Or):
