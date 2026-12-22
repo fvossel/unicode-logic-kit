@@ -142,7 +142,7 @@ clauses rather than one).
 """
 
 import re
-from typing import Dict, FrozenSet, Iterable, Iterator, List, Tuple, Union
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple, Union
 
 from .nodes import (
     Node, Variable, Constant, Number, Function, Atom, Not, And, Or, Implies,
@@ -491,7 +491,7 @@ def _render_conjunction(goals: List[Node], names: _ClauseNames, negation_as_fail
     """
     texts, waiting = [], list(goals)
     while waiting:
-        refusal = None
+        refusal: Optional[_NotBoundYet] = None
         for index, goal in enumerate(waiting):
             try:
                 text, bound = _render_body(goal, names, negation_as_failure, bound)
@@ -502,6 +502,7 @@ def _render_conjunction(goals: List[Node], names: _ClauseNames, negation_as_fail
             del waiting[index]
             break
         else:
+            assert refusal is not None      # goals are waiting, and each of them was refused
             raise refusal
     return ", ".join(texts), bound
 

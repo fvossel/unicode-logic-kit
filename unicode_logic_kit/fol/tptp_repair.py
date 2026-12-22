@@ -83,7 +83,9 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping, Optional, Tuple
 
-from ._fol_nodes import _number_text
+from ._fol_nodes import (
+    TPTP_FUNCTION_WORDS, TPTP_PREDICATE_WORDS, _number_text, _tptp_word,
+)
 from ._source_symbols import SourceSymbols
 from ._tptp_symbols import truth_constant_word
 from .naming import ParsingError
@@ -258,6 +260,7 @@ def _find_invalid_names(text: str):
     position = 0
     while position < len(text):
         match = _SCAN_RE.match(text, position)
+        assert match is not None        # the last alternative takes any character
         position = match.end()
         if match.lastgroup == "bracket":
             if match.group() in "([":
@@ -340,7 +343,13 @@ def _render(node: Node, spellings: Mapping[str, str] = MappingProxyType({})) -> 
 
     The truth constants ``$true`` and ``$false`` are TPTP's own propositions and are
     written as they are, never quoted: a quoted ``'$false'`` is an ordinary atom to
-    Vampire, which then answers another question.
+    Vampire, which then answers another question. A comparison or arithmetic symbol gets the
+    word TPTP has for it at its number of arguments (``-`` is ``$difference`` of two and
+    ``$uminus`` of one).
+
+    Raises:
+        NotImplementedError: a comparison or arithmetic symbol at a number of arguments TPTP
+            has no word for, or a node outside the ``fof`` / ``cnf`` fragment.
     """
     if isinstance(node, Variable):
         return node.name.upper()
@@ -349,24 +358,20 @@ def _render(node: Node, spellings: Mapping[str, str] = MappingProxyType({})) -> 
     if isinstance(node, Constant):
         return _render_name(node.name)
     if isinstance(node, Function):
-        if node.name in Function.TPTP_ARITH_OPS:
-            args = ",".join(_render(a, spellings) for a in node.args)
-            return f"{Function.TPTP_ARITH_OPS[node.name]}({args})"
-        name = _render_name(node.name)
+        name = (_tptp_word(TPTP_FUNCTION_WORDS, node.name, len(node.args))
+                or _render_name(node.name))
         if not node.args:
             return name
         args = ",".join(_render(a, spellings) for a in node.args)
         return f"{name}({args})"
     if isinstance(node, Atom):
-        if node.predicate in Atom.INFIX_PREDS_TPTP and len(node.args) == 2:
-            return f"({_render_infix(node, spellings)})"
-        if node.predicate in Atom.PREFIX_PREDS_TPTP and len(node.args) == 2:
-            op = Atom.PREFIX_PREDS_TPTP[node.predicate]
-            return f"{op}({_render(node.args[0], spellings)},{_render(node.args[1], spellings)})"
         truth = truth_constant_word(node)
         if truth is not None:
             return truth      # TPTP's own propositions: a quoted '$true' is an ordinary atom
-        name = _render_name(spellings.get(node.predicate, _uncap(node.predicate)))
+        word = _tptp_word(TPTP_PREDICATE_WORDS, node.predicate, len(node.args))
+        if word is not None and not word.startswith("$"):
+            return f"({_render_infix(node, spellings)})"
+        name = word or _render_name(spellings.get(node.predicate, _uncap(node.predicate)))
         if not node.args:
             return name
         args = ",".join(_render(a, spellings) for a in node.args)
@@ -407,7 +412,8 @@ def _render_clause(node: Node, spellings: Mapping[str, str]) -> str:
     rejects ``((p | q) | r)`` inside ``cnf(...)``).
 
     Raises:
-        NotImplementedError: ``node`` is no disjunction of literals.
+        NotImplementedError: ``node`` is no disjunction of literals, or holds what
+            :func:`_render` refuses.
     """
     if isinstance(node, Or):
         return f"{_render_clause(node.left, spellings)} | {_render_clause(node.right, spellings)}"
@@ -453,7 +459,7 @@ def _drop_argument_fix(formula: Node, var: Variable) -> Optional[Node]:
     if var in free_variables(formula.right):
         return None
     cls = type(formula)
-    return cls(Atom(left.predicate, []), formula.right)
+    return cls(Atom(left.predicate, ()), formula.right)
 
 
 def _close_universally(formula: Node, variables) -> Node:
@@ -613,14 +619,14 @@ def repair_tptp_formula(text: str, *, quote_invalid_names: bool = True,
     free = free_variables(formula)
     final_formula = formula
     if free:
-        names = ", ".join(sorted(v.name for v in free))
+        unbound = ", ".join(sorted(v.name for v in free))
         if close_free_variables:
             dropped = _drop_argument_fix(formula, next(iter(free))) if len(free) == 1 else None
             if dropped is not None:
                 final_formula = dropped
                 issues.append(Issue(
                     "free_variable",
-                    f"unbound variable {names!r} is the sole argument of the "
+                    f"unbound variable {unbound!r} is the sole argument of the "
                     "left-hand definiendum and does not recur on the right — "
                     "dropped it: the definition is, in substance, a 0-ary "
                     "property that only accidentally carries an argument.",
@@ -629,7 +635,7 @@ def repair_tptp_formula(text: str, *, quote_invalid_names: bool = True,
                 final_formula = _close_universally(formula, free)
                 issues.append(Issue(
                     "free_variable",
-                    f"unbound variable(s) {names} closed via universal "
+                    f"unbound variable(s) {unbound} closed via universal "
                     "quantification (standard universal-closure convention; "
                     "the argument-drop fix does not apply — the "
                     "formula is not a `predicate(X) <=> …`/`predicate(X) => …` "
@@ -638,7 +644,7 @@ def repair_tptp_formula(text: str, *, quote_invalid_names: bool = True,
         else:
             issues.append(Issue(
                 "free_variable",
-                f"unbound variable(s) {names} — not closed (default "
+                f"unbound variable(s) {unbound} — not closed (default "
                 "close_free_variables=False). The kit will not guess whether "
                 "you meant universal closure or an argument that should be "
                 "dropped; pass close_free_variables=True to apply the "

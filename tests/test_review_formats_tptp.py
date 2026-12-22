@@ -261,3 +261,51 @@ def test_the_written_name_of_a_premise_reads_back():
     records = parse_tptp(text)
     assert [r.name for r in records][0] == "ax-1"
     assert records[0].formula == premise
+
+
+# ---------------------------------------------------------------------------
+# A dollar-word has one number of arguments
+# ---------------------------------------------------------------------------
+
+#: TPTP's words for the comparisons and the arithmetic functions (TPTP language, "Arithmetic
+#: predicates and functions"), with the kit symbol of each.
+DOLLAR_WORDS = [
+    ("$less(a,b)", Atom("<", [A, B])),
+    ("$lesseq(a,b)", Atom("≤", [A, B])),
+    ("$greater(a,b)", Atom(">", [A, B])),
+    ("$greatereq(a,b)", Atom("≥", [A, B])),
+    ("p($sum(a,b))", Atom("P", [Function("+", [A, B])])),
+    ("p($difference(a,b))", Atom("P", [Function("-", [A, B])])),
+    ("p($uminus(a))", Atom("P", [Function("-", [A])])),
+    ("p($product(a,b))", Atom("P", [Function("*", [A, B])])),
+    ("p($quotient(a,b))", Atom("P", [Function("/", [A, B])])),
+    ("p($difference(a,$uminus(b)))", Atom("P", [Function("-", [A, Function("-", [B])])])),
+]
+
+
+@pytest.mark.parametrize("text, expected", DOLLAR_WORDS)
+def test_a_dollar_word_is_read_as_the_symbol_that_is_written_with_it(text, expected):
+    assert parse_tptp_formula(text) == expected
+    assert expected.to_tptp() == text
+
+
+@pytest.mark.parametrize("text, word, takes, given", [
+    ("$less(a)", "$less", 2, 1),
+    ("$less", "$less", 2, 0),
+    ("$greatereq(a,b,c)", "$greatereq", 2, 3),
+    ("p($sum(a,b,c))", "$sum", 2, 3),
+    ("p($difference(a))", "$difference", 2, 1),         # the minus of one argument is $uminus
+    ("p($uminus(a,b))", "$uminus", 1, 2),
+    ("$product(a) = b", "$product", 2, 1),
+])
+def test_a_dollar_word_at_another_number_of_arguments_is_refused_by_name(
+        text, word, takes, given):
+    with pytest.raises(TptpParsingError) as caught:
+        parse_tptp_formula(text)
+    assert f"'{word}' takes {takes} argument(s), and the text gives it {given}" in str(caught.value)
+
+
+@pytest.mark.parametrize("text", ["$sum(a,b)", "p($less(a,b))", "$distinct(a,b)", "p($floor(a))"])
+def test_a_dollar_word_the_kit_has_no_symbol_for_in_that_place_is_refused(text):
+    with pytest.raises(TptpParsingError, match="unsupported TPTP dollar-word"):
+        parse_tptp_formula(text)

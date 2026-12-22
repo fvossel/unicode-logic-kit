@@ -168,7 +168,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Type
 from lark import Lark, Transformer, Tree
 from lark.exceptions import UnexpectedInput, VisitError
 
-from ._fol_nodes import _numeral_from_text
+from ._fol_nodes import TPTP_FUNCTION_WORDS, TPTP_PREDICATE_WORDS, _numeral_from_text
 from ._source_symbols import SourceSymbols, capitalise_first as _cap
 from .nodes import (
     Node, Variable, Constant, Number, Function,
@@ -179,19 +179,24 @@ from .naming import ParsingError
 from .signature import Signature, PredicateDecl, FunctionDecl, ConstantDecl
 
 
-class TptpParsingError(ParsingError):
-    """A TPTP import failure, carrying a plain message.
-
-    Subclasses :class:`ParsingError` (so ``except ParsingError`` still catches it)
-    but takes a string instead of a Lark exception — the same pattern
-    :class:`ConflictingArityError` uses.
-    """
+class _MessageError(ParsingError):
+    """A parsing error made from a message of the reader's own instead of a Lark exception:
+    what the refusal classes of the readers that share :func:`_parse` have in common."""
 
     def __init__(self, message: str):
         self.args = (message,)
 
     def __str__(self):
         return self.args[0]
+
+
+class TptpParsingError(_MessageError):
+    """A TPTP import failure, carrying a plain message.
+
+    Subclasses :class:`ParsingError` (so ``except ParsingError`` still catches it)
+    but takes a string instead of a Lark exception — the same pattern
+    :class:`ConflictingArityError` uses.
+    """
 
 
 class _Tf1PolymorphismError(TptpParsingError, NotImplementedError):
@@ -215,10 +220,34 @@ _TF1_REFUSAL = (
 )
 
 
-# Dollar-word predicate / function dictionaries — the inverse of the
-# PREFIX_PREDS_TPTP / TPTP_ARITH_OPS tables in _fol_nodes.py.
-_DOLLAR_PRED = {"$less": "<", "$greater": ">", "$lesseq": "≤", "$greatereq": "≥"}
-_DOLLAR_FUNC = {"$sum": "+", "$difference": "-", "$product": "*", "$quotient": "/"}
+# The dollar-words this reader gives a meaning, each at its number of arguments: the
+# writer's own tables read backwards, so what one side writes the other side reads.
+_DOLLAR_PREDICATES = {(word, arity): symbol
+                      for (symbol, arity), word in TPTP_PREDICATE_WORDS.items()
+                      if word.startswith("$")}
+_DOLLAR_FUNCTIONS = {(word, arity): symbol
+                     for (symbol, arity), word in TPTP_FUNCTION_WORDS.items()}
+
+
+def _dollar_symbol(symbols: Dict[Tuple[str, int], str], kind: str, word: str,
+                   arity: int) -> str:
+    """The kit symbol of TPTP's ``word`` at ``arity`` arguments.
+
+    ``-`` is ``$difference`` of two arguments and ``$uminus`` of one, so a word at another
+    number of arguments is no other way to write a symbol: it is no TPTP and is refused.
+
+    Raises:
+        TptpParsingError: ``symbols`` has no such word, or not at this number of arguments.
+    """
+    symbol = symbols.get((word, arity))
+    if symbol is not None:
+        return symbol
+    arities = sorted(n for known, n in symbols if known == word)
+    if arities:
+        raise TptpParsingError(
+            f"SYNTAX_ERROR: the TPTP {kind} '{word}' takes {' or '.join(map(str, arities))} "
+            f"argument(s), and the text gives it {arity}.")
+    raise TptpParsingError(f"SYNTAX_ERROR: unsupported TPTP dollar-word {kind} '{word}'.")
 
 
 @dataclass(frozen=True)
@@ -627,20 +656,14 @@ class _TptpTransformer(Transformer):
         return Atom(_cap(_functor_name(items[0])), [])
 
     def dollar_atom(self, items):
-        word = str(items[0])
-        if word in _DOLLAR_PRED:
-            return Atom(_DOLLAR_PRED[word], items[1])
-        raise TptpParsingError(
-            f"SYNTAX_ERROR: unsupported TPTP dollar-word predicate '{word}'."
-        )
+        word, args = str(items[0]), items[1]
+        return Atom(_dollar_symbol(_DOLLAR_PREDICATES, "predicate", word, len(args)), args)
 
     def bool_const(self, items):
         word = str(items[0])
         if word in ("$true", "$false"):
             return Atom(word, [])
-        raise TptpParsingError(
-            f"SYNTAX_ERROR: unsupported TPTP dollar-word '{word}'."
-        )
+        return Atom(_dollar_symbol(_DOLLAR_PREDICATES, "predicate", word, 0), [])
 
     # --- terms ---
     def var(self, items):
@@ -656,12 +679,8 @@ class _TptpTransformer(Transformer):
         return Function(_functor_name(items[0]), items[1])
 
     def dollar_func_app(self, items):
-        word = str(items[0])
-        if word in _DOLLAR_FUNC:
-            return Function(_DOLLAR_FUNC[word], items[1])
-        raise TptpParsingError(
-            f"SYNTAX_ERROR: unsupported TPTP dollar-word function '{word}'."
-        )
+        word, args = str(items[0]), items[1]
+        return Function(_dollar_symbol(_DOLLAR_FUNCTIONS, "function", word, len(args)), args)
 
     def termlist(self, items):
         return list(items)
@@ -881,7 +900,7 @@ def _enter_declared_symbol(typing, symbols: SourceSymbols) -> None:
         symbols.function(name)
 
 
-def _refuse_merged_variables(tree, error: Type[ParsingError] = TptpParsingError) -> None:
+def _refuse_merged_variables(tree, error: Type[_MessageError] = TptpParsingError) -> None:
     """Refuse, by name, a formula in which lower-casing turns two TPTP variables
     into one.
 
@@ -931,7 +950,7 @@ def _refuse_merged_variables(tree, error: Type[ParsingError] = TptpParsingError)
 
 
 def _check_variable_occurrence(spelling: str, binders: Any, free: Dict[str, str],
-                               error: Type[ParsingError]) -> None:
+                               error: Type[_MessageError]) -> None:
     """One occurrence of the TPTP variable ``spelling`` under ``binders`` — see
     :func:`_refuse_merged_variables`."""
     lowered = spelling.lower()
@@ -952,7 +971,7 @@ def _check_variable_occurrence(spelling: str, binders: Any, free: Dict[str, str]
 
 
 def _refuse_variable_pair(one: str, other: str, lowered: str,
-                          error: Type[ParsingError]) -> None:
+                          error: Type[_MessageError]) -> None:
     raise error(
         f"SYNTAX_ERROR: the TPTP variables {one!r} and {other!r} are different "
         f"variables that differ only by letter case, and this reader turns a "
@@ -968,7 +987,7 @@ class _Dialect(NamedTuple):
     reading faithful, is the same code for all of them."""
 
     name: str                                       #: what the messages call the language
-    error: Type[ParsingError]                       #: the reader's refusal class
+    error: Type[_MessageError]                      #: the reader's refusal class
     transformer: Transformer
     refuse_out_of_scope: Callable[..., None]        #: ``(text, problem=...)``, before the parse
     explain_failure: Callable[[str], None]          #: ``(text)``, raises if it knows better
@@ -1319,36 +1338,39 @@ def _build_signature_and_formulas(items: list) -> Tuple[Signature, List[TptpForm
     declared: Dict[str, Tuple[str, Any]] = {}
 
     for d in decls:
+        typing: Tuple[str, Any]                 # (kind, declaration)
         if isinstance(d, _TffSortDecl):
-            kind, decl = "sort", d.name
+            typing = ("sort", d.name)
             sorts.add(d.name)
         elif isinstance(d, _TffPredDecl):
-            kind, decl = "predicate", PredicateDecl(d.name, len(d.arg_sorts), d.arg_sorts)
-            predicates[d.name] = decl
+            predicate = PredicateDecl(d.name, len(d.arg_sorts), d.arg_sorts)
+            typing = ("predicate", predicate)
+            predicates[d.name] = predicate
         elif isinstance(d, _TffFuncDecl) and not d.arg_sorts:
-            kind, decl = "constant", ConstantDecl(d.name, d.result_sort)
-            constants[d.name] = decl
+            constant = ConstantDecl(d.name, d.result_sort)
+            typing = ("constant", constant)
+            constants[d.name] = constant
             if d.result_sort is not None:
                 const_sorts[d.name] = d.result_sort
         elif isinstance(d, _TffFuncDecl):
-            kind, decl = "function", FunctionDecl(
-                d.name, len(d.arg_sorts), d.arg_sorts, d.result_sort)
-            functions[d.name] = decl
+            function = FunctionDecl(d.name, len(d.arg_sorts), d.arg_sorts, d.result_sort)
+            typing = ("function", function)
+            functions[d.name] = function
         else:  # pragma: no cover -- file/stmt_type can only produce the three above
             raise AssertionError(f"parse_tff_problem: unreachable decl type {type(d).__name__!r}")
-        first = declared.setdefault(d.symbol, (kind, decl))
-        if first != (kind, decl):
-            raise _conflict(d.symbol, first, (kind, decl))
+        first = declared.setdefault(d.symbol, typing)
+        if first != typing:
+            raise _conflict(d.symbol, first, typing)
 
-    for decl in predicates.values():
-        sorts.update(s for s in decl.arg_sorts if s is not None)
-    for decl in functions.values():
-        sorts.update(s for s in decl.arg_sorts if s is not None)
-        if decl.result_sort is not None:
-            sorts.add(decl.result_sort)
-    for decl in constants.values():
-        if decl.sort is not None:
-            sorts.add(decl.sort)
+    for predicate in predicates.values():
+        sorts.update(s for s in predicate.arg_sorts or () if s is not None)
+    for function in functions.values():
+        sorts.update(s for s in function.arg_sorts or () if s is not None)
+        if function.result_sort is not None:
+            sorts.add(function.result_sort)
+    for constant in constants.values():
+        if constant.sort is not None:
+            sorts.add(constant.sort)
     for f in formulas:
         for n in f.formula.walk():
             if isinstance(n, SortedQuantifier):

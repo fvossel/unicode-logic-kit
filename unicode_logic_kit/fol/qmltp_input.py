@@ -108,9 +108,8 @@ from typing import Optional, Tuple
 from lark import Lark
 
 from .nodes import Node, Box, Diamond
-from .naming import ParsingError
 from .tptp_input import (
-    _GRAMMAR as _TPTP_GRAMMAR, _QUOTED_OR_COMMENT, _Dialect, _TptpTransformer,
+    _GRAMMAR as _TPTP_GRAMMAR, _QUOTED_OR_COMMENT, _Dialect, _MessageError, _TptpTransformer,
     _functor_name, _parse,
 )
 
@@ -120,19 +119,13 @@ __all__ = [
 ]
 
 
-class QmltpParsingError(ParsingError):
+class QmltpParsingError(_MessageError):
     """A QMLTP import failure, carrying a plain message.
 
     The exact mirror of :class:`fol.tptp_input.TptpParsingError` — subclasses
     :class:`ParsingError` (so ``except ParsingError`` still catches it) but
     takes a string instead of a Lark exception.
     """
-
-    def __init__(self, message: str):
-        self.args = (message,)
-
-    def __str__(self):
-        return self.args[0]
 
 
 # =============================================================================
