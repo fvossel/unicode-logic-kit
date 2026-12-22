@@ -35,11 +35,8 @@ countermodel read identically whichever solver was asked:
   constraint" reconstruction so neither backend has to invent it twice.
 * :func:`verify_model` — the safety net: re-check a reconstructed structure
   against the ORIGINAL sentences with the kit's own independent evaluator
-  before a backend is allowed to call anything REFUTED. See "Known
-  verification gap" below — a narrow residual collision between this
-  module's own scope and an existing module it does not own, down to ONE
-  node type (``Contrast``) now that the counting fragment AND function
-  symbols are both independently verifiable.
+  before a backend is allowed to call anything REFUTED. Every node type of
+  the fragment is independently verifiable (see "What the check covers" below).
 
 This module never grounds anything itself. clingo and MiniZinc both ground
 better than a hand-rolled loop here would (see the design note), so the job
@@ -213,22 +210,18 @@ not merely per batch: even once one sentence in a batch IS sorted, every
 OTHER sentence that is not — an unrelated ``Count``/``Contrast`` premise
 sharing a ``decide()`` call with a sorted one, say — is left completely
 untouched too, rather than being routed through ``to_fol`` as collateral
-damage. This matters because ``to_fol``'s own ``_reduce_nl_nodes`` phase
-unconditionally expands ``Count`` via its bounded (``n<=500``) O(n²)
-distinct-witnesses encoding; only a sentence that is ITSELF sorted may pay
-that cost, and every other sentence keeps reaching its backend's own native
-(unbounded, cheaper) counting encoding exactly as before.
+damage. A sorted sentence is relativised WITHOUT ``to_fol``'s last phase, which would
+expand ``Count`` via its bounded (``n<=500``) O(n²) distinct-witnesses encoding:
+``∃≥n x:S φ`` becomes the native ``∃≥n x (S(x) ∧ φ)``, which each backend counts
+with no such bound.
 
-Known verification gap (an objection, not a silent deviation)
+What the check covers
 -----------------------------------------------------------------
-:func:`verify_model` is specified to re-check a reconstructed structure by
+:func:`verify_model` re-checks a reconstructed structure by
 running the kit's OWN independent evaluator,
 :func:`~unicode_logic_kit.semantics.model_eval.evaluate` (re-exported as
-``evaluate_in_structure``), over every sentence — and that is exactly what
-it does here. Three of the four node types that used to defeat that
-evaluator no longer do — this is the SECOND time this exact narrative
-pattern needed updating, and it follows the identical playbook the first
-time (the counting fragment) did:
+``evaluate_in_structure``), over every sentence. It reads every node type of the
+fragment:
 
 ``Cardinality`` and ``Number`` (as a comparison operand) are read
 ARITHMETICALLY by ``evaluate_in_structure`` itself: its comparison branch
@@ -251,33 +244,10 @@ unique (see :mod:`~unicode_logic_kit.semantics.model_eval`'s own docstring for
 the full account). A function-bearing countermodel is therefore also
 DECIDED AND VERIFIED end to end now: ``∃x (op(x,x) ≠ x)`` (idempotence
 refuted) can be correctly REFUTED by clingo/MiniZinc, reconstructed, AND
-independently confirmed here — the identical closure the counting fragment
-already got, now for functions.
+independently confirmed here.
 
-That leaves ONE node type this evaluator still cannot touch:
-
-* ``Contrast`` IS in the encodable fragment (:func:`fragment_check` admits
-  it — truth-functionally ``And``, see its own docstring) but is genuinely
-  NOT in ``evaluate_in_structure``'s supported-node list (that module's own
-  "Supported nodes" section stops at ``Atom``/``Not``/``And``/``Or``/
-  ``Xor``/``Implies``/``Iff``/``Quantifier``/``Count``) — it raises
-  ``UnsupportedNode`` there like any node type the evaluator has never
-  heard of. A sentence built with ``Contrast`` can therefore still be
-  correctly REFUTED by a backend and correctly reconstructed, and still
-  fail :func:`verify_model` — not because the countermodel is wrong, but
-  because the independent checker this module is told to call cannot
-  evaluate ``Contrast`` AT ALL. Per this module's OWN rule above (never
-  hand back an unverified countermodel), that failure is treated as "could
-  not verify" and a calling backend must downgrade to ``ERROR``/``"infra"``
-  rather than ever return ``REFUTED`` for such a sentence — SOUND, but,
-  unlike the counting fragment and ``Function`` above, this one IS still
-  live: closing it needs
-  either :mod:`~unicode_logic_kit.semantics.model_eval` to grow a
-  ``Contrast`` case (out of this file's assignment — that module is owned
-  elsewhere) or :func:`verify_model` to be redesigned with its own
-  evaluator for this one connective (a decision this module deliberately
-  does not make unilaterally; see the instructions this file was written
-  under).
+``Contrast`` is read as the conjunction it is, by the backends and by the
+evaluator, so a countermodel of a sentence built with it verifies too.
 
 Separately, and NOT a gap: comparing a domain INDIVIDUAL with a numeral
 remains refused, deliberately. ``∀x (x = 1)`` reaches the same comparison
@@ -292,12 +262,21 @@ staying refused there is correct, not incomplete — a structure whose
 individuals happen to be named ``"0"``/``"1"``/… must not tempt anyone into
 reading those names as integers.
 
-This is reported here, in the code, rather than silently worked around, and
-again in :func:`verify_model`'s own docstring.
+Two readings the backends share
+-----------------------------------------------------------------
+* A domain individual is an opaque element: its number is a name, not a value. So
+  ``< > ≤ ≥`` between individuals is a relation the countermodel is free to
+  choose, as on every route that is not asked for arithmetic
+  (:func:`with_order_relations` declares it); the comparison is numeric only
+  between counts and their bounds.
+* The bound of a count is written as ``size + 1`` when it is larger than the
+  domain (:func:`bound_at_size`), which leaves every truth value as it is and keeps
+  the number inside the solver's integers.
 """
 
+import functools
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 from ..fol.nodes import (
@@ -306,7 +285,6 @@ from ..fol.nodes import (
     Atom, Not, And, Or, Xor, Implies, Iff, Quantifier,
     Count, Cardinality, Contrast, Measure,
     SortedQuantifier, SortedConstant, SortedCount, SortedCardinality,
-    to_fol,
     Box, Diamond, Knows, Believes, Says, Wants,
     Always, Eventually, Next, Until,
     Historically, Once, Previous, Since,
@@ -323,7 +301,7 @@ from ..fol.nodes import (
 )
 from ..fol._msfl_nodes import nonempty_sort_axioms
 from ..fol._tptp_symbols import is_tptp_boolean_atom as _is_tptp_boolean_atom
-from ..fol.signature import Signature
+from ..fol.signature import PredicateDecl, Signature
 from ..semantics.structures import FiniteStructure
 from ..semantics.model_eval import (
     evaluate as _evaluate_in_structure,
@@ -369,16 +347,14 @@ def lower_msfol(sentences: Sequence[Node]) -> Tuple[Node, ...]:
         (never even passed through ``to_fol``), when none of them contains a
         ``SortedQuantifier``/``SortedConstant``/``SortedCount``/
         ``SortedCardinality`` node anywhere. Otherwise: each sentence that
-        itself contains a sorted node is run through
-        ``to_fol(s, include_sort_facts=True)`` (so a sorted constant's own
-        sort membership is asserted, not merely used as a guard elsewhere);
+        itself contains a sorted node is relativised, with the membership of its
+        sorted constants conjoined (so a sorted constant's own
+        sort membership is asserted, not merely used as a guard elsewhere), and
+        keeps its counting quantifiers, a sorted one as the count of the guarded
+        matrix;
         every OTHER sentence in the same batch — one with no sorted node of
         its own, e.g. an unrelated ``Count``/``Contrast`` premise — is left
-        completely untouched, so it keeps reaching the calling backend's own
-        native encoding for that construct instead of being routed through
-        ``to_fol``'s unrelated ``Count``-expansion phase (which is both
-        bounded at ``n<=500`` and, well under that bound, asymptotically
-        worse than a backend's native counting encoding). PLUS one extra
+        completely untouched. PLUS one extra
         sentence ``∃x (S(x))`` per distinct sort name referenced anywhere in
         the input — in first-occurrence order — asserting that ``S``'s
         universe is non-empty, the soundness guarantee ``to_fol``'s
@@ -387,6 +363,9 @@ def lower_msfol(sentences: Sequence[Node]) -> Tuple[Node, ...]:
     Raises:
         TypeError: a member of ``sentences`` is not a
             :class:`~unicode_logic_kit.fol.nodes.Node`.
+        NotImplementedError: a sorted sentence also holds a node outside the
+            fragment (a Łukasiewicz connective, a modal operator, ...); the
+            message is that of :func:`fragment_check` for it.
     """
     sentences = tuple(sentences)
     for s in sentences:
@@ -400,11 +379,7 @@ def lower_msfol(sentences: Sequence[Node]) -> Tuple[Node, ...]:
     # sorted node at all. An empty sort_names IS the fast-path signal (no
     # sorted node anywhere), so this single walk answers "is there anything
     # to do", "which sorts", and "which sentences actually need lowering"
-    # all at once -- the last of these matters because to_fol's third phase
-    # (_reduce_nl_nodes) unconditionally expands a plain Count/SortedCount
-    # node via its O(n^2) distinct-witnesses encoding (bounded at n<=500),
-    # so an unrelated large-n Count sentence must never be routed through
-    # to_fol merely because SOME OTHER sentence in the same batch is sorted.
+    # all at once.
     sort_names: List[str] = []
     sentence_is_sorted: List[bool] = []
     for s in sentences:
@@ -423,16 +398,11 @@ def lower_msfol(sentences: Sequence[Node]) -> Tuple[Node, ...]:
         # promises).
         return sentences
 
-    # Slow path, but still per-sentence: only a sentence that itself
-    # contains a sorted node is run through to_fol. A sentence with nothing
-    # sorted in it (e.g. an unrelated Count/Contrast sentence sharing this
-    # batch with a sorted one) is left completely untouched, so it keeps
-    # reaching each backend's own native encoding for that construct
-    # (clingo's #count aggregate, MiniZinc's counting encoding) instead of
-    # being silently pre-expanded/collapsed by to_fol's unrelated third
-    # phase.
+    # Slow path, but still per-sentence: a sentence with nothing sorted in it
+    # (e.g. an unrelated Count/Contrast sentence sharing this batch with a
+    # sorted one) is left completely untouched.
     lowered = tuple(
-        to_fol(s, include_sort_facts=True) if is_sorted else s
+        _relativised(s) if is_sorted else s
         for s, is_sorted in zip(sentences, sentence_is_sorted)
     )
     # The non-emptiness sentences themselves are built by the shared helper
@@ -447,6 +417,50 @@ def lower_msfol(sentences: Sequence[Node]) -> Tuple[Node, ...]:
     # sites cannot silently diverge either.
     nonempty = nonempty_sort_axioms(*sentences)
     return lowered + nonempty
+
+
+def _relativised(sentence: Node) -> Node:
+    """``sentence`` with its sorts as guards and the facts ``S(c)`` of its sorted constants conjoined.
+
+    ``to_fol(sentence, include_sort_facts=True)`` without its last phase, so that a count, plain or
+    sorted, stays the node the backends count natively.
+    """
+    for node in sentence.walk():
+        if type(node) not in _ALLOWED_NODE_TYPES and type(node) not in _SORTED_NODE_TYPES:
+            raise NotImplementedError(fragment_check((node,)))
+    facts: List[Node] = []
+    lowered = sentence._relativize(facts)
+    if facts:
+        lowered = And(functools.reduce(And, dict.fromkeys(facts)), lowered)
+    return lowered
+
+
+def bound_at_size(number: int, size: int) -> int:
+    """How to write the bound ``number`` of a count over a domain of ``size`` elements.
+
+    A count is one of ``0 … size``, so every bound above it compares with it like ``size + 1`` and
+    every negative one like ``-1``, whatever the comparison is. A solver's integers are finite
+    (clingo's have 32 bits and wrap around, so ``3000000000`` would be another number).
+    """
+    return max(-1, min(number, size + 1))
+
+
+def with_order_relations(signature: Signature, sentences: Iterable[Node]) -> Signature:
+    """``signature`` with ``< > ≤ ≥`` declared as predicates where ``sentences`` compare individuals with them.
+
+    :meth:`~unicode_logic_kit.fol.signature.Signature.from_formulas` leaves the comparison symbols
+    out as built-in. Between individuals they have no built-in meaning (see the module docstring), so
+    a backend that searches for a structure has to search for these relations too.
+    """
+    orders = dict(signature.predicates)
+    for sentence in sentences:
+        for node in sentence.walk():
+            if (isinstance(node, Atom) and node.predicate in ("<", ">", "≤", "≥") and len(node.args) == 2
+                    and not any(isinstance(arg, (Cardinality, Number)) for arg in node.args)):
+                orders.setdefault(node.predicate, PredicateDecl(node.predicate, 2))
+    if len(orders) == len(signature.predicates):
+        return signature
+    return replace(signature, predicates=orders)
 
 
 # =============================================================================
@@ -1007,24 +1021,13 @@ def verify_model(structure: FiniteStructure, sentences: Iterable[Node]) -> Optio
     structural evaluator, so a mistake in a backend's OWN ASP/CP encoder
     cannot also be the thing that validates its output.
 
-    .. warning::
-       ``evaluate_in_structure`` evaluates ``Cardinality`` and ``Number``
-       (as a comparison operand) ARITHMETICALLY, and ``Function`` off the
-       ``(name, arity+1)`` total-relation extension
-       :func:`structure_from_solution` builds — see
-       :mod:`~unicode_logic_kit.semantics.model_eval`'s own docstring — so
-       both the counting fragment AND function-bearing sentences are fully
-       re-verified here, not merely decided. ONE gap remains: ``Contrast``
-       genuinely still raises ``UnsupportedNode`` here even though
-       :func:`fragment_check` admits it into the encodable fragment — a
-       live collision, not a moot one. This function then reports "could
-       not verify", and the caller still MUST treat that as a reason not to
-       report ``REFUTED`` (per this module's one rule: never hand back an
-       unverified countermodel). Comparing a domain individual with a bare
-       numeral (``∀x (x = 1)``) is ALSO reported as "could not verify" —
-       but that is the deliberate edge of the counting fragment, not a gap.
-       See the module docstring's "Known verification gap" section for the
-       full account.
+    ``evaluate_in_structure`` reads every node type of the fragment: ``Cardinality``
+    and ``Number`` (as a comparison operand) arithmetically, ``Function`` off the
+    ``(name, arity+1)`` total-relation extension :func:`structure_from_solution`
+    builds, ``Contrast`` as the conjunction it is. Comparing a domain individual
+    with a bare numeral (``∀x (x = 1)``) is reported as "could not verify"; that is
+    the deliberate edge of the counting fragment (see the module docstring's "What
+    the check covers" section).
 
     Args:
         structure: the candidate countermodel, typically fresh out of

@@ -718,6 +718,15 @@ the Prover9 section above; a numeral with more digits, or with no decimal text
 `ValueError` that names the numeral. `(/ 1 3)` in a text is an application of `/`,
 not a numeral.
 
+Only a declared symbol is read as a symbol. An operator that Z3 interprets is
+translated by its meaning (`ite`, `abs`, n-ary `+` and `*`, `distinct`, a
+quantifier over `Bool`) or refused with a `TypeError` that names it: `div` and
+`mod`, bit-vectors, arrays, strings, datatypes, recursive definitions, a Boolean
+argument of a function, and integer symbols next to real terms. A text over
+several declared sorts comes back with sorted quantifiers and sorted constants
+(`∀x:A`, `b1:B`), so that `A` with one element and `B` with two stay possible;
+a symbol declared over two sorts is two names (`q` and `q_2`).
+
 This page's read table has entry points for every format the kit imports;
 several formats besides SMT-LIB2 also have an export function without a
 matching entry here (TPTP, Prover9 and LaTeX are `Node` methods, documented at

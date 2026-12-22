@@ -1050,8 +1050,10 @@ class _Renamer:
         if name in self.mapping or name in self._pending:
             return
         if _is_tptp_safe(name):
+            # What the written word reads back as, which a reverse map is keyed by: the
+            # word itself does not depend on the case of its first letter.
             self.used.add(_render_token(name))
-            self.mapping[name] = name
+            self.mapping[name] = self.case_fix(name)
         else:
             self._pending.append(name)
 
@@ -1468,7 +1470,7 @@ def _write_tff_problem(premises: Sequence[Node], conclusion: Optional[Node],
 
 def infer_tff_signature(formulas: Sequence[Node]) -> Signature:
     """Infer a full :class:`~unicode_logic_kit.fol.signature.Signature` (with
-    per-argument-position and result sorts pinned down, never ``None``) from
+    per-argument-position and result sorts) from
     a batch of formulas — the same union-find inference
     :func:`generate_tff_problem` uses internally, exposed as a genuine
     :class:`Signature` object for callers that want it directly (e.g. to
@@ -1477,11 +1479,11 @@ def infer_tff_signature(formulas: Sequence[Node]) -> Signature:
 
     Unlike :meth:`Signature.from_formulas` (which leaves every argument
     position unsorted — see that method's docstring), every predicate/
-    function argument and every function/constant result here is pinned to
-    a concrete sort, defaulting to :data:`TFF_INDIVIDUAL_SORT` (``"$i"``)
-    wherever the formulas never connect that position to a declared sort —
-    exactly TPTP's own "no type given" reading, and exactly the sort text
-    :func:`generate_tff_problem` would emit for it.
+    function argument and every function/constant result here has the sort the
+    formulas connect it to, and ``None`` where they connect it to none. ``None``
+    is a :class:`Signature`'s word for "unsorted" and stands for TPTP's implicit
+    type of individuals: :func:`generate_tff_problem` writes
+    :data:`TFF_INDIVIDUAL_SORT` (``"$i"``) for such a position.
 
     Kit-level names are used verbatim (unlike the TFF-text writer, this
     function does no ASCII/TPTP-legality renaming) — the returned

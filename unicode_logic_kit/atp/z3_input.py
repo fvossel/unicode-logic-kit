@@ -32,11 +32,37 @@ variables); a symbol ``a!c`` that no writer produces is the constant ``a!c``, an
 ``a!c`` too, and then as ``a!c!c`` (a text with both holds two constants). A numeral is
 the constant of its VALUE, so ``1.0`` and
 ``1`` come back as one :class:`Number`. The conversion is therefore **meaning-preserving**,
-not necessarily structure-preserving. ``A == B`` is read as :class:`Iff` when the operands are Boolean
-and as an ``=`` :class:`Atom` when they are individuals; ``distinct`` becomes ``≠``;
-``xor`` becomes :class:`Xor`; an uninterpreted application returning ``Bool`` becomes an
-:class:`Atom`, one returning ``S`` a :class:`Function`; the arithmetic operators /
-relations and numerals are recognised too (so SMT-LIB with ``Int``/``Real`` imports).
+not necessarily structure-preserving.
+
+**Operators.** Only a symbol the text declares is read as a symbol of the kit. An operator that
+Z3 interprets is read by its meaning: ``A == B`` is :class:`Iff` when the operands are Boolean
+and an ``=`` :class:`Atom` when they are individuals; ``distinct`` is the conjunction of the
+pairwise ``≠`` (of the pairwise ``¬(A ↔ B)`` on Booleans); ``xor`` is :class:`Xor`; ``ite`` over
+formulas is ``(C → A) ∧ (¬C → B)`` and ``ite`` over terms is split into the cases of the atom it
+stands in (``abs`` with it); ``+`` and ``*`` of any number of terms are folded into the binary operators the kit
+gives a meaning to; a quantifier over a Boolean is the conjunction (``∀``) or the disjunction
+(``∃``) of its two instances; an empty conjunction is ``$true``, an empty disjunction ``$false``.
+Every other interpreted operator (``div``, ``mod``, ``to_int``, a bit-vector, array, string or
+datatype operator, a recursive definition, ...) has no counterpart in the kit and is refused by
+name with a ``TypeError``; so is a Boolean in the place of a term (``(P true)``). ``div`` is NOT
+``/``: the kit's ``/`` is the real division.
+
+**Names.** Two symbols of a text are two names. A bound variable is renamed when its scope refers
+to an outer variable of the same name (SMT-LIB's ``let`` and the Z3 API both build such
+expressions), a symbol declared twice over different sorts gets a second name (``q``, ``q_2``), and
+so does a declared symbol that is spelled like something the kit reads otherwise (a proposition
+``$false``, a predicate ``=``, a symbol ``<`` in a text that has the arithmetic ``<`` too).
+
+**Sorts.** One uninterpreted sort, or ``Int``, or ``Real``, is the one domain of the formulas read,
+which carry no sorts. In a text over several sorts with a quantifier in it, a quantifier over a
+declared sort is a :class:`~unicode_logic_kit.fol.nodes.SortedQuantifier`, and a constant of such a
+sort a :class:`~unicode_logic_kit.fol.nodes.SortedConstant` (an arithmetic sort is the whole domain:
+it is infinite, so the other sorts fit in it). Two texts have no such reading and are refused: one
+that applies a function whose value lies in a quantified sort (nothing in a formula of the kit says
+that ``f(x)`` is in the sort), and one that mixes integer variables or constants with real terms
+(no formula of the kit says that a number is an integer). The reading of an ``Int`` text is meant for
+``sort='int'`` of :mod:`~unicode_logic_kit.atp.z3_arith`; the default there is the reals.
+
 This same lossiness applies to a :func:`to_smtlib` round trip: it goes through
 ``Node.to_z3``/``from_z3`` on the way back in, so it inherits exactly this table.
 
@@ -44,8 +70,7 @@ Public API: :func:`from_z3`, :func:`parse_smtlib`, :func:`load_smtlib`, :func:`t
 """
 
 import math
-from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Mapping, Sequence, Set
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 import z3
 
@@ -54,20 +79,42 @@ from ..fol.nodes import (
     Atom, Not, And, Or, Xor, Implies, Iff,
 )
 from ..fol._fol_nodes import Quantifier, Z3Env, kit_name_of_z3_symbol, numeral_key
+from ..fol._identifiers import fresh_variable_like
+from ..fol._msfl_nodes import SortedConstant, SortedQuantifier
+from ..fol._truth_constants import FALSE, TRUE, is_truth_constant
 
 
-# Arithmetic operator / relation kinds → toolkit symbol names.
-_ARITH_FUNC = {
-    z3.Z3_OP_ADD: "+", z3.Z3_OP_SUB: "-", z3.Z3_OP_MUL: "*",
-    z3.Z3_OP_DIV: "/", z3.Z3_OP_IDIV: "/",
-}
+# Arithmetic relation kinds → toolkit predicate names.
 _ARITH_PRED = {
     z3.Z3_OP_LT: "<", z3.Z3_OP_LE: "≤", z3.Z3_OP_GT: ">", z3.Z3_OP_GE: "≥",
 }
 
+# Arithmetic operator kinds → (toolkit function name, value of the operator on no terms). Each is
+# binary in the kit, and a longer application is folded from the left, as ``1 + 2 + 3`` is parsed.
+# ``div`` is not here: the kit has one ``/``, and it is the real division.
+_ARITH_FUNC = {
+    z3.Z3_OP_ADD: ("+", 0), z3.Z3_OP_MUL: ("*", 1), z3.Z3_OP_SUB: ("-", None), z3.Z3_OP_DIV: ("/", None),
+}
 
-def _fold(cls, parts):
-    """Right-fold a list of >=1 formulas into nested binary ``cls`` nodes."""
+# The names the kit gives a meaning to, as ``(role, name, arity)``. The first group has it on every
+# route; the second is what the arithmetic routes interpret, so in a text that has arithmetic a
+# declared symbol of such a name must not be read as the operator.
+_ARITHMETIC_NAMES = frozenset(
+    {("predicate", name, 2) for name in _ARITH_PRED.values()}
+    | {("function", name, 2) for name, _ in _ARITH_FUNC.values()} | {("function", "-", 1)})
+
+_ARITHMETIC_SORTS = (z3.Z3_INT_SORT, z3.Z3_REAL_SORT)
+_READ_SORTS = _ARITHMETIC_SORTS + (z3.Z3_UNINTERPRETED_SORT, z3.Z3_BOOL_SORT)
+
+# How many copies of a sub-formula the reader writes for the Booleans of a text: 2 to the number of
+# quantified Booleans it stands under, and the number of cases the term-level ``ite`` of one atom make.
+_MAX_CASES = 1024
+
+
+def _fold(cls, parts, empty: Node) -> Node:
+    """Right-fold a list of formulas into nested binary ``cls`` nodes; ``empty`` is the value for no formula."""
+    if not parts:
+        return empty
     result = parts[-1]
     for part in reversed(parts[:-1]):
         result = cls(part, result)
@@ -145,48 +192,6 @@ def _numeral_of_rational(numerator: int, denominator: int) -> float:
     return _numeral_from_text(text)
 
 
-@dataclass(frozen=True)
-class _TextNames:
-    """The names of one text (one or several Z3 expressions) that decide how a marked symbol is read.
-
-    Fields:
-
-    * ``variables``: every name, as Z3 holds it, that is read back as a variable: the names of all
-      the bound variables of all the quantifiers, and the free symbols of the sort ``S`` whose name
-      ends in ``!v`` (the mark of :func:`~unicode_logic_kit.fol._fol_nodes.z3_variable_name`). See
-      :func:`_variable_name`.
-    * ``constants``: the kit's name of every free symbol of no arguments that is not a Boolean and
-      is read back as a constant, by the name Z3 holds it under. See :func:`_constant_readings`.
-    """
-
-    variables: FrozenSet[str] = frozenset()
-    constants: Mapping[str, str] = field(default_factory=dict)
-
-
-def _text_names(exprs) -> _TextNames:
-    """The :class:`_TextNames` of ``exprs``: every name the reading of one text has to keep apart."""
-    variables: Set[str] = set()
-    constants: Set[str] = set()
-    seen: Set[int] = set()
-    stack = list(exprs)
-    while stack:
-        node = stack.pop()
-        key = node.get_id()
-        if key in seen:
-            continue
-        seen.add(key)
-        if z3.is_quantifier(node):
-            variables.update(str(node.var_name(i)) for i in range(node.num_vars()))
-            stack.append(node.body())
-        elif z3.is_app(node):
-            if (node.num_args() == 0 and not _is_bool(node)
-                    and node.decl().kind() == z3.Z3_OP_UNINTERPRETED):
-                name = str(node.decl().name())
-                (variables if kit_name_of_z3_symbol(name)[1] else constants).add(name)
-            stack.extend(node.children())
-    return _TextNames(frozenset(variables), _constant_readings(constants))
-
-
 def _constant_readings(names) -> Dict[str, str]:
     """The kit's name of each constant that a text holds under the Z3 names ``names``: two symbols, two names.
 
@@ -235,115 +240,446 @@ def _is_bool(expr) -> bool:
     return expr.sort_kind() == z3.Z3_BOOL_SORT
 
 
-def from_z3(expr, _scope=None, _taken=None) -> Node:
+def _is_uninterpreted(expr) -> bool:
+    """True iff ``expr`` is the application of a symbol that the text declares."""
+    return z3.is_app(expr) and expr.decl().kind() == z3.Z3_OP_UNINTERPRETED
+
+
+def _signature(decl) -> Tuple[int, ...]:
+    """The domain sorts and the range sort of a declaration, as ids: what tells two symbols of one name apart."""
+    return tuple(decl.domain(i).get_id() for i in range(decl.arity())) + (decl.range().get_id(),)
+
+
+class _TextReader:
+    """Reads the Z3 expressions of ONE text (one expression, or every assertion of an SMT-LIB text).
+
+    What a symbol of the text is called, and whether the formulas carry sorts, depends on the
+    whole text, so the constructor walks over all the expressions once and :meth:`read` then
+    converts each of them. The rules are those of the module docstring.
+    """
+
+    def __init__(self, exprs):
+        self._exprs = list(exprs)      # keeps the terms, and with them the ids used as keys, alive
+        self._free: Dict[int, FrozenSet[int]] = {}
+        self._cases_open = 1
+        self._survey()
+
+    # --- the walk over the whole text ---------------------------------------------------------
+
+    def _survey(self) -> None:
+        """Collect the symbols, the bound names and the sorts of the text, then fix the names."""
+        symbols: Dict[tuple, object] = {}        # (role, name, signature) -> declaration, in order of occurrence
+        bound: Set[str] = set()
+        sorts: Dict[int, object] = {}            # the declared sorts
+        quantified: Set[int] = set()             # ... those a quantifier ranges over
+        int_symbols = real_terms = arithmetic = binders = False
+        seen: Set[int] = set()
+        stack = list(reversed(self._exprs))
+        while stack:
+            node = stack.pop()
+            if node.get_id() in seen:
+                continue
+            seen.add(node.get_id())
+            if z3.is_quantifier(node):
+                for i in range(node.num_vars()):
+                    sort = node.var_sort(i)
+                    if sort.kind() == z3.Z3_BOOL_SORT:
+                        continue
+                    binders = True
+                    bound.add(str(node.var_name(i)))
+                    int_symbols |= sort.kind() == z3.Z3_INT_SORT
+                    if sort.kind() == z3.Z3_UNINTERPRETED_SORT:
+                        quantified.add(sort.get_id())
+                        sorts.setdefault(sort.get_id(), sort)
+                    else:
+                        arithmetic = True
+                stack.append(node.body())
+                continue
+            kind = node.sort_kind()
+            real_terms |= kind == z3.Z3_REAL_SORT
+            arithmetic |= kind in _ARITHMETIC_SORTS
+            if kind == z3.Z3_UNINTERPRETED_SORT:
+                sorts.setdefault(node.sort().get_id(), node.sort())
+            if _is_uninterpreted(node):
+                decl = node.decl()
+                int_symbols |= kind == z3.Z3_INT_SORT
+                role = ("predicate" if kind == z3.Z3_BOOL_SORT
+                        else "function" if node.num_args() else "constant")
+                symbols.setdefault((role, str(decl.name()), _signature(decl)), decl)
+            stack.extend(reversed(node.children()))
+
+        if int_symbols and real_terms:
+            raise TypeError(
+                "from_z3: the text has integer variables, constants or function values and real terms. A "
+                "formula of the kit is about one domain of numbers and cannot say that a number is an "
+                "integer, so neither reading (all reals, all integers) is the text. Declare every number "
+                "over one of the two sorts.")
+        self._arithmetic = arithmetic
+        self._several = len(sorts) + arithmetic > 1
+        self._sorted = self._several and binders
+        if self._sorted:
+            for role, name, signature in symbols:
+                if role == "function" and signature[-1] in quantified:
+                    raise TypeError(
+                        f"from_z3: the text has several sorts, quantifies over the sort "
+                        f"{str(sorts[signature[-1]].name())!r} and applies the function {name!r}, whose value "
+                        f"lies in it. A formula of the kit has one domain and cannot say that the value of a "
+                        f"function is in a sort. State the text over one sort, or with a predicate in the "
+                        f"place of the function.")
+        self._name_symbols(symbols, bound)
+        self._name_sorts(sorts)
+
+    def _name_symbols(self, symbols, bound: Set[str]) -> None:
+        """Give every symbol of the text a name of its own; see the module docstring, "Names"."""
+        nullary = {name for role, name, _ in symbols if role == "constant"}
+        # What a kit writer marks (``x!v``) is a name of ONE sort: a text over several is read as it is written.
+        marked = set() if self._several else {name for name in nullary if kit_name_of_z3_symbol(name)[1]}
+        self._variables = frozenset(bound | marked)
+        readings = {name: name for name in nullary} if self._several else _constant_readings(nullary - marked)
+        self._taken = {name for _, name, _ in symbols} | set(readings.values()) | bound
+        self._names: Dict[tuple, str] = {}
+        used: Set[Tuple[str, str, int]] = set()
+        for key in symbols:
+            role, name, signature = key
+            if role == "constant" and name in marked:
+                continue
+            reading = readings[name] if role == "constant" else name
+            arity = len(signature) - 1
+            if (role, reading, arity) in used or self._has_a_meaning(role, reading, arity):
+                reading = self._fresh_name(reading)
+            used.add((role, reading, arity))
+            self._names[key] = reading
+        self._unary = {name for role, name, arity in used if role == "predicate" and arity == 1}
+
+    def _has_a_meaning(self, role: str, name: str, arity: int) -> bool:
+        """Whether the kit reads a symbol of this name as something else than a symbol of the user's."""
+        if role == "predicate" and (name in ("=", "≠") or (arity == 0 and is_truth_constant(Atom(name, ())))):
+            return True
+        return self._arithmetic and (role, name, arity) in _ARITHMETIC_NAMES
+
+    def _name_sorts(self, sorts) -> None:
+        """Name the declared sorts. A sort of the kit IS the unary predicate of its name, so it takes neither
+        the name of such a predicate nor that of another sort."""
+        self._sorts: Dict[int, str] = {}
+        self._taken.update(str(sort.name()) for sort in sorts.values())
+        for key, sort in sorts.items():
+            name = str(sort.name())
+            if name in self._unary or name in self._sorts.values():
+                name = self._fresh_name(name)
+            self._sorts[key] = name
+
+    def _fresh_name(self, name: str) -> str:
+        """``name_2``, ``name_3``, ...: the first that no symbol of the text has."""
+        number = 2
+        while f"{name}_{number}" in self._taken:
+            number += 1
+        self._taken.add(f"{name}_{number}")
+        return f"{name}_{number}"
+
+    def _free_indices(self, expr) -> FrozenSet[int]:
+        """The de Bruijn indices of the variables that ``expr`` leaves unbound."""
+        key = expr.get_id()
+        if key not in self._free:
+            if z3.is_var(expr):
+                found = frozenset((z3.get_var_index(expr),))
+            elif z3.is_quantifier(expr):
+                inner = expr.num_vars()
+                found = frozenset(i - inner for i in self._free_indices(expr.body()) if i >= inner)
+            else:
+                found = frozenset().union(*map(self._free_indices, expr.children()))
+            self._free[key] = found
+        return self._free[key]
+
+    # --- formulas -----------------------------------------------------------------------------
+
+    def read(self, expr) -> Node:
+        """The node of ``expr``, a formula or a term."""
+        if _is_bool(expr):
+            return self._formula(expr, ())
+        cases = self._cases(expr, ())
+        if len(cases) > 1 or cases[0][0]:
+            raise TypeError(
+                "from_z3: a term with an ite in it has a counterpart only inside an atom, whose cases it "
+                "splits; the kit has no conditional term.")
+        return cases[0][1]
+
+    def _formula(self, expr, scope: tuple) -> Node:
+        """The formula of a Boolean expression. ``scope`` holds what the bound variables are read as, outermost first."""
+        if z3.is_quantifier(expr):
+            return self._quantifier(expr, scope)
+        if z3.is_var(expr):
+            return scope[len(scope) - 1 - z3.get_var_index(expr)]
+        kind = expr.decl().kind()
+        args = expr.children()
+        if kind == z3.Z3_OP_TRUE:
+            return TRUE
+        if kind == z3.Z3_OP_FALSE:
+            return FALSE
+        if kind == z3.Z3_OP_NOT:
+            return Not(self._formula(args[0], scope))
+        if kind == z3.Z3_OP_AND:
+            return _fold(And, [self._formula(arg, scope) for arg in args], TRUE)
+        if kind == z3.Z3_OP_OR:
+            return _fold(Or, [self._formula(arg, scope) for arg in args], FALSE)
+        if kind == z3.Z3_OP_IMPLIES:
+            return Implies(self._formula(args[0], scope), self._formula(args[1], scope))
+        if kind == z3.Z3_OP_XOR:
+            return _fold(Xor, [self._formula(arg, scope) for arg in args], FALSE)
+        if kind == z3.Z3_OP_ITE:
+            condition = self._formula(args[0], scope)
+            return And(Implies(condition, self._formula(args[1], scope)),
+                       Implies(Not(condition), self._formula(args[2], scope)))
+        if kind in (z3.Z3_OP_EQ, z3.Z3_OP_IFF, z3.Z3_OP_DISTINCT) and args and _is_bool(args[0]):
+            # The sort of the operands decides: on truth values, equality is ↔ and distinctness its negation.
+            sides = [self._formula(arg, scope) for arg in args]
+            if kind != z3.Z3_OP_DISTINCT:
+                return Iff(*sides)
+            return _pairwise(lambda left, right: Not(Iff(left, right)), sides)
+        if kind == z3.Z3_OP_EQ:
+            return self._atom(args, scope, lambda terms: Atom("=", terms))
+        if kind == z3.Z3_OP_DISTINCT:
+            return self._atom(args, scope,
+                              lambda terms: _pairwise(lambda left, right: Atom("≠", [left, right]), terms))
+        if kind in _ARITH_PRED:
+            return self._atom(args, scope, lambda terms: Atom(_ARITH_PRED[kind], terms))
+        if kind == z3.Z3_OP_UNINTERPRETED:
+            name = self._symbol("predicate", expr.decl())
+            return self._atom(args, scope, lambda terms: Atom(name, terms))
+        raise _no_counterpart(expr)
+
+    def _quantifier(self, expr, scope: tuple) -> Node:
+        """A quantifier block: one binder of the kit per bound individual, the two instances per bound Boolean."""
+        if expr.is_lambda():
+            raise TypeError("from_z3: Z3 lambda terms have no first-order AST counterpart.")
+        size, body = expr.num_vars(), expr.body()
+        used = self._free_indices(body)
+        # The outer variables that the body refers to. An inner binder of the same name would capture them.
+        visible = {node.name for depth, node in enumerate(scope)
+                   if isinstance(node, Variable) and size + len(scope) - 1 - depth in used}
+        entries: List[Optional[Node]] = []
+        binders = []
+        booleans = []
+        for i in range(size):
+            sort, is_used = expr.var_sort(i), size - 1 - i in used
+            if sort.kind() == z3.Z3_BOOL_SORT:
+                if is_used:
+                    booleans.append(i)
+                entries.append(TRUE)
+                continue
+            _check_sort(sort)
+            name = self._variable_name(expr.var_name(i))
+            if name in visible:
+                name = fresh_variable_like(name, self._taken | visible)
+            if is_used:
+                visible.add(name)
+            variable = Variable(name)
+            entries.append(variable)
+            binders.append((variable, sort))
+
+        universal = expr.is_forall()
+        self._cases_open <<= len(booleans)
+        if self._cases_open > _MAX_CASES:
+            raise TypeError(
+                f"from_z3: a quantifier over a Boolean is read as its two instances, and this text would need "
+                f"more than {_MAX_CASES} copies of one sub-formula. The kit has no quantifier over a Boolean.")
+        instances = []
+        for values in range(1 << len(booleans)):
+            for position, i in enumerate(booleans):
+                entries[i] = FALSE if values >> position & 1 else TRUE
+            instances.append(self._formula(body, scope + tuple(entries)))
+        self._cases_open >>= len(booleans)
+        result = _fold(And if universal else Or, instances, TRUE)
+        for variable, sort in reversed(binders):
+            result = self._bind("∀" if universal else "∃", variable, sort, result)
+        return result
+
+    def _bind(self, quantifier: str, variable: Variable, sort, body: Node) -> Node:
+        """``body`` under a binder over ``sort``: sorted when the text has several sorts and this is a declared one."""
+        if self._sorted and sort.kind() == z3.Z3_UNINTERPRETED_SORT:
+            return SortedQuantifier(quantifier, variable, self._sorts[sort.get_id()], body)
+        return Quantifier(quantifier, variable, body)
+
+    # --- atoms and terms ----------------------------------------------------------------------
+
+    def _atom(self, args, scope: tuple, build) -> Node:
+        """The formula ``build(terms)`` over the terms ``args``, split into the cases of the ``ite`` in them.
+
+        ``P(ite(C, a, b))`` is ``(C → P(a)) ∧ (¬C → P(b))``: exactly one case holds, so the
+        conjunction of the implications is the atom, in every position.
+        """
+        cases = self._product(args, scope)
+        if len(cases) == 1 and not cases[0][0]:
+            return build(cases[0][1])
+        formulas = []
+        for conditions, terms in cases:
+            literals = [self._formula(expr, scope) if holds else Not(self._formula(expr, scope))
+                        for expr, holds in conditions.values()]
+            formulas.append(Implies(_fold(And, literals, TRUE), build(terms)))
+        return _fold(And, formulas, TRUE)
+
+    def _product(self, args, scope: tuple):
+        """The cases of several terms together: ``[(conditions, [term, ...])]``, contradictory ones left out."""
+        result = [({}, [])]
+        for arg in args:
+            cases = self._cases(arg, scope)
+            if len(cases) == 1 and not cases[0][0]:
+                for _, terms in result:
+                    terms.append(cases[0][1])
+                continue
+            combined = []
+            for conditions, terms in result:
+                for more, term in cases:
+                    merged = _consistent(conditions, more)
+                    if merged is not None:
+                        combined.append((merged, terms + [term]))
+            if len(combined) > _MAX_CASES:
+                raise TypeError(
+                    f"from_z3: the ite terms of one atom make more than {_MAX_CASES} cases. The kit has no "
+                    f"conditional term, and the atom is read as the conjunction of its cases.")
+            result = combined
+        return result
+
+    def _cases(self, expr, scope: tuple):
+        """A term as ``[(conditions, node)]``: one entry, without conditions, for a term with no ``ite``."""
+        if _is_bool(expr):
+            raise TypeError(
+                f"from_z3: the Boolean {_shown(expr)} stands in the place of a term. A term of the kit denotes "
+                f"an individual, so a truth value as an argument has no counterpart.")
+        _check_sort(expr.sort())
+        if z3.is_var(expr):
+            return [({}, scope[len(scope) - 1 - z3.get_var_index(expr)])]
+        kind = expr.decl().kind()
+        args = expr.children()
+        if kind == z3.Z3_OP_ABS:
+            condition = args[0] >= 0
+            kind, args = z3.Z3_OP_ITE, [condition, args[0], -args[0]]
+            self._exprs.extend(args)
+        if kind == z3.Z3_OP_ITE:
+            cases = []
+            for holds, branch in ((True, args[1]), (False, args[2])):
+                here = {args[0].get_id(): (args[0], holds)}
+                for conditions, node in self._cases(branch, scope):
+                    merged = _consistent(here, conditions)
+                    if merged is not None:
+                        cases.append((merged, node))
+            return cases
+        if z3.is_int_value(expr):
+            return [({}, Number(expr.as_long()))]
+        if z3.is_rational_value(expr):
+            return [({}, Number(_numeral_of_rational(expr.numerator_as_long(), expr.denominator_as_long())))]
+        if kind == z3.Z3_OP_TO_REAL:
+            # The survey has refused integer symbols next to real terms, so this is a value built from numerals
+            # with + - *, which is the same number among the reals.
+            return self._cases(args[0], scope)
+        if kind == z3.Z3_OP_UMINUS:
+            return [(conditions, Function("-", terms)) for conditions, terms in self._product(args, scope)]
+        if kind in _ARITH_FUNC and (args or _ARITH_FUNC[kind][1] is not None):
+            name, neutral = _ARITH_FUNC[kind]
+            return [(conditions, _fold_left(name, terms, neutral))
+                    for conditions, terms in self._product(args, scope)]
+        if kind != z3.Z3_OP_UNINTERPRETED:
+            raise _no_counterpart(expr)
+        if args:
+            name = self._symbol("function", expr.decl())
+            return [(conditions, Function(name, terms)) for conditions, terms in self._product(args, scope)]
+        return [({}, self._constant(expr))]
+
+    def _constant(self, expr) -> Node:
+        """A free symbol of no arguments: a variable that ``to_z3`` wrote, a numeral, or a constant."""
+        name = str(expr.decl().name())
+        if name in self._variables and ("constant", name, _signature(expr.decl())) not in self._names:
+            return Variable(self._variable_name(name))
+        reading = self._symbol("constant", expr.decl())
+        if expr.sort_kind() != z3.Z3_UNINTERPRETED_SORT:
+            return Constant(reading)
+        if self._sorted:
+            return SortedConstant(reading, self._sorts[expr.sort().get_id()])
+        # A numeral is written among the symbols of the one sort of a kit formula; in a text over several
+        # sorts ``|5|`` is a symbol of its sort like any other.
+        return Constant(reading) if self._several else _const_or_number(reading)
+
+    def _symbol(self, role: str, decl) -> str:
+        """The name that the survey gave a declared symbol."""
+        return self._names[(role, str(decl.name()), _signature(decl))]
+
+    def _variable_name(self, name) -> str:
+        """The name of a bound variable, or of a free symbol ``x!v``; as it is written in a text over several sorts."""
+        return str(name) if self._several else _variable_name(name, self._variables)
+
+
+def _pairwise(build, parts) -> Node:
+    """The conjunction of ``build(left, right)`` over the pairs of ``parts`` (``$true`` when there is no pair)."""
+    return _fold(And, [build(parts[i], parts[j])
+                       for i in range(len(parts)) for j in range(i + 1, len(parts))], TRUE)
+
+
+def _fold_left(name: str, terms, neutral) -> Node:
+    """``((a name b) name c) ...``: the binary applications that an n-ary ``name`` abbreviates."""
+    if not terms:
+        return Number(neutral)
+    result = terms[0]
+    for term in terms[1:]:
+        result = Function(name, [result, term])
+    return result
+
+
+def _consistent(first: dict, second: dict) -> Optional[dict]:
+    """The two sets of conditions together, or None when they ask one condition to hold and to fail."""
+    for key, (_, holds) in second.items():
+        if key in first and first[key][1] != holds:
+            return None
+    return {**first, **second}
+
+
+def _check_sort(sort) -> None:
+    """Refuse a sort whose elements Z3 gives a meaning to that the kit does not have."""
+    if sort.kind() not in _READ_SORTS:
+        raise TypeError(
+            f"from_z3: the sort {sort} is interpreted by Z3 and has no first-order AST counterpart: its "
+            f"elements are not the individuals of an arbitrary domain. Only declared sorts, Int, Real and "
+            f"Bool are read.")
+
+
+def _shown(expr) -> str:
+    """The text of ``expr`` for a message, cut when it is long."""
+    text = " ".join(expr.sexpr().split())
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _no_counterpart(expr) -> TypeError:
+    """The refusal of an operator that Z3 interprets and the kit has no node for."""
+    name = str(expr.decl().name())
+    hint = (" The kit's '/' is the division of the reals, which is another function." if name == "div" else "")
+    return TypeError(
+        f"from_z3: the operator {name!r} in {_shown(expr)} is unsupported: Z3 interprets it, and it has no "
+        f"first-order AST counterpart. Reading it as a symbol of that name would drop its meaning.{hint}")
+
+
+def from_z3(expr) -> Node:
     """Convert a Z3 expression (``z3.ExprRef``) into a toolkit :class:`Node`.
 
-    The inverse of :meth:`Node.to_z3`; meaning-preserving (see the module docstring
-    for the inherent Z3 lossiness around free variables / constants / numbers).
+    The inverse of :meth:`Node.to_z3`; meaning-preserving (see the module docstring for what
+    is read how, and for the inherent Z3 lossiness around free variables / constants / numbers).
 
     Raises:
-        TypeError: on a Z3 construct with no first-order toolkit counterpart.
+        TypeError: on a Z3 construct with no first-order toolkit counterpart: an operator or a
+            sort that Z3 interprets and the kit does not (named in the message), a Boolean in the
+            place of a term, integer symbols next to real terms, or a text over several sorts with a
+            function into a quantified one.
         ValueError: a rational numeral that no :class:`Number` holds exactly: a fraction with
             more than 15 significant digits or no decimal text at all (the rule is that of a
             decimal text in every other reader). It is refused, never read as the nearest float.
     """
-    if _scope is None:
-        _scope = []
-    if _taken is None:
-        _taken = _text_names([expr])
-
-    # --- quantifiers (Z3 stores the body with de-Bruijn Var nodes) ---
-    if z3.is_quantifier(expr):
-        if expr.is_lambda():
-            raise TypeError("from_z3: Z3 lambda terms have no first-order AST counterpart.")
-        qtype = "∀" if expr.is_forall() else "∃"
-        names = [_variable_name(expr.var_name(i), _taken.variables) for i in range(expr.num_vars())]
-        # In the body, Var(0) is the LAST bound name; append in order so that
-        # Var(idx) -> scope[len-1-idx].
-        body = from_z3(expr.body(), _scope + names, _taken)
-        for name in reversed(names):
-            body = Quantifier(qtype, Variable(name), body)
-        return body
-
-    if z3.is_var(expr):
-        idx = z3.get_var_index(expr)
-        return Variable(str(_scope[len(_scope) - 1 - idx]))
-
-    # --- logical connectives ---
-    if z3.is_not(expr):
-        return Not(from_z3(expr.arg(0), _scope, _taken))
-    if z3.is_and(expr):
-        return _fold(And, [from_z3(expr.arg(i), _scope, _taken) for i in range(expr.num_args())])
-    if z3.is_or(expr):
-        return _fold(Or, [from_z3(expr.arg(i), _scope, _taken) for i in range(expr.num_args())])
-    if z3.is_implies(expr):
-        return Implies(from_z3(expr.arg(0), _scope, _taken), from_z3(expr.arg(1), _scope, _taken))
-    if z3.is_true(expr):
-        return Atom("$true", [])
-    if z3.is_false(expr):
-        return Atom("$false", [])
-
-    if z3.is_app(expr):
-        kind = expr.decl().kind()
-
-        if z3.is_eq(expr):
-            left, right = expr.arg(0), expr.arg(1)
-            sub = [from_z3(left, _scope, _taken), from_z3(right, _scope, _taken)]
-            return Iff(*sub) if _is_bool(left) else Atom("=", sub)
-        if kind == z3.Z3_OP_DISTINCT:
-            args = [from_z3(expr.arg(i), _scope, _taken) for i in range(expr.num_args())]
-            if len(args) == 2:
-                return Atom("≠", args)
-            # n-ary distinct = conjunction of pairwise disequalities.
-            pairs = [Atom("≠", [args[i], args[j]])
-                     for i in range(len(args)) for j in range(i + 1, len(args))]
-            return _fold(And, pairs)
-        if kind == z3.Z3_OP_XOR:
-            return Xor(from_z3(expr.arg(0), _scope, _taken), from_z3(expr.arg(1), _scope, _taken))
-        if kind == z3.Z3_OP_IFF:
-            return Iff(from_z3(expr.arg(0), _scope, _taken), from_z3(expr.arg(1), _scope, _taken))
-
-        # numerals
-        if z3.is_int_value(expr):
-            return Number(expr.as_long())
-        if z3.is_rational_value(expr):
-            return Number(_numeral_of_rational(expr.numerator_as_long(), expr.denominator_as_long()))
-
-        # arithmetic
-        if kind in _ARITH_PRED:
-            return Atom(_ARITH_PRED[kind],
-                        [from_z3(expr.arg(i), _scope, _taken) for i in range(expr.num_args())])
-        if kind in _ARITH_FUNC and expr.num_args() == 2:
-            return Function(_ARITH_FUNC[kind],
-                            [from_z3(expr.arg(0), _scope, _taken), from_z3(expr.arg(1), _scope, _taken)])
-        if kind == z3.Z3_OP_UMINUS:
-            return Function("-", [from_z3(expr.arg(0), _scope, _taken)])
-
-        # generic (uninterpreted) application, constant, or predicate
-        name = expr.decl().name()
-        nargs = expr.num_args()
-        args = [from_z3(expr.arg(i), _scope, _taken) for i in range(nargs)]
-        if nargs == 0:
-            if _is_bool(expr):
-                return Atom(name, [])
-            if kit_name_of_z3_symbol(name)[1]:
-                return Variable(_variable_name(name, _taken.variables))
-            reading = _taken.constants.get(name, kit_name_of_z3_symbol(name)[0])
-            if expr.sort().kind() != z3.Z3_UNINTERPRETED_SORT:
-                return Constant(reading)
-            return _const_or_number(reading)
-        return Atom(name, args) if _is_bool(expr) else Function(name, args)
-
-    raise TypeError(
-        f"from_z3: unsupported Z3 expression {expr!r} (no first-order AST counterpart)."
-    )
+    return _TextReader([expr]).read(expr)
 
 
 def parse_smtlib(text: str) -> list:
     """Parse an SMT-LIB2 string and return its assertions as toolkit :class:`Node`\\ s.
 
     Uses Z3's own SMT-LIB2 parser (``z3.parse_smt2_string``) to read the assertions,
-    then converts each with :func:`from_z3`.
+    then converts each with :func:`from_z3`. The text is parsed in a Z3 context of its own:
+    a recursive function it defines (``define-fun-rec``) belongs to the context for as long as
+    that lives, and in the shared one it would turn up in the countermodels of later problems.
 
     Args:
         text: SMT-LIB2 source (``declare-fun`` / ``assert`` … ).
@@ -351,25 +687,24 @@ def parse_smtlib(text: str) -> list:
     Returns:
         A list of :class:`Node`, one per top-level ``assert``.
     """
-    return _from_assertions(z3.parse_smt2_string(text))
+    return _from_assertions(z3.parse_smt2_string(text, ctx=z3.Context()))
 
 
 def load_smtlib(path: str) -> list:
     """Read an SMT-LIB2 (``.smt2``) file and :func:`parse_smtlib` its contents."""
-    return _from_assertions(z3.parse_smt2_file(path))
+    return _from_assertions(z3.parse_smt2_file(path, ctx=z3.Context()))
 
 
 def _from_assertions(vector) -> list:
     """:func:`from_z3` of every assertion of ``vector``, naming one symbol alike in all of them.
 
-    The variables and the constants of the whole text are looked at together
-    (:func:`_text_names`), so that a free symbol ``x!v`` is read under one name wherever it
-    occurs, whichever of the assertions bind a variable ``x``, and two symbols of the text are
-    never read as one name (:func:`_constant_readings`).
+    One :class:`_TextReader` looks at the whole text, so that a symbol is read under one name
+    wherever it occurs, whichever of the assertions bind a variable of that name, and two symbols
+    of the text are never read as one name.
     """
     assertions = list(vector)
-    taken = _text_names(assertions)
-    return [from_z3(assertion, None, taken) for assertion in assertions]
+    reader = _TextReader(assertions)
+    return [reader.read(assertion) for assertion in assertions]
 
 
 def to_smtlib(formula: Node, premises: Sequence[Node] = (), *, logic: str = "ALL") -> str:

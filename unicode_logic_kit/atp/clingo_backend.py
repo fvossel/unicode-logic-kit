@@ -45,7 +45,11 @@ only ever references its children's already-defined atoms:
   lowering (used by ``to_z3``/``to_prover9``/``to_tptp``): that expansion is
   O(n²) constraints under n nested quantifiers and refuses n > 500; the
   aggregate has no such bound, because clingo counts the guessed relation's
-  extension directly rather than enumerating n Skolem witnesses.
+  extension directly rather than enumerating n Skolem witnesses. The bound is
+  written as the number it is up to the size of the domain, and every larger one
+  as size + 1, which no count reaches either
+  (:func:`~unicode_logic_kit.atp.finite_domain.bound_at_size`): clingo's integers
+  have 32 bits and wrap around.
 
 **Each subformula's OWN free variables (via
 :func:`~unicode_logic_kit.fol.nodes.free_variables`, not a hand-rolled scope
@@ -56,7 +60,12 @@ subtracts its own bound ``x``, so the inner atom never mentions the outer
 ``x`` at all), and ASP's own per-RULE variable scoping means the outer and
 inner rules can both legally use the ASP variable name ``Vx`` without
 colliding — no manual alpha-renaming or explicit scope-stack bookkeeping is
-needed anywhere in this module. Reusing ``free_variables`` (already
+needed for a quantifier. A COUNT is the one place where that is not enough: its
+variable stands inside a ``#count { … }`` in the rule of the atom around it, and
+an ASP variable is local to an aggregate only if it occurs nowhere else in the
+rule, while in ``|{y : R(x,y)}| < |{x : Q(x)}|`` the ``x`` of the second count is
+free in the first. So the variable of every count gets a fresh ASP name of its
+own (:meth:`_AspEncoder._count_aggregate`). Reusing ``free_variables`` (already
 exercised elsewhere in the kit, e.g. by ``Count._expand``) also means this
 encoder inherits a binder-correctness argument it did not have to make from
 scratch — the rejected alternative (tracking a binder-scope stack by hand
@@ -105,10 +114,10 @@ comparison of numerals with no cardinality in it, are refused by name (``UNKNOWN
 ``"unsupported"``) — never read as a domain index or as arithmetic, which would make
 ``(∀x ∀y x = y) → 1 = 2`` (valid: one element) refutable.
 
-Counting AND function comparisons now verify: the closed gaps, and the one that remains
+Every node type of the fragment verifies
 -------------------------------------------------------------------------------------------
 This section used to list four node types this backend could ground and
-solve but never verify. That list is down to one, closed in two steps.
+solve but never verify. All four are closed.
 
 ``Cardinality`` — and a ``Number`` compared as a counting term — used to be
 on it: :func:`~unicode_logic_kit.atp.finite_domain.verify_model`'s underlying
@@ -160,25 +169,10 @@ arithmetic operator names (``+``/``-``/``*``/``/``) stay refused regardless
 "function not declared in signature" ``_EncodingError`` catches them, with
 no new special-casing needed in this module.
 
-``Contrast`` is the one node type left on the list, genuinely unchanged:
-:func:`~unicode_logic_kit.atp.finite_domain.fragment_check` still admits it
-(truth-functionally ``And``, so this encoder's ``And``/``Contrast`` rule —
-see above — grounds and solves it exactly like ``And``), but
-:func:`~unicode_logic_kit.semantics.model_eval.evaluate` still raises
-``UnsupportedNode`` for it (a scope decision made in that module, not this
-one). :func:`~unicode_logic_kit.atp.finite_domain.verify_model` therefore
-still reports "could not verify" for a ``Contrast``-bearing sentence, and
-:meth:`ClingoBackend.decide` still reports ``ERROR``/``"infra"`` rather than
-``REFUTED`` for it, EVEN THOUGH the countermodel this module found is
-genuinely correct — the same trade this whole section used to describe for
-all four node types, now narrowed to just this one. Per the ONE rule these
-backends exist to protect (never hand back an unverified countermodel — see
-:mod:`~unicode_logic_kit.atp.finite_domain`'s "Known verification gap"), that
-trade is accepted rather than bypassed. Fixing it means extending
-``model_eval`` (owned elsewhere) or redesigning ``verify_model`` (a decision
-this module does not make unilaterally) — not this module's bug to fix.
-Plain classical-FOL-plus-``Count``/``Cardinality`` sentences, including
-counting comparisons, now verify and report ``REFUTED`` normally.
+``Contrast`` is read as the conjunction it is, by this encoder (the
+``And``/``Contrast`` rule above) and by the evaluator
+(:func:`~unicode_logic_kit.semantics.model_eval.evaluate`) alike, so a
+countermodel of a ``Contrast``-bearing sentence verifies like any other.
 
 A free variable is a parameter of the problem
 -------------------------------------------------------------------
@@ -248,7 +242,11 @@ finite-domain backends exist to protect — see
 """
 
 import importlib.util
+import inspect
+import json
 import re
+import subprocess
+import sys
 import time
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -260,8 +258,10 @@ from ..fol.nodes import (
     free_variables,
 )
 from ..fol.signature import Signature, PredicateDecl
+from . import _clingo_child
+from ._process import run_tool
 from .finite_domain import (
-    FiniteDomainProblem, fragment_check, free_variable_reason, lower_msfol,
+    FiniteDomainProblem, bound_at_size, fragment_check, free_variable_reason, lower_msfol,
     structure_from_solution, verify_model,
 )
 from .protocol import ProverBackend, Verdict, REFUTED, UNKNOWN, ERROR
@@ -333,6 +333,9 @@ def _repeated_constant(constants, parameters: FrozenSet[str]) -> Optional[str]:
 #: digits and underscores, the first of them a letter or digit (see
 #: :meth:`_AspEncoder._asp_var`).
 _ASP_PLAIN_VARIABLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]*")
+
+# A variable in a line of the program: every other word this encoder writes starts in lower case.
+_ASP_VARIABLE = re.compile(r"\b[A-Z]\w*")
 
 
 class _EncodingError(ValueError):
@@ -458,6 +461,7 @@ class _AspEncoder:
             )
         self.problem = problem
         self._parameters = frozenset(parameters)
+        assert problem.signature is not None         # inferred by FiniteDomainProblem when not given
         self.sig: Signature = problem.signature
         self._lines: List[str] = []
         self._fresh_n = 0
@@ -656,17 +660,27 @@ class _AspEncoder:
                     "non-negative integer — the counting fragment only "
                     "supports integer bounds."
                 )
-            return str(value), []
+            return str(bound_at_size(value, self.problem.size)), []
         if isinstance(node, Cardinality):
-            inner_call = self._translate_formula(node.formula)
-            v = self._asp_var(node.variable.name)
-            c = self._fresh("Card")
-            agg = f"{c} = #count {{ {v} : dom({v}), {inner_call} }}"
-            return c, [agg]
+            count, aggregate = self._count_aggregate(node.variable, node.formula)
+            return count, [aggregate]
         raise _EncodingError(
             f"_AspEncoder: {type(node).__name__} is not a counting term "
             "(expected Cardinality or Number)."
         )
+
+    def _count_aggregate(self, variable: Variable, matrix: Node) -> Tuple[str, str]:
+        """``(C, "C = #count { … }")``: the number of elements that satisfy ``matrix`` as ``variable``.
+
+        The counted variable is written under a fresh ASP name, so that it is local to this
+        aggregate whatever else the rule around it mentions (see the module docstring).
+        """
+        sat_name, free_names = self._define(matrix)
+        own = self._fresh("Own")
+        call = self._format_atom(
+            sat_name, [own if name == variable.name else self._asp_var(name) for name in free_names])
+        count = self._fresh("Card")
+        return count, f"{count} = #count {{ {own} : dom({own}), {call} }}"
 
     # -- atom / formula translation ----------------------------------------
 
@@ -722,6 +736,10 @@ class _AspEncoder:
         a side effect. See the module docstring for the per-connective
         encoding and the shadowing argument.
         """
+        return self._call(*self._define(node))
+
+    def _define(self, node: Node) -> Tuple[str, List[str]]:
+        """Write the rules of ``node``'s ``satK`` atom; its name and the kit names of its arguments."""
         fv = self._fv_tuple(node)
         sat_name = self._fresh("sat")
         head = self._call(sat_name, fv)
@@ -759,12 +777,10 @@ class _AspEncoder:
         elif isinstance(node, Quantifier):
             self._emit_quantifier(node, head, fv, dom_lits)
         elif isinstance(node, Count):
-            inner_call = self._translate_formula(node.formula)
-            v = self._asp_var(node.variable.name)
-            c = self._fresh("Card")
+            count, aggregate = self._count_aggregate(node.variable, node.formula)
             op = {"ge": ">=", "le": "<=", "eq": "="}[node.op]
-            agg = f"{c} = #count {{ {v} : dom({v}), {inner_call} }}"
-            self._rule(head, dom_lits + [agg, f"{c} {op} {node.n.value}"])
+            bound = bound_at_size(int(node.n.value), self.problem.size)
+            self._rule(head, dom_lits + [aggregate, f"{count} {op} {bound}"])
         else:
             raise _EncodingError(
                 f"_AspEncoder: no ASP translation rule for node type "
@@ -773,7 +789,7 @@ class _AspEncoder:
                 "encoder, or this node type is a TERM used where a formula "
                 "was expected)."
             )
-        return head
+        return sat_name, fv
 
     def _assert_sentence(self, sentence: Node) -> None:
         """Emit the top-level integrity constraint asserting ``sentence`` holds.
@@ -844,6 +860,15 @@ class _AspEncoder:
             self._built = True
         return "\n".join(self._lines)
 
+    def grounding_size(self) -> int:
+        """An upper bound of the rule instances that grounding the program makes: size to the
+        power of the variables of a rule, summed over the rules (the variable of a count's value
+        is determined by the others)."""
+        self.render()
+        size = self.problem.size
+        return sum(size ** len({v for v in _ASP_VARIABLE.findall(line) if not v.startswith("Card")})
+                   for line in self._lines if not line.startswith("%"))
+
     @property
     def reconstruction_signature(self) -> Signature:
         """The problem's own Signature, extended with every comparison symbol
@@ -879,7 +904,7 @@ class _AspEncoder:
                          constants=self.sig.constants, sorts=self.sig.sorts)
 
     def decode_model(self, symbols) -> List[Tuple[str, Tuple[int, ...]]]:
-        """Turn clingo's shown :class:`clingo.Symbol` objects into the
+        """Turn clingo's shown atoms, ``(asp name, numbers)`` pairs, into the
         ``(kit_name, args)`` pairs
         :func:`~unicode_logic_kit.atp.finite_domain.structure_from_solution`
         expects. Only ``pred*``/``func*``/``const*`` names are ever shown
@@ -894,9 +919,8 @@ class _AspEncoder:
         reverse_func = {asp: name for name, asp in self._func_asp.items()}
         reverse_const = {asp: name for name, asp in self._const_asp.items()}
         atoms: List[Tuple[str, Tuple[int, ...]]] = []
-        for sym in symbols:
-            asp_name = sym.name
-            args = tuple(a.number for a in sym.arguments)
+        for asp_name, numbers in symbols:
+            args = tuple(numbers)
             if asp_name in reverse_pred:
                 atoms.append((reverse_pred[asp_name], args))
             elif asp_name in reverse_func:
@@ -955,42 +979,39 @@ def to_asp(problem: FiniteDomainProblem) -> str:
 # Solving
 # =============================================================================
 
-def _solve(program_text: str, remaining_seconds: Optional[float]):
+#: A program whose grounding makes at most this many rule instances is grounded in this process:
+#: that takes well under half a second (measured: about 3 microseconds an instance), less than
+#: starting a child process would.
+_INLINE_GROUNDING = 100_000
+
+
+def _solve(program_text: str, remaining_seconds: Optional[float], instances: int = 0):
     """Ground and solve ``program_text``, stopping at the first model.
 
-    Returns ``("sat", shown_symbols)``, ``("unsat", None)``, or
-    ``("timeout", None)``. ``remaining_seconds=None`` waits indefinitely
-    (``clingo.SolveHandle.wait(None)`` blocks until the solve genuinely
-    finishes — verified directly against clingo 5.8.1 rather than assumed).
-    A timeout cancels the async handle; ``handle.get()`` afterwards still
-    returns a genuine ``satisfiable``/``unsatisfiable`` result if the solve
-    happened to finish right around the cancellation (also verified
-    empirically), so only a truly interrupted search (``result.unknown``)
-    reports ``"timeout"``.
+    Returns ``("sat", shown_atoms)``, ``("unsat", None)``, or ``("timeout", None)``
+    (see :func:`~unicode_logic_kit.atp._clingo_child.ground_and_solve`).
+    ``remaining_seconds=None`` waits until the search ends. The limit covers the
+    GROUNDING as well: clingo grounds in one call that nothing can interrupt, so a
+    program whose grounding is large (``instances``, from
+    :meth:`_AspEncoder.grounding_size`) is grounded and solved in a child
+    interpreter that is killed at the limit.
+
+    Raises:
+        RuntimeError: the child process ended without an answer; the message quotes it.
     """
-    import clingo
-
-    ctl = clingo.Control(logger=lambda code, msg: None)
-    ctl.configuration.solve.models = 1
-    ctl.add("base", [], program_text)
-    ctl.ground([("base", [])])
-
-    captured: List[list] = []
-
-    def on_model(model) -> None:
-        captured.append(list(model.symbols(shown=True)))
-
-    with ctl.solve(on_model=on_model, async_=True) as handle:
-        finished = handle.wait(remaining_seconds)
-        if not finished:
-            handle.cancel()
-        result = handle.get()
-
-    if result.satisfiable:
-        return "sat", (captured[0] if captured else [])
-    if result.unsatisfiable:
-        return "unsat", None
-    return "timeout", None
+    if remaining_seconds is None or instances <= _INLINE_GROUNDING or not sys.executable:
+        return _clingo_child.ground_and_solve(program_text, remaining_seconds)
+    source = inspect.getsource(_clingo_child)
+    try:
+        done = run_tool([sys.executable, "-X", "utf8", "-c", source], input=program_text,
+                        timeout=remaining_seconds)
+    except subprocess.TimeoutExpired:
+        return "timeout", None
+    if done.returncode != 0:
+        raise RuntimeError(f"the grounding process ended with exit code {done.returncode}: "
+                           f"{done.stderr.strip()[-300:] or 'it printed nothing'}")
+    outcome, atoms = json.loads(done.stdout)
+    return outcome, atoms
 
 
 # =============================================================================
@@ -1031,7 +1052,7 @@ class ClingoBackend(ProverBackend):
                 variable spelled like a constant of the problem is ``UNKNOWN`` /
                 ``"unsupported"``.
             timeout: milliseconds for the WHOLE search (across every domain
-                size tried); ``0``/negative disables the limit, matching
+                size tried, grounding included); ``0``/negative disables the limit, matching
                 :meth:`~unicode_logic_kit.atp.cvc5_backend.Cvc5Backend.decide`'s
                 own convention for the same parameter.
             **options: ``max_size`` (default ``6``) — the largest domain
@@ -1092,7 +1113,10 @@ class ClingoBackend(ProverBackend):
         # docstring "Many-sorted input" section. A no-op for every
         # unsorted-only caller (the pre-existing test suite): returns
         # `sentences` untouched when nothing sorted is present.
-        sentences = lower_msfol(sentences)
+        try:
+            sentences = lower_msfol(sentences)
+        except NotImplementedError as exc:
+            return Verdict(UNKNOWN, self.name, reason="unsupported", detail=str(exc))
 
         problem_msg = fragment_check(sentences)
         if problem_msg is not None:
@@ -1128,7 +1152,7 @@ class ClingoBackend(ProverBackend):
                                wall_time=time.perf_counter() - start, detail=str(exc))
 
             try:
-                outcome, symbols = _solve(program_text, remaining)
+                outcome, symbols = _solve(program_text, remaining, encoder.grounding_size())
             except Exception as exc:   # noqa: BLE001 - clingo raises plain RuntimeError/etc.
                 return Verdict(ERROR, self.name, reason="infra",
                                wall_time=time.perf_counter() - start,

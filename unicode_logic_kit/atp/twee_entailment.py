@@ -26,9 +26,7 @@ uses for Vampire, just defaulted the other way since Twee's only known
 install on THIS kit's dev machines is the WSL one.
 
 Windows temp-file paths are translated to their WSL ``/mnt/...`` form via
-``wslpath`` (identical technique to :mod:`atp.vampire_entailment`'s
-``_to_wsl_path`` — re-implemented locally here rather than imported, so this
-module has no dependency on the Vampire module).
+``wslpath``, as for every tool that is reached through WSL.
 
 Every run passes ``--quiet`` (Twee's own flag: "Only print essential
 information"). This is not just cosmetic either — WITHOUT it, Twee's stdout
@@ -189,6 +187,7 @@ the proof data classes (:class:`TweeEquation`, :class:`TweeCitation`,
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -200,6 +199,7 @@ from ..fol.nodes import (
     Atom, And, Constant, Function, Measure, Node, Number, Quantifier, SortedConstant, Variable,
 )
 from ._ascii_names import reverse_map_text
+from ._process import run_tool, to_wsl_path as _to_wsl_path
 from ._tptp_problem import TptpNameMap, apply_reverse_tptp, generate_tptp_problem_with_mapping
 
 __all__ = [
@@ -372,32 +372,13 @@ def _twee_problem(premises: List[Node], conclusion: Node) -> Tuple[str, TptpName
 # Process plumbing (WSL by default — see module docstring)
 # ---------------------------------------------------------------------------
 
-def _to_wsl_path(windows_path: str) -> str:
-    """Translate a Windows path to its WSL ``/mnt/...`` form via ``wslpath``.
-
-    A local copy of :func:`atp.vampire_entailment._to_wsl_path`'s technique
-    (backslashes to forward slashes first, since the WSL interop layer
-    swallows literal backslashes in arguments) — reimplemented here rather
-    than imported so this module carries no dependency on the Vampire one.
-    """
-    result = subprocess.run(
-        ["wsl.exe", "wslpath", "-u", windows_path.replace("\\", "/")],
-        capture_output=True, text=True, timeout=20,
-    )
-    wsl_path = result.stdout.strip()
-    if not wsl_path:
-        raise RuntimeError(
-            f"wslpath could not translate {windows_path!r} (is WSL available?): "
-            f"{result.stderr.strip()}")
-    return wsl_path
-
-
 def _spawn_twee(input_str: str, timeout: int, use_wsl: bool,
                 twee_cmd: Optional[str]) -> Tuple[str, str, bool]:
     """Write the TPTP problem to a temp file, run Twee, return ``(stdout, stderr, timed_out)``.
 
     With ``use_wsl=True`` (the default), Twee is invoked as
-    ``wsl.exe -e bash -lc "<cmd> --quiet '<wsl-path>'"`` — the ``bash -lc``
+    ``wsl.exe -e bash -lc "<cmd> --quiet <wsl-path>"`` (the path quoted for
+    the shell where it needs it) — the ``bash -lc``
     wrapper is required so WSL's own shell (not the Windows/Git-Bash caller)
     expands a leading ``~`` in ``<cmd>`` (see module docstring). With
     ``use_wsl=False``, ``<cmd>`` is invoked as a bare subprocess with the
@@ -417,11 +398,11 @@ def _spawn_twee(input_str: str, timeout: int, use_wsl: bool,
     try:
         if use_wsl:
             wsl_path = _to_wsl_path(temp_filename)
-            full_command = f"{cmd} --quiet '{wsl_path}'"
+            full_command = f"{cmd} --quiet {shlex.quote(wsl_path)}"
             command = ["wsl.exe", "-e", "bash", "-lc", full_command]
         else:
             command = [cmd, "--quiet", temp_filename]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        result = run_tool(command, timeout=timeout)
         return result.stdout, result.stderr, False
     except subprocess.TimeoutExpired:
         return "", "", True
@@ -448,7 +429,7 @@ def twee_available(use_wsl: bool = True, twee_cmd: Optional[str] = None) -> bool
             command = ["wsl.exe", "-e", "bash", "-lc", f"{cmd} --version"]
         else:
             command = [cmd, "--version"]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        result = run_tool(command, timeout=20)
         combined = (result.stdout + result.stderr).lower()
         return result.returncode == 0 and "twee version" in combined
     except Exception:   # noqa: BLE001 - any failure means "not available"

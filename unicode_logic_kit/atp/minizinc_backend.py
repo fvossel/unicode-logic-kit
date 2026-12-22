@@ -182,6 +182,16 @@ comparison that sets a cardinality against a plain individual (the count
 against the element number of a constant has no coherent reading). The
 :class:`~unicode_logic_kit.atp.clingo_backend.ClingoBackend` draws the same line.
 
+For the same reason ``< > ≤ ≥`` between two INDIVIDUALS is not the order of the
+integers that stand for them, which would make ``∀x ∀y (x < y ∨ y < x ∨ x = y)``
+hold at every size. It is a relation like any other, declared as an array that the
+solver fills in
+(:func:`~unicode_logic_kit.atp.finite_domain.with_order_relations`); MiniZinc's own
+``<`` is written only between counts and their bounds. A bound larger than the domain
+is written as ``size + 1``, which no count reaches either
+(:func:`~unicode_logic_kit.atp.finite_domain.bound_at_size`), so that it stays within
+the solver's integers.
+
 Identifier scheme — role-prefixed, ASCII-only, injective
 ---------------------------------------------------------
 Every declared symbol is rendered under a role prefix — predicate ``p``,
@@ -292,9 +302,10 @@ from ..fol.nodes import (
 )
 from ..fol.signature import Signature
 from ..fol._free_parameters import parameterize
+from ._process import run_tool
 from .finite_domain import (
-    FiniteDomainProblem, fragment_check, free_variable_reason, lower_msfol,
-    structure_from_solution, verify_model,
+    FiniteDomainProblem, bound_at_size, fragment_check, free_variable_reason, lower_msfol,
+    structure_from_solution, verify_model, with_order_relations,
 )
 from .protocol import (
     BackendUnavailable, ERROR, ProverBackend, REFUTED, UNKNOWN, Verdict,
@@ -440,8 +451,9 @@ def _mzn_var_name(name: str) -> str:
 _BUILTIN_ARITH_FUNCS = frozenset({"+", "-", "*", "/"})
 
 # The six built-in comparison predicates: never declared in a Signature
-# (mirroring `_BUILTIN_PREDS` in fol.signature / eval.validate), always
-# rendered as a direct MiniZinc infix comparison instead of an array lookup.
+# (mirroring `_BUILTIN_PREDS` in fol.signature / eval.validate). Equality, and any
+# comparison of counts, is rendered as a direct MiniZinc infix comparison; an order
+# between individuals is an array lookup (see `with_order_relations`).
 _COMPARISON_OPS: Dict[str, str] = {
     "=": "=", "≠": "!=", "<": "<", ">": ">", "≤": "<=", "≥": ">=",
 }
@@ -493,6 +505,7 @@ class _Ctx:
     predicates: Dict[str, str]
     functions: Dict[str, str]
     constants: Dict[str, str]
+    size: int
 
 
 def _term(node: Node, ctx: _Ctx) -> str:
@@ -591,7 +604,8 @@ def _comparison_operands(atom: Atom, ctx: _Ctx) -> Tuple[str, str]:
             "individual-denoting term — both sides of a counting comparison must themselves be "
             "counting terms (a Cardinality or a Number)."
         )
-    left, right = (str(_number_int(a)) if isinstance(a, Number) else _term(a, ctx) for a in atom.args)
+    left, right = (str(bound_at_size(_number_int(a), ctx.size)) if isinstance(a, Number)
+                   else _term(a, ctx) for a in atom.args)
     return left, right
 
 
@@ -609,8 +623,9 @@ def _formula(node: Node, ctx: _Ctx) -> str:
                     f"to_minizinc: comparison predicate {node.predicate!r} "
                     f"used with arity {len(node.args)}, expected 2."
                 )
-            left, right = _comparison_operands(node, ctx)
-            return f"({left} {_COMPARISON_OPS[node.predicate]} {right})"
+            if node.predicate in ("=", "≠") or any(isinstance(a, (Cardinality, Number)) for a in node.args):
+                left, right = _comparison_operands(node, ctx)
+                return f"({left} {_COMPARISON_OPS[node.predicate]} {right})"
         mzn = ctx.predicates.get(node.predicate)
         if mzn is None:
             raise NotImplementedError(
@@ -648,7 +663,8 @@ def _formula(node: Node, ctx: _Ctx) -> str:
         var = _mzn_var_name(node.variable.name)
         body = _formula(node.formula, ctx)
         count_expr = f"sum({var} in DOM)(bool2int({body}))"
-        return f"({count_expr} {_COUNT_OP_TO_MZN[node.op]} {node.n.value})"
+        bound = bound_at_size(int(node.n.value), ctx.size)
+        return f"({count_expr} {_COUNT_OP_TO_MZN[node.op]} {bound})"
     raise NotImplementedError(
         f"to_minizinc: {type(node).__name__} has no formula-position "
         "rendering (fragment_check should have refused this before "
@@ -797,7 +813,7 @@ def to_minizinc(problem: FiniteDomainProblem) -> str:
     if reason is not None:
         raise NotImplementedError(f"to_minizinc: {reason}")
 
-    sig = problem.signature
+    sig = with_order_relations(problem.signature, problem.sentences)
 
     pred_names = _mzn_names_or_raise(sig.predicates, _mzn_pred_name, "predicate")
     func_names = _mzn_names_or_raise(sig.functions, _mzn_func_name, "function")
@@ -861,7 +877,7 @@ def to_minizinc(problem: FiniteDomainProblem) -> str:
         lines.append(f"constraint alldifferent([{', '.join(names)}]);")
         lines.append("")
 
-    ctx = _Ctx(predicates=pred_names, functions=func_names, constants=const_names)
+    ctx = _Ctx(predicates=pred_names, functions=func_names, constants=const_names, size=problem.size)
     for i, sentence in enumerate(problem.sentences, start=1):
         lines.append(f"constraint {_formula(sentence, ctx)}; % sentence {i}")
     lines.append("")
@@ -1133,7 +1149,7 @@ def _run_minizinc(
 
     ``--time-limit`` (milliseconds) is MiniZinc's OWN search budget, so a
     solver that hits it exits cleanly with ``=====UNKNOWN=====`` in its
-    stdout rather than being killed — the Python-side ``subprocess.run``
+    stdout rather than being killed — the Python-side process
     timeout is set ten seconds beyond that as a hard backstop against a
     solver that ignores its own budget (mirrors
     :mod:`atp.eprover_backend`'s ``_run_tptp_prover`` doing the identical
@@ -1141,12 +1157,9 @@ def _run_minizinc(
     """
     args = [binary, "--solver", solver, "--time-limit", str(time_limit_ms), model_path]
     try:
-        result = subprocess.run(
-            args, capture_output=True, text=True,
-            timeout=(time_limit_ms / 1000.0) + 10,
-            env=_environment_for(binary),
-        )
-        return result.stdout or "", result.stderr or "", False
+        result = run_tool(args, timeout=(time_limit_ms / 1000.0) + 10,
+                          env=_environment_for(binary))
+        return result.stdout, result.stderr, False
     except subprocess.TimeoutExpired:
         return "", "", True
 
@@ -1279,10 +1292,13 @@ class MinizincBackend(ProverBackend):
         # and this module's "Many-sorted input" section. A no-op for every
         # unsorted-only caller (the pre-existing test suite): returns
         # `sentences` untouched when nothing sorted is present.
-        sentences = lower_msfol(sentences)
+        try:
+            sentences = lower_msfol(sentences)
+        except NotImplementedError as exc:
+            return Verdict(UNKNOWN, self.name, reason="unsupported", detail=str(exc))
 
         try:
-            signature = Signature.from_formulas(sentences)
+            signature = with_order_relations(Signature.from_formulas(sentences), sentences)
         except (TypeError, ValueError) as exc:
             return Verdict(UNKNOWN, self.name, reason="unsupported",
                            detail=f"could not derive a signature: {exc}")

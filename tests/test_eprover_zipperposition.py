@@ -29,6 +29,7 @@ import pytest
 
 from unicode_logic_kit import MSFLParser
 from unicode_logic_kit.atp import eprover_backend as eb
+from unicode_logic_kit.atp import protocol
 from unicode_logic_kit.atp.eprover_backend import (
     EProverBackend,
     ZipperpositionBackend,
@@ -89,13 +90,13 @@ def test_problem_generation_matches_vampire_shape():
 def test_discovery_env_override_with_wsl_prefix(monkeypatch):
     """$UFK_EPROVER_CMD=wsl:/opt/eprover forces the WSL route verbatim; the
     cache is keyed so the override is visible immediately."""
-    monkeypatch.setattr(eb, "_DISCOVERY_CACHE", {})
+    monkeypatch.setattr(protocol, "_WSL_BINARY_CACHE", {})
     monkeypatch.setenv("UFK_EPROVER_CMD", "wsl:/opt/eprover")
     assert eb._discover("eprover", "UFK_EPROVER_CMD") == ("/opt/eprover", True)
 
 
 def test_discovery_miss_is_cached_and_unavailable(monkeypatch):
-    monkeypatch.setattr(eb, "_DISCOVERY_CACHE", {})
+    monkeypatch.setattr(protocol, "_WSL_BINARY_CACHE", {})
     monkeypatch.delenv("UFK_ZIPPERPOSITION_CMD", raising=False)
     monkeypatch.setattr(eb.shutil, "which", lambda name: None)
 
