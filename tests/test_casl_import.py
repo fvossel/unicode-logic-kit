@@ -676,9 +676,9 @@ def test_round_trip_sorted_quantifier_at_default_sort_collapses():
     """THIRD disclosed round-trip exception: ∀x:Thing P(x) (an explicit
     SortedQuantifier over the default sort) renders the very same CASL text
     as the plain ∀x P(x), so the reconstruction rule necessarily collapses
-    it to a plain Quantifier — semantically identical, structurally
-    distinct, and now documented in the module docstring alongside the Xor
-    and 0-ary-Constant cases."""
+    it to a plain Quantifier: Thing is the only sort of the spec, so it is
+    everything the spec talks about. Documented in the module docstring
+    alongside the Xor and 0-ary-Constant cases."""
     msfol = MSFLParser(many_sorted=True)
     f = msfol.parse("∀x:Thing P(x)")
     assert isinstance(f, SortedQuantifier) and f.sort == "Thing"

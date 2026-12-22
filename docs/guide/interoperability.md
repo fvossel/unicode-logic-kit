@@ -22,7 +22,7 @@ One rule governs all of them, and it is worth stating before the details:
 | Prover9 / LADR | {func}`~unicode_logic_kit.parse_prover9`, {func}`~unicode_logic_kit.load_prover9` | statement scanner, not a lenient grammar — a missing `end_of_list` is an error, not a silent degradation; a genuinely new `op(...)` operator declaration is applied to later formulas; a name that no quantifier binds is read by the file's own `set(prolog_style_variables)` (or Prover9's default); a double-quoted symbol is a name that is never a variable, and a free variable stays free — see below |
 | SMT-LIB 2 | {func}`~unicode_logic_kit.parse_smtlib`, {func}`~unicode_logic_kit.load_smtlib` | one `Node` per assertion (`parse_any` folds several into their conjunction); **writing** is new — see below |
 | Z3 expressions | {func}`~unicode_logic_kit.from_z3` | in memory, no text round trip; a free `Variable` that `to_z3` wrote (the symbol `x!v`) reads back as that `Variable` |
-| LaTeX | {func}`~unicode_logic_kit.parse_latex` | |
+| LaTeX | {func}`~unicode_logic_kit.parse_latex` | a command the reader does not know (`\frac`, `\hat`, `\mathbf`, …) is refused by name; `\text`, `\mathrm`, `\mathit` and their like are unwrapped |
 | CASL | {func}`~unicode_logic_kit.parse_casl_spec` | sorted; see below |
 | **Prolog / Datalog** | {func}`~unicode_logic_kit.parse_prolog_clause`, {func}`~unicode_logic_kit.parse_prolog_program`, {func}`~unicode_logic_kit.load_prolog` | **new**; see below |
 | **ACE (controlled English)** | {func}`~unicode_logic_kit.ace.ace_to_fol` | **new**; needs the external APE binary; see below |
@@ -754,6 +754,15 @@ of the position it is used in. That is stronger than the kit's own reading of a
 sort (see the TF0 section below), so a decision about the exported text can differ
 from the kit's; {class}`~unicode_logic_kit.atp.HetsBackend` refuses the problems on
 which it does (see HETS below).
+
+`parse_casl_spec` reads `forall x : Thing` as an unsorted `∀x` when every other sort
+of the spec is declared below `Thing`, so that nothing the spec speaks about lies
+outside it. With `sort Thing < Entity`, or a second sort beside `Thing`, the quantifier
+keeps its sort (`∀x:Thing`); `default_sort=` names another top sort.
+
+A name is written only if it is one CASL word: groups of letters, digits and primes
+joined by single underscores. `a__b` (`__` marks the place of an argument) and `Part_`
+are refused by name, like a keyword.
 
 CASL writes a bound variable, a constant and a predicate as one identifier, and
 inside its quantifier a name is the variable. So a bound variable that is spelled

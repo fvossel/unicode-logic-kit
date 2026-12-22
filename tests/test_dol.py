@@ -341,7 +341,7 @@ def test_to_dol_library_from_modal_is_a_single_spec_conjecture_only_library():
     line, and default_sort forwarded to to_casl_spec's own 'sorts' line."""
     f = Implies(Box(Atom("P", ())), Atom("P", ()))
     text = to_dol_library_from_modal(f, frame="T", spec_name="Q",
-                                     library_name="ModalLib", default_sort="World_")
+                                     library_name="ModalLib", default_sort="Everything")
     lines = text.split("\n")
     assert lines[0] == "library ModalLib"
     assert lines[1] == "logic CASL"
@@ -352,14 +352,14 @@ def test_to_dol_library_from_modal_is_a_single_spec_conjecture_only_library():
     formula_lines = [ln for ln in lines[4:-1] if ln.startswith("  . ")]
     assert len(formula_lines) == 1            # exactly one formula line...
     assert formula_lines[0].endswith("%implied")  # ...and it is the conjecture
-    assert "sorts World_" in body
+    assert "sorts Everything" in body
     # Independent check: what to_dol_library_from_modal built is exactly what
     # feeding the same sanitised Node to to_casl_spec directly would render —
     # i.e. the wrapper adds ONLY the library/logic preamble, nothing else.
     from unicode_logic_kit.hets.dol import sanitize_modal_identifiers
     from unicode_logic_kit.fol.qml import qml_validity_formula
     san = sanitize_modal_identifiers(qml_validity_formula(f, frame="T"))
-    direct = to_casl_spec([], conjectures=[san], spec_name="Q", default_sort="World_")
+    direct = to_casl_spec([], conjectures=[san], spec_name="Q", default_sort="Everything")
     assert text == "library ModalLib\nlogic CASL\n\n" + direct
 
 

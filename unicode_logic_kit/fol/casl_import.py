@@ -129,7 +129,8 @@ plain :class:`~unicode_logic_kit.fol.nodes.Constant` (never
     parse_casl_spec(to_casl_spec(fs, conjectures=cjs)).conjectures == tuple(cjs)
 
 holds by structural equality (the kit's node dataclasses are frozen with
-value equality) when no bound variable of ``fs`` or ``cjs`` is spelled like a
+value equality) when every quantifier is unsorted or every one is sorted (see the
+third exception below), and no bound variable of ``fs`` or ``cjs`` is spelled like a
 symbol of the spec (a constant, function, predicate or sort). Where one is,
 ``to_casl_spec`` writes that binder under a fresh name (CASL has one name
 space for a variable and an operation, see ``casl_export``), and the formulas
@@ -158,9 +159,20 @@ EQUALS ``default_sort`` renders the very same CASL text as a plain
 ``forall x : <default_sort> . <body>``), so the wire format has already
 thrown the node-type distinction away and this parser's reconstruction rule
 (``sort == default_sort`` → plain ``Quantifier``) necessarily collapses it.
-``∀x:Thing P(x)`` therefore round-trips to the semantically identical but
-structurally distinct ``∀x P(x)`` under the default ``default_sort="Thing"``
-— pinned by ``test_round_trip_sorted_quantifier_at_default_sort_collapses``.
+``∀x:Thing P(x)`` therefore round-trips to ``∀x P(x)`` under the default
+``default_sort="Thing"`` — pinned by
+``test_round_trip_sorted_quantifier_at_default_sort_collapses``.
+
+That reading is right exactly when the default sort is everything the spec talks
+about: when every other sort of the spec is declared below it (or there is none). A
+sort is a part of the kit's universe, so ``∀x:S`` may be written ``∀x`` only for an
+``S`` that is all of it. With ``sort Thing < Entity``, or with a second sort beside
+``Thing``, an element need not be a ``Thing``: ``forall x : Thing . P(x)`` then says
+nothing about it, and is read as the :class:`~unicode_logic_kit.fol.nodes.SortedQuantifier`
+``∀x:Thing P(x)``, like a quantifier over any other sort. (Name the top sort in
+``default_sort=`` to have the quantifiers over THAT one read as unsorted.) So formulas
+that mix an unsorted quantifier with a sort of their own come back with ``Thing``
+written out, which is what their CASL text says.
 
 Reserved words
 ---------------
@@ -193,6 +205,7 @@ from .nodes import (
     Atom, Not, And, Or, Implies, Iff,
     Quantifier, SortedQuantifier,
 )
+from .casl_export import CASL_WORD
 from .signature import Signature, PredicateDecl, FunctionDecl, ConstantDecl
 from ._truth_constants import is_truth_constant
 
@@ -304,7 +317,7 @@ _TOKEN_SPEC = [
     ("STAR", r"\*"),
     ("LT", r"<"),
     ("EQ", r"="),
-    ("IDENT", r"[A-Za-z][A-Za-z0-9_]*"),
+    ("IDENT", CASL_WORD),
 ]
 _MASTER_RE = re.compile("|".join(f"(?P<{name}>{pat})" for name, pat in _TOKEN_SPEC))
 
@@ -343,6 +356,13 @@ class _Lexer:
     def _scan_one(self) -> _Token:
         while self._pos < self._n:
             m = _MASTER_RE.match(self._text, self._pos)
+            if not m and self._text[self._pos] == "_":
+                raise CaslImportError(
+                    f"line {self._line}: '_' does not join two parts of a word here: a CASL "
+                    "word is groups of letters, digits and primes joined by single "
+                    "underscores, and '__' marks the place of an argument in a mixfix "
+                    "symbol, which is outside parse_casl_spec's supported grammar"
+                )
             if not m:
                 raise CaslImportError(
                     f"line {self._line}: unrecognized character "
@@ -756,11 +776,9 @@ class _Parser:
         body = self._parse_formula(new_env)
         result = body
         for name in reversed(names):
-            var = Variable(name)
-            if sort == self.default_sort:
-                result = Quantifier(qtype, var, result)
-            else:
-                result = SortedQuantifier(qtype, var, sort, result)
+            # Whether the default sort is the whole universe is known when every sort
+            # has been declared: see _default_sort_is_everything.
+            result = SortedQuantifier(qtype, Variable(name), sort, result)
         return result
 
     def _parse_atom_or_equality(self, env: frozenset) -> Node:
@@ -813,6 +831,31 @@ class _Parser:
 # =============================================================================
 # Public API
 # =============================================================================
+
+def _default_sort_is_everything(parser: "_Parser") -> bool:
+    """Whether every sort of the spec is the default sort or lies below it: only then is a
+    quantifier over the default sort one over everything."""
+    def lies_below(sort: str) -> bool:
+        seen, open_sorts = set(), [sort]
+        while open_sorts:
+            current = open_sorts.pop()
+            if current == parser.default_sort:
+                return True
+            if current not in seen:
+                seen.add(current)
+                open_sorts.extend(parser.subsorts.get(current, ()))
+        return False
+    return not parser.subsorts.get(parser.default_sort) and all(
+        lies_below(sort) for sort in parser.sorts)
+
+
+def _unsorted_at(formula: Node, sort: str) -> Node:
+    """``formula`` with every quantifier over ``sort`` written as an unsorted one."""
+    formula = formula.map_children(lambda child: _unsorted_at(child, sort))
+    if isinstance(formula, SortedQuantifier) and formula.sort == sort:
+        return Quantifier(formula.type, formula.variable, formula.formula)
+    return formula
+
 
 def _validate_usage(parser: "_Parser") -> None:
     """Post-parse conformance pass: every symbol the formulas USE must have
@@ -881,7 +924,8 @@ def parse_casl_spec(text: str, *, default_sort: str = "Thing") -> CaslSpec:
         default_sort: the sort a PLAIN (unsorted)
             :class:`~unicode_logic_kit.fol.nodes.Quantifier` is reconstructed
             for — a quantifier declared at exactly this sort in the text
-            becomes a plain ``Quantifier``; any other sort becomes a
+            becomes a plain ``Quantifier`` when every other sort of the spec is declared
+            below it; any other quantifier becomes a
             :class:`~unicode_logic_kit.fol.nodes.SortedQuantifier`. Must match
             whatever ``default_sort`` the text was originally exported with
             for the round-trip contract to hold.
@@ -921,9 +965,13 @@ def parse_casl_spec(text: str, *, default_sort: str = "Thing") -> CaslSpec:
         # is a CaslImportError, never a bare ValueError leaking a different
         # module's exception type.
         raise CaslImportError(str(e)) from e
+    axioms, conjectures = parser.axioms, parser.conjectures
+    if _default_sort_is_everything(parser):
+        axioms, conjectures = ([_unsorted_at(f, default_sort) for f in formulas]
+                               for formulas in (axioms, conjectures))
     return CaslSpec(
         name=name,
         signature=signature,
-        axioms=tuple(parser.axioms),
-        conjectures=tuple(parser.conjectures),
+        axioms=tuple(axioms),
+        conjectures=tuple(conjectures),
     )
