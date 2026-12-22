@@ -208,14 +208,15 @@ _MATHSF = re.compile(r"\\mathsf\{([^{}]*)\}")
 # inner group forbids nested braces, which never occur in to_latex subscripts.
 _SUBSCRIPT_BRACES = re.compile(r"_\{([^{}]*)\}")
 
-# The hybrid-logic satisfaction operator's ATNOM terminal is ``/@[a-z][a-zA-Z0-9]*/``
+# The hybrid-logic satisfaction operator's ATNOM terminal is ``@`` and a name
 # — glued directly to the nominal, no underscore — even though @ is rendered as
 # a regular agent_prefix operator (like K_a / B_a) and so emits ``@_{i}`` ->
 # (after the subscript-brace pass) ``@_i``. Unlike K_a/B_a/Say_a/Want_a, whose
 # underscore IS part of the grammar terminal, @'s underscore is a renderer
-# artefact only and must be dropped. Matches ONLY "@_", never touching the
-# agent operators' own underscore-bearing terminals.
-_AT_UNDERSCORE = re.compile(r"@_([a-zA-Z][a-zA-Z0-9]*)")
+# artefact only and must be dropped, in front of every name: which names there
+# are is the grammar's question alone (``@_{world\_1}``, ``@_{é}``). Matches ONLY
+# "@_", never touching the agent operators' own underscore-bearing terminals.
+_AT_UNDERSCORE = "@_"
 
 # The counting quantifier's LaTeX form ``\exists^{\geq 3}`` / ``\exists^{\leq
 # n}`` / ``\exists^{= n}`` (Count.to_latex / SortedCount.to_latex) must collapse
@@ -398,7 +399,7 @@ def latex_to_unicode(text: str) -> str:
 
     # 6. Generic subscript braces  X_{...} -> X_...  then @_i -> @i.
     s = _SUBSCRIPT_BRACES.sub(r"_\1", s)
-    s = _AT_UNDERSCORE.sub(r"@\1", s)
+    s = s.replace(_AT_UNDERSCORE, "@")
 
     # 7. Non-letter LaTeX spacing macros — deliberately BEFORE control
     #    sequences (see the docstring above: a literal backslash produced by

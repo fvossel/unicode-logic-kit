@@ -6,9 +6,12 @@ braces are dropped leave one: both change the formula without a word.
 
 import pytest
 
+from unicode_logic_kit import MSFLParser
 from unicode_logic_kit.fol.latex_input import LatexParsingError, latex_to_unicode, parse_latex
 from unicode_logic_kit.fol.naming import NamingError, ParsingError
-from unicode_logic_kit.fol.nodes import Atom, Constant, Implies, Quantifier, Variable
+from unicode_logic_kit.fol.nodes import (
+    At, Atom, Box, Constant, Implies, Nominal, Quantifier, Variable,
+)
 
 X = Variable("x")
 
@@ -67,3 +70,18 @@ def test_two_names_in_braces_do_not_become_one(text):
 ])
 def test_size_spacing_and_grouping_say_nothing(text):
     assert parse_latex(text) == Implies(Atom("P", [X]), Atom("Q", [X]))
+
+
+@pytest.mark.parametrize("name", ["i", "w1", "world", "world_1", "a_b_c", "é", "ß2", "日", "1a"])
+def test_a_nominal_reads_back_whatever_it_is_called(name):
+    """The writer sets the name of ``@`` as a subscript; the grammar has ``@`` and the name
+    side by side, for every name a nominal may have."""
+    p = Atom("P", [])
+    for node in (At(Nominal(name), p), At(Nominal(name), Box(At(Nominal("j"), p)))):
+        assert MSFLParser(modal=True).parse(node.to_unicode_str()) == node
+        assert parse_latex(node.to_latex(), modal=True) == node
+
+
+@pytest.mark.parametrize("text", [r"@_i P", r"@_{i} P", r"@_{\mathsf{i}} P", "@i P"])
+def test_the_subscript_of_at_may_have_braces_or_none(text):
+    assert parse_latex(text, modal=True) == At(Nominal("i"), Atom("P", []))

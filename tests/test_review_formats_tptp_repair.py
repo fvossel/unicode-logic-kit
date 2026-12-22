@@ -12,7 +12,9 @@ from unicode_logic_kit.fol.nodes import (
     And, Atom, Constant, Function, Not, Or, Quantifier, Variable,
 )
 from unicode_logic_kit.fol.tptp_input import parse_tptp, parse_tptp_formula
-from unicode_logic_kit.fol.tptp_repair import repair_tptp_formula, repair_tptp_problem
+from unicode_logic_kit.fol.tptp_repair import (
+    _render, _render_clause, repair_tptp_formula, repair_tptp_problem,
+)
 
 X, Y = Variable("x"), Variable("y")
 
@@ -191,3 +193,40 @@ def test_the_ast_of_a_repaired_name_is_the_one_of_the_quoted_text():
     assert result.formula == And(
         Atom("Part", [X, Function("f", [Y])]), Atom("Foo", [X]))
     assert repair_tptp_formula("p('α')").formula == Atom("P", [Constant("α")])
+
+
+# ---------------------------------------------------------------------------
+# The word of an arithmetic symbol
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, repaired", [
+    # The minus of one argument is $uminus, the one of two $difference.
+    ("p($uminus(X)) & q", "(p($uminus(X)) & q)"),
+    ("p($difference(X,$uminus(1))) & q", "(p($difference(X,$uminus(1))) & q)"),
+    ("$less($uminus(X),X) | q", "($less($uminus(X),X) | q)"),
+    ("$uminus(X) != Y", "($uminus(X) != Y)"),
+])
+def test_a_repair_keeps_the_word_and_its_number_of_arguments(text, repaired):
+    result = repair_tptp_formula(text)
+    assert result.ok and result.repaired_text == repaired
+    assert parse_tptp_formula(repaired) == result.formula == parse_tptp_formula(text)
+
+
+@pytest.mark.parametrize("node, word", [
+    (Atom("P", [Function("+", [X, X, X])]), r"\$sum"),
+    (Atom("P", [Function("*", [X])]), r"\$product"),
+    (Atom("<", [X]), r"\$less"),
+    (Atom("=", [X, X, X]), "="),
+    (Not(Atom("≥", [X, X, X])), r"\$greatereq"),
+])
+def test_the_writer_has_no_word_for_another_number_of_arguments(node, word):
+    """Quoted, the symbol would be an ordinary name of the text, which says something else."""
+    for write in (_render, _render_clause):
+        with pytest.raises(NotImplementedError, match=word):
+            write(node, {})
+
+
+@pytest.mark.parametrize("text", ["$less(X) & q", "p($sum(X,X,X))", "p($difference(X))"])
+def test_a_text_with_a_word_at_another_number_is_no_success(text):
+    result = repair_tptp_formula(text)
+    assert not result.ok and result.repaired_text == text and kinds(result) == ["syntax_error"]

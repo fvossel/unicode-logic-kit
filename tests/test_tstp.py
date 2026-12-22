@@ -327,7 +327,7 @@ class TestParseTstpDerivation:
     def test_unparseable_formula_keeps_raw_text_with_formula_none(self):
         """`$distinct` is a TPTP dollar-word this codebase's TPTP grammar does
         not implement (only $less/$greater/$lesseq/$greatereq are wired to
-        atoms in fol.tptp_input's _DOLLAR_PRED table) -- parse_tptp_formula
+        atoms in fol.tptp_input's _DOLLAR_PREDICATES table) -- parse_tptp_formula
         raises ParsingError on it, so formula must fall back to None while
         formula_text keeps the exact source."""
         text = "fof(f1,axiom,$distinct(a,b,c))."

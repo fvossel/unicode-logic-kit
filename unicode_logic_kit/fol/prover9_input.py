@@ -182,6 +182,7 @@ Public API: :func:`parse_prover9` (a single formula; a trailing ``.`` is accepte
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Callable, Dict
 
 from lark import Lark, Transformer, Tree
 
@@ -792,35 +793,35 @@ def _build_custom_grammar(custom_ops: tuple):
 
     atom_extra, term_extra, unit_extra = [], [], []
     extra_rules = []
-    handlers = {}
+    handlers: Dict[str, Callable[..., Node]] = {}
 
     for idx, op in enumerate(atom_ops):
         alias = f"custom_atom_{idx}"
         rule = f"atom_chain_{idx}"
         extra_rules.append(_infix_rule(rule, alias, op.symbol, op.type, "term"))
         atom_extra.append(f"\n     | {rule}")
-        handlers[alias] = (lambda items, _s=op.symbol: Atom(_s, [items[0], items[1]]))
+        handlers[alias] = (lambda items, _s=op.symbol: Atom(_s, (items[0], items[1])))
 
     for idx, op in enumerate(term_infix):
         alias = f"custom_term_{idx}"
         rule = f"term_chain_{idx}"
         extra_rules.append(_infix_rule(rule, alias, op.symbol, op.type, "unit_term"))
         term_extra.append(f"\n     | {rule}")
-        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, [items[0], items[1]]))
+        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, (items[0], items[1])))
 
     for idx, op in enumerate(term_prefix):
         alias = f"custom_prefix_{idx}"
         rule = f"unit_prefix_{idx}"
         extra_rules.append(f'{rule}: "{op.symbol}" unit_term -> {alias}')
         unit_extra.append(f"\n          | {rule}")
-        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, [items[0]]))
+        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, (items[0],)))
 
     for idx, op in enumerate(term_postfix):
         alias = f"custom_postfix_{idx}"
         rule = f"unit_postfix_{idx}"
         extra_rules.append(f'{rule}: unit_term "{op.symbol}" -> {alias}')
         unit_extra.append(f"\n          | {rule}")
-        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, [items[0]]))
+        handlers[alias] = (lambda items, _s=op.symbol: Function(_s, (items[0],)))
 
     rules_text = _FORMULA_RULES_TEMPLATE.format(
         atom_extra="".join(atom_extra),
@@ -1357,10 +1358,11 @@ def parse_prover9_problem(text: str) -> list:
                 _build_custom_grammar(active_ops)  # validates now; result is cached
             continue                                  # top-level flag/op directive: skip
         if kind == "unread command":
-            command = _P9_HEAD_RE.match(body).group(1)
+            command = _P9_HEAD_RE.match(body)
+            assert command is not None        # its name is what made it a command
             raise Prover9ParsingError(
                 f"SYNTAX_ERROR: the Prover9 command {body!r} is not supported by this reader: "
-                f"{_P9_OTHER_COMMANDS[command]}")
+                f"{_P9_OTHER_COMMANDS[command.group(1)]}")
         if kind == "header":
             list_m = _P9_FORMULAS_RE.match(body)
             if not list_m:

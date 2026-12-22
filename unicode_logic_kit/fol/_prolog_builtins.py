@@ -12,6 +12,8 @@ standard; ``call/N`` is one for every ``N`` from 1. A library predicate (``membe
 ``append/3``) is not in it: a program may define its own.
 """
 
+from typing import FrozenSet, Set, Tuple
+
 __all__ = ["is_prolog_builtin"]
 
 _BUILTINS_TEXT = """
@@ -118,8 +120,8 @@ _SYMBOLIC_BUILTINS_TEXT = r"""
 """
 
 
-def _table(*texts: str) -> frozenset:
-    found = set()
+def _table(*texts: str) -> FrozenSet[Tuple[str, int]]:
+    found: Set[Tuple[str, int]] = set()
     for text in texts:
         for entry in text.split():
             name, _, arities = entry.rpartition("/")
