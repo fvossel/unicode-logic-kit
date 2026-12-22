@@ -336,7 +336,8 @@ def test_tf0_and_tfa_refuse_a_measure_node_by_name():
 
 def all_node_classes() -> List[type]:
     """Every node class of the PACKAGE (a test module may define node classes of its own
-    that render, which is not what the tables below classify)."""
+    that render, which is not what the tables below classify). A private class is a mark
+    the parser sets on a constant and takes off again before it returns the formula."""
     gc.collect()
     seen, stack = set(), [Node]
     while stack:
@@ -344,7 +345,8 @@ def all_node_classes() -> List[type]:
             if sub not in seen:
                 seen.add(sub)
                 stack.append(sub)
-    return sorted((c for c in seen if c.__module__.startswith("unicode_logic_kit")),
+    return sorted((c for c in seen if c.__module__.startswith("unicode_logic_kit")
+                   and not c.__name__.startswith("_")),
                   key=lambda c: (c.__module__, c.__qualname__))
 
 
@@ -809,8 +811,9 @@ def test_distinct_names_stay_distinct_after_the_rewrite():
     formula = And(Atom("has-part", (A,)), And(Atom("has_part", (A,)), Atom("hasu002dpart", (A,))))
     text, name_map = generate_tptp_problem_with_mapping([formula])
     assert text == "fof(premise_1, axiom, (hasu002dpart2(a) & (has_part(a) & hasu002dpart(a)))).\n"
-    assert name_map.predicate == {"has-part": "Hasu002dpart2", "has_part": "has_part",
-                                  "hasu002dpart": "hasu002dpart"}
+    # The map holds the names the text reads back as, and a predicate reads back capitalised.
+    assert name_map.predicate == {"has-part": "Hasu002dpart2", "has_part": "Has_part",
+                                  "hasu002dpart": "Hasu002dpart"}
     constants = Atom("P", (Function("f", (Constant("has-part"), Constant("has_part"), Constant("hasu002dpart"))),))
     text, name_map = generate_tptp_problem_with_mapping([constants])
     assert "f(hasu002dpart2,has_part,hasu002dpart)" in text

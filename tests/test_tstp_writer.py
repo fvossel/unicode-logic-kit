@@ -650,28 +650,17 @@ def test_case_variant_names_used_directly_are_disambiguated_not_merged():
 
 
 def test_symbol_collision_via_seeded_name_map_is_refused_loudly():
-    # A case-variant collision that DOES remain genuinely unavoidable (and
-    # therefore must still be refused, not disambiguated): a caller-supplied
-    # name_map, reused from an unrelated problem export, already carries a
-    # case-UNSAFE identity entry -- a residual, pre-existing gap in
-    # atp._tptp_problem's own _Renamer.collect (confirmed still present by
-    # the assertion below; outside this item's file ownership to fix there,
-    # see _name_map_sentinel_nodes' own docstring) that this module cannot
-    # close at its source. generate_tptp_problem_with_mapping on a bare
-    # Constant("Foo") hands back mapping.term == {"Foo": "Foo"} -- "Foo" is
-    # TPTP-legal but upper-case-initial, which _term_base_case says a
-    # constant/function name never should be. A derivation that separately
-    # introduces the genuinely distinct constant "foo" (lower-case,
-    # case-correct, so IT takes to_tstp's own fast identity path
-    # unconditionally) folds to the exact same TPTP token as name_map's
-    # "Foo" (only the first character is folded) -- and the two are never
-    # even compared to each other unless the collision check also looks at
-    # name_map's own tokens, not just the derivation's (see
-    # _name_map_sentinel_nodes).
+    # A caller-supplied name_map, reused from an unrelated problem export, commits to a
+    # word: the constant "Foo" of that problem is written foo, which is what the map
+    # records (the text reads back as Constant("foo"), so that is the key its reversal
+    # needs). A derivation that separately introduces the distinct constant "foo" writes
+    # the same word, and the text of the two together would say one constant. The two are
+    # only seen side by side when the check looks at the whole map, not just at the
+    # symbols of the derivation.
     _, mapping = generate_tptp_problem_with_mapping(
         [Atom("P", [Constant("Foo")])], Atom("P", [Constant("Foo")])
     )
-    assert mapping.term == {"Foo": "Foo"}  # the pre-existing case-unsafe seed
+    assert mapping.term == {"Foo": "foo"}
 
     inputs = (frozenset({P(Constant("foo"))}), frozenset({Q(Constant("foo"))}))
     steps = (

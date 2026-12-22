@@ -286,7 +286,7 @@ def _parse_ape_xml(stdout: str) -> Tuple[str, str, Tuple[ApeMessage, ...]]:
             f"{stdout[:200]!r}") from exc
 
     def _index(raw: Optional[str]) -> Optional[int]:
-        return int(raw) if raw and raw.isdigit() else None
+        return int(raw) if raw and raw.isascii() and raw.isdigit() else None
 
     messages = tuple(
         ApeMessage(
@@ -345,16 +345,27 @@ def run_ape(text: str, *, ulex: Optional[str] = None, guess: bool = False,
 # the lifted object is printed juxtaposed — ``(table C)`` — instead of
 # applied — ``table(C)`` — while every other sentence shape prints ``man(A)``
 # correctly. The intent is unambiguous (there is no legal TPTP in which a
-# lower-word is followed by a bare variable inside parentheses, so this
-# pattern can ONLY match APE's malformation, never legal output), hence the
-# repair below rather than a refusal. The raw, unrepaired text stays
+# lower-word is followed by a bare variable inside parentheses), hence the
+# repair below rather than a refusal. A quoted name may hold those very
+# characters legally (``string('(table C)')``), so the pattern takes a quoted
+# name as one token and leaves it alone. The raw, unrepaired text stays
 # available on :class:`ApeResult`; :class:`CoverageRow` reports the repair.
-_JUXTAPOSED_ATOM = re.compile(r"\(([a-z][a-zA-Z0-9_]*) ([A-Z][A-Za-z0-9]*)\)")
+_JUXTAPOSED_ATOM = re.compile(
+    r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|"""
+    r"""\((?P<word>[a-z][a-zA-Z0-9_]*) (?P<var>[A-Z][A-Za-z0-9]*)\)""", re.DOTALL)
 
 
 def _repair_ape_tptp(tptp: str) -> Tuple[str, int]:
     """``(table C)`` → ``(table(C))``; returns (text, number of repairs)."""
-    return _JUXTAPOSED_ATOM.subn(r"(\1(\2))", tptp)
+    repairs = 0
+
+    def repair(match) -> str:
+        nonlocal repairs
+        if match["word"] is None:
+            return match.group()                       # a quoted name
+        repairs += 1
+        return f"({match['word']}({match['var']}))"
+    return _JUXTAPOSED_ATOM.sub(repair, tptp), repairs
 
 
 def _formulas_from(result: ApeResult) -> Tuple[List[Node], bool]:
@@ -544,8 +555,9 @@ def _has_reified_object(formulas: Sequence[Node]) -> bool:
     TPTP export keeps ``object/6`` verbatim exactly when it could not
     prettify a noun phrase into a unary predicate (any cardinality other
     than a simple singular), so this atom's presence IS the
-    under-translation marker :class:`CoverageRow` documents."""
+    under-translation marker :class:`CoverageRow` documents. The marker has
+    six arguments; ``Object(a)`` is the noun "object"."""
     from ..fol.nodes import Atom
 
-    return any(isinstance(sub, Atom) and sub.predicate == "Object"
+    return any(isinstance(sub, Atom) and sub.predicate == "Object" and len(sub.args) == 6
                for formula in formulas for sub in formula.walk())

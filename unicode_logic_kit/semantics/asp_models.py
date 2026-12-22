@@ -134,11 +134,12 @@ from ..fol.nodes import (
 )
 from ..fol._fol_nodes import numeral_key
 from ..fol._truth_constants import truth_value as _truth_value
-from .tarski import Structure, _FORALL, _EXISTS, _ORDER_COMPARISONS, _ORDER_OPS, _is_number
+from .tarski import Structure, _FORALL, _EXISTS
 from ..fol._free_parameters import parameterize
 from .modelfinder import _Signature
-from .nonmonotonic import _circ_profile, _strictly_below, _fixed_key
-from .._deadline import check_deadline, time_limited
+from .nonmonotonic import _circ_profile, _circumscribed_keys, _strictly_below, _fixed_key
+from .secondorder import check_higher_order_formula
+from .._deadline import check_deadline, current_deadline, time_limited
 
 __all__ = ["asp_minimal_models", "asp_find_model", "asp_holds_so"]
 
@@ -176,6 +177,35 @@ def _models(ctl, caller: str):
             if model is None:
                 return
             yield model
+
+
+class _Clock:
+    """The Python side of the ``@last`` calls in a program that runs under a time limit.
+
+    clingo grounds in one call into C, and a rule with ``n`` variables has ``size ** n``
+    instances, so the grounding of a short formula can outlast any limit. It evaluates an
+    ``@last(…)`` term by calling back into Python, and that is where the clock is read: at the
+    limit :class:`~unicode_logic_kit.SearchTimeout` raised here ends the grounding.
+    """
+
+    def __init__(self, size: int, caller: str):
+        import clingo
+        self._last = clingo.Number(size - 1)
+        self._caller = caller
+
+    def last(self, *_bound):
+        """The last individual of the domain, whatever the arguments: see :meth:`_AspEncoder._range`."""
+        check_deadline(self._caller)
+        return self._last
+
+
+def _grounded(program: str, models_wanted: int, size: int, caller: str):
+    """A clingo control with ``program`` grounded, within the time limit of the running search."""
+    import clingo
+    ctl = clingo.Control([str(models_wanted)], logger=_silent)
+    ctl.add("base", [], program)
+    ctl.ground([("base", [])], context=_Clock(size, caller))
+    return ctl
 
 
 def _silent(code, message):
@@ -245,6 +275,21 @@ class _AspEncoder:
         self.pred_asp: Dict[Tuple[str, int], str] = {}
         self.func_asp: Dict[Tuple[str, int], str] = {}
         self.const_asp: Dict[str, str] = {}
+        self.numerals: Dict[str, Any] = {}
+        self._limited = current_deadline() is not None
+
+    def _range(self, variables: List[str]) -> List[str]:
+        """The body literals that let ``variables`` range over the domain.
+
+        ``dom(V)`` for each. Under a time limit the last of three or more variables ranges
+        over ``0..@last(…)`` instead, the same individuals, computed by a call into Python
+        for the values of the variables before it (:class:`_Clock`): that is what lets the
+        limit end the grounding of the rule.
+        """
+        literals = [f"dom({v})" for v in variables]
+        if self._limited and len(variables) >= 3:
+            literals[-1] = f"{variables[-1]} = 0..@last({','.join(variables[:-2])})"
+        return literals
 
     def _fresh_var(self) -> str:
         self._var_ctr += 1
@@ -270,6 +315,7 @@ class _AspEncoder:
             self.func_asp[key] = f"f{i}"
         for i, name in enumerate(sorted(sig.constants)):
             self.const_asp[name] = f"k{i}"
+        self.numerals = dict(sig.numerals)
 
     def emit_base_facts(self) -> None:
         """Emit ``dom/1`` and the free choice for every declared symbol.
@@ -289,7 +335,7 @@ class _AspEncoder:
                 self.rules.append(f"{{{asp}}}.")
             else:
                 xs = [f"X{i}" for i in range(arity)]
-                conds = ", ".join(f"dom({x})" for x in xs)
+                conds = ", ".join(self._range(xs))
                 self.rules.append(f"{{{asp}({','.join(xs)}) : {conds}}}.")
         for (name, arity), asp in self.func_asp.items():
             v = "V"
@@ -298,7 +344,7 @@ class _AspEncoder:
             else:
                 xs = [f"X{i}" for i in range(arity)]
                 choice = f"1 {{ {asp}({','.join(xs + [v])}) : dom({v}) }} 1"
-                body = ", ".join(f"dom({x})" for x in xs)
+                body = ", ".join(self._range(xs))
                 self.rules.append(f"{choice} :- {body}.")
         for name, asp in self.const_asp.items():
             self.rules.append(f"1 {{ {asp}(V) : dom(V) }} 1.")
@@ -320,19 +366,13 @@ class _AspEncoder:
         individuals to the ``0..size-1`` integers ``declare_signature``'s
         numbering assumes elsewhere via ``index_of``.
 
-        One case is not "pin to the declared extension, or else empty": an
-        order comparison (``< > ≤ ≥``) that ``structure`` declares NO
-        extension for. :func:`~unicode_logic_kit.semantics.tarski._order_value`
-        does not read that as empty (always false) — its third, lowest-
-        priority reading is that the comparison still holds numerically
-        between two operands that themselves evaluate to numbers (see that
-        function's own docstring). Pinning such a predicate to the empty
-        relation here would silently disagree with the very evaluator
-        :func:`asp_holds_so` claims to match once the block's body compares
-        two numeric domain individuals with no declared ``<``/etc.
-        extension — see :meth:`_order_numeric_extension`, used below exactly
-        where ``emit_base_facts`` has no analogous case (a fully free choice
-        never needs this fallback).
+        What a predicate denotes in ``structure`` is
+        :meth:`~unicode_logic_kit.semantics.tarski.Structure.extension`, the
+        accessor every evaluator reads: the declared table; for a unary name
+        the structure knows only as a sort, that sort; for an order comparison
+        (``< > ≤ ≥``) without a table, the numeric order on the numbers of the
+        domain (every term pinned here is a member of the domain, so these
+        pairs are all it can be asked about); and otherwise the empty relation.
 
         Args:
             structure: the structure whose fixed part is pinned.
@@ -344,9 +384,10 @@ class _AspEncoder:
 
         Raises:
             ValueError: a constant has no interpretation in ``structure``
-                (and does not itself parse as a numeral, mirroring
-                :func:`~unicode_logic_kit.semantics.tarski.term_value`'s own
-                fallback), a function has no interpretation in ``structure``
+                (a numeral without one is its own value, as in
+                :func:`~unicode_logic_kit.semantics.tarski.term_value`; a
+                constant that is merely named like a number is none), a
+                function has no interpretation in ``structure``
                 or is not TOTAL over its domain (an argument tuple with no
                 value — this encoder's function encoding is the same
                 "total relation" reading :func:`emit_base_facts`
@@ -354,14 +395,8 @@ class _AspEncoder:
                 or a pinned value (from a predicate's declared extension, a
                 function's arguments/result, or a constant) is not itself a
                 member of ``structure.domain``. A declared PREDICATE with no
-                interpretation in ``structure`` never raises here — it
-                silently falls through to the empty relation (or, for an
-                order comparison, to :meth:`_order_numeric_extension`'s
-                numeric reading), the same "missing extension is the empty
-                relation, hence false" fallback
-                :func:`~unicode_logic_kit.semantics.tarski._atom_value` /
-                :func:`~unicode_logic_kit.semantics.tarski._order_value`
-                themselves document, not a gap.
+                interpretation in ``structure`` never raises here: it has the
+                extension the accessor above gives it.
         """
         self.rules.append(f"dom(0..{self.size - 1}).")
 
@@ -371,20 +406,13 @@ class _AspEncoder:
                     self.rules.append(f"{{{asp}}}.")
                 else:
                     xs = [f"X{i}" for i in range(arity)]
-                    conds = ", ".join(f"dom({x})" for x in xs)
+                    conds = ", ".join(self._range(xs))
                     self.rules.append(f"{{{asp}({','.join(xs)}) : {conds}}}.")
                 continue
-            if arity == 0:
-                if bool(structure.predicates.get((name, 0), False)):
-                    self.rules.append(f"{asp}.")
-                continue
-            extension = structure.predicates.get((name, arity))
-            if extension is None:
-                extension = (self._order_numeric_extension(name, structure)
-                            if arity == 2 and name in _ORDER_COMPARISONS else ())
-            for tup in extension:
+            for tup in structure.extension(name, arity):
                 idxs = [self._pin_value(v, index_of, "predicate", name) for v in tup]
-                self.rules.append(f"{asp}({','.join(str(i) for i in idxs)}).")
+                self.rules.append(f"{asp}({','.join(str(i) for i in idxs)})." if idxs
+                                  else f"{asp}.")
 
         for (name, arity), asp in self.func_asp.items():
             # Functions are never second-order-bound (SecondOrderQuantifier
@@ -419,52 +447,17 @@ class _AspEncoder:
             # Constants are never second-order-bound either.
             if name in structure.constants:
                 value = structure.constants[name]
+            elif name in self.numerals:
+                # A numeral the structure does not override is its own value, as in
+                # tarski.term_value.
+                value = self.numerals[name]
             else:
-                # No override -- mirror tarski.term_value's own Number
-                # fallback (a Number is scanned as a constant named by its
-                # value, read as the literal itself unless overridden;
-                # see modelfinder._Signature.scan / this module's own _term).
-                try:
-                    value = int(name)
-                except ValueError:
-                    raise ValueError(
-                        f"asp_holds_so: constant {name!r} has no "
-                        "interpretation in the given structure."
-                    )
+                raise ValueError(
+                    f"asp_holds_so: constant {name!r} has no "
+                    "interpretation in the given structure."
+                )
             idx = self._pin_value(value, index_of, "constant", name)
             self.rules.append(f"{asp}({idx}).")
-
-    def _order_numeric_extension(self, name: str, structure: Structure) -> Set[Tuple[Any, Any]]:
-        """The numeric-fallback extension of an order comparison ``structure``
-        declares no extension for — mirrors
-        :func:`~unicode_logic_kit.semantics.tarski._order_value`'s rule (3).
-
-        Computed directly over ``structure.domain`` rather than over every
-        term this encoder's callers might build: every term
-        :meth:`emit_fixed_facts` ever pins (a constant, a function result, a
-        quantified variable) is already required to be a member of
-        ``structure.domain`` (:meth:`_pin_value` raises otherwise), so the
-        domain's own individuals are exactly the ``(left, right)`` value
-        pairs :func:`~unicode_logic_kit.semantics.tarski._order_value` would
-        ever see for this predicate once no declared extension applies. A
-        pair where either individual is not a number (:func:`~unicode_logic_kit.semantics.tarski._is_number`,
-        which excludes ``bool``) is simply absent from the result — the same
-        "anything else is false" fallback ``_order_value`` itself uses, not
-        an error: a non-numeric domain is a legitimate case, not a gap.
-
-        Returns:
-            The set of ``(x, y)`` pairs of RAW domain individuals (not yet
-            translated to ``dom/1`` indices — the caller does that via
-            :meth:`_pin_value`, same as for a declared extension) for which
-            ``name``'s numeric reading holds.
-        """
-        op = _ORDER_OPS[name]
-        return {
-            (x, y)
-            for x in structure.domain
-            for y in structure.domain
-            if _is_number(x) and _is_number(y) and op(x, y)
-        }
 
     def _pin_value(self, value: Any, index_of: Dict[Any, int], kind: str, name: str) -> int:
         """Translate one structure individual to its ``dom/1`` index, or raise."""
@@ -556,7 +549,7 @@ class _AspEncoder:
         head_args = [var_of[n] for n in free_names]
         head = self._fresh_head()
         head_ref = head if not head_args else f"{head}({','.join(head_args)})"
-        dom_lits = [f"dom({v})" for v in head_args]
+        dom_lits = self._range(head_args)
 
         if isinstance(node, Atom):
             self._encode_atom(node, var_of, head_ref, dom_lits)
@@ -825,14 +818,9 @@ def asp_find_model(premises: Iterable[Node], size: int = 3) -> Optional[Structur
         NotImplementedError: a free variable has the spelling of a constant of
             the premises.
     """
-    import clingo
-
     sentences = _closed_sentences(premises)
     program, enc, sig = _build_program(sentences, size)
-
-    ctl = clingo.Control(["1"], logger=_silent)
-    ctl.add("base", [], program)
-    ctl.ground([("base", [])])
+    ctl = _grounded(program, 1, size, "asp_find_model")
 
     for model in _models(ctl, "asp_find_model"):
         constants, functions, predicates = _decode_model(model, enc, sig, size)
@@ -896,17 +884,13 @@ def asp_minimal_models(premises: Iterable[Node], circumscribed: Optional[Set[str
         NotImplementedError: a free variable has the spelling of a constant of
             the premises.
     """
-    import clingo
-
     sentences = _closed_sentences(premises)
     program, enc, sig = _build_program(sentences, size)
 
     pred_sig = sorted(sig.predicates)
-    circ = set(circumscribed) if circumscribed is not None else {n for n, _ in pred_sig}
+    circ = _circumscribed_keys(circumscribed, pred_sig)
 
-    ctl = clingo.Control(["0"], logger=_silent)
-    ctl.add("base", [], program)
-    ctl.ground([("base", [])])
+    ctl = _grounded(program, 0, size, "asp_minimal_models")
 
     found = []
     for model in _models(ctl, "asp_minimal_models"):
@@ -1157,13 +1141,18 @@ def asp_holds_so(sentence: Node, structure: Structure) -> bool:
             total over it — a declared PREDICATE with no interpretation
             never raises (see :meth:`_AspEncoder.emit_fixed_facts`'s own
             ``Raises``).
+        NotImplementedError: ``sentence`` is one that
+            :func:`~unicode_logic_kit.semantics.secondorder.holds` refuses as a
+            whole (a numeral next to a constant of the same spelling, a second-order
+            quantifier over the name of a sort).
         ImportError: ``clingo`` (the optional ``asp`` extra) is not
             installed — never a silent fallback to the brute-force evaluator.
     """
-    import clingo
+    import clingo  # noqa: F401 — the missing extra is reported whatever the sentence
     from .tarski import satisfies
     from ..atp.sequent import _all_pred_names, _fresh_pred_name
 
+    check_higher_order_formula(sentence, "asp_holds_so")
     block_type, chain = _so_quantifier_chain(sentence)
 
     if not chain:
@@ -1202,9 +1191,7 @@ def asp_holds_so(sentence: Node, structure: Structure) -> bool:
     enc.rules.append(f":- not {head_ref}.")
     program = "\n".join(enc.rules)
 
-    ctl = clingo.Control(["1"], logger=_silent)
-    ctl.add("base", [], program)
-    ctl.ground([("base", [])])
+    ctl = _grounded(program, 1, size, "asp_holds_so")
 
     found = False
     for _model in _models(ctl, "asp_holds_so"):

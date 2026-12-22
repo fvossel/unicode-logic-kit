@@ -33,7 +33,8 @@ role-hierarchy/transitivity RBox axioms below):
 
 Rejected (real Manchester/OWL 2 syntax, but outside ALCHQ — see "Rejected
 constructs" below): ``Self`` restrictions, inverse
-roles (``inverse r``), nominal ("one-of") concepts (``{a, b}``), and the facets
+roles (``inverse r``), nominal ("one-of") concepts (``{a, b}``), an anonymous
+individual (``_:x``, in any position), and the facets
 of a datatype restriction that have no first-order image
 (``xsd:pattern``, the length facets, an ordering facet on a non-numeric base).
 Each is rejected with a
@@ -62,7 +63,9 @@ object restriction with a class that happens to be called ``xsd:integer``:
   ``"1.5"^^xsd:float`` are; it is never read as an individual called ``1.5f``.
   What is not a literal form stays an individual name: ``1e5`` (no ``f``),
   ``1.5d``, ``1.5fx``;
-* the data ranges: a datatype name, ``DR and DR``, ``DR or DR``, ``not DR``,
+* the data ranges: a datatype name, or one of the four the grammar abbreviates
+  (``integer``, ``decimal``, ``float`` and ``string``, the ``xsd:`` datatypes of
+  those names, in every position that takes a datatype), ``DR and DR``, ``DR or DR``, ``not DR``,
   ``{lit, lit}`` and the facet bracket ``xsd:decimal[>= 10000, <= 30000]``
   (``>=``/``<=``/``>``/``<`` for the four ordering facets, with a bare numeral
   typed as the base datatype). Read on its own by
@@ -72,7 +75,8 @@ Manchester Syntax has no declaration table, so a restriction's property is not
 known to be a data property. The parser needs ONE signal, and the FILLER gives
 it, because OWL 2 forbids a name being both a class and a datatype: a filler is
 a data range when it names a built-in datatype of the OWL 2 datatype map
-(``xsd:integer``, ``rdfs:Literal``, …, either spelling), when it is followed by
+(``xsd:integer``, ``rdfs:Literal``, …, either spelling, or a datatype keyword such
+as ``integer``), when it is followed by
 a facet bracket, when it is a brace-enclosed list of literals, or when its name
 is one of the ``datatypes=`` the caller passes. A datatype DEFINED by the
 ontology (``OboRoIdrange1``) has no marker a context-free parse could see:
@@ -116,7 +120,7 @@ binding *more tightly*::
 
     description  ::= conjunction ('or' conjunction)*        -- loosest
     conjunction  ::= primary ('and' primary)*
-    primary      ::= 'not' primary | restriction | atomic
+    primary      ::= ['not'] (restriction | atomic)
     restriction  ::= NAME 'some' primary | NAME 'only' primary | ...
     atomic       ::= NAME | '(' description ')'              -- tightest
 
@@ -129,10 +133,15 @@ as keywords instead of glyphs. Two consequences worth spelling out because
 they are easy to get backwards:
 
 - ``not`` binds *weaker* than ``some``/``only``: ``not r some A`` parses as
-  ``not (r some A)`` (¬∃r.A) — ``primary``'s ``'not' primary`` production
-  recurses into a ``primary`` that can itself *be* the whole restriction, so
+  ``not (r some A)`` (¬∃r.A) — what follows ``primary``'s ``not`` is the whole
+  restriction, so
   ``not`` scopes over it, not over the role name alone (a bare role has no
   negation in ALC in the first place).
+- the grammar has ONE ``not`` in front of a restriction or an atom, so a double
+  negation is written ``not (not A)``. The reader also takes ``not not A``; the
+  writer never prints it, because another tool need not read it. The same holds
+  for data ranges, and for a decimal without a digit before the point: ``.5`` is
+  read, and written ``".5"^^xsd:decimal``.
 - ``and`` binds tighter than ``or``: ``A and r some B or C`` parses as
   ``(A and (r some B)) or C`` — first ``and`` groups ``A`` with the
   restriction ``r some B`` (restrictions bind tighter than ``and``), then
@@ -140,13 +149,16 @@ they are easy to get backwards:
 - ``and``/``or`` chains are flat in the grammar (``primary ('and' primary)*``)
   but the AST is binary, so a chain of three or more folds **left**:
   ``A and B and C`` is ``(A and B) and C``, matching
-  :mod:`unicode_logic_kit.dl.parser`'s glyph parser exactly. So :func:`to_manchester`
+  :mod:`unicode_logic_kit.dl.parser`'s glyph parser exactly. (A chain of more than
+  32 operands folds balanced, in all three readers, so that a long flat text is
+  not a tree as deep as it is long.) So :func:`to_manchester`
   writes a nested operand of the SAME connective without parentheses on the
   left only: ``And(A, And(B, C))`` is ``A and (B and C)``, never ``A and B and
   C``, which reads back as the other tree.
 
 ``and``/``or``/``not``/``some``/``only``/``min``/``max``/``exactly``/
-``value``/``inverse`` are case-sensitively lowercase keywords; ``Self`` is
+``value``/``inverse`` and the four datatypes ``integer``/``decimal``/``float``/
+``string`` are case-sensitively lowercase keywords; ``Self`` is
 capitalised; ``SubClassOf``/``EquivalentTo`` (used only by
 :func:`parse_manchester_axiom`) are capitalised, with or without a trailing
 colon (``SubClassOf`` and ``SubClassOf:`` are accepted identically — the W3C
@@ -169,6 +181,13 @@ spelling (``owl:Thing`` or the full IRI, bracketed or not; nothing else under th
 opaque :class:`~unicode_logic_kit.dl.concepts.Atomic` names, so
 ``owl:Thing and C`` reasons exactly like ``⊤ ⊓ C`` under
 :func:`unicode_logic_kit.dl.tableau.concept_satisfiable` and friends.
+
+Comments
+--------
+``#`` opens a comment that runs to the end of the line, wherever white space may
+stand (Manchester Syntax §2, OWL 2 Structural Specification §2.1); it is skipped.
+Inside ``<...>`` and inside a quoted string a ``#`` is an ordinary character, and
+it ends a bare word, so a name that holds one has a spelling only as a full IRI.
 
 Full IRIs are one name
 ----------------------
@@ -201,10 +220,12 @@ parser) whether the spelling reads back as exactly that name, and raises
 bracketed form is the only escape the syntax has, and it needs a scheme and no
 whitespace, so these have none:
 
-* a keyword (``and``, ``some``, ``Domain``, ``SubClassOf:``, ...): ``<and>`` has
-  no scheme and reads as the name ``<and>``;
+* a keyword (``and``, ``some``, ``integer``, ``Domain``, ``SubClassOf:``, ...):
+  ``<and>`` has no scheme and reads as the name ``<and>``;
+* a name spelled like a node ID (``_:x``), which stands for an anonymous
+  individual;
 * a name with whitespace, and the empty name (``A and B`` is a conjunction);
-* a name with a structural character ``( ) { } [ ] ,`` and no scheme;
+* a name with a structural character ``( ) { } [ ] ,`` or a ``#``, and no scheme;
 * a name that already holds the brackets of a full IRI (``<http://x.org/a>``):
   the reader stores an IRI without them, so the text reads back as another name;
 * ``owl:Thing`` and ``owl:Nothing`` as a CLASS, bracketed or not, in either
@@ -313,12 +334,12 @@ above.
 
 import functools
 import re
-from typing import FrozenSet, Iterable, List, Optional, Tuple
+from typing import Callable, FrozenSet, Iterable, List, Optional, Tuple
 
 from .concepts import (
     Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
     InverseRole, Nominal, HasValue, DataExists, DataForAll, DataHasValue,
-    DataAtLeast, DataAtMost,
+    DataAtLeast, DataAtMost, builtin_class,
 )
 from .datatypes import (
     BUILTIN_DATATYPES, DataRange, Datatype, DatatypeRestriction, DataOneOf,
@@ -326,9 +347,15 @@ from .datatypes import (
     UnsupportedDatatypeError, canonical_datatype_name, render_literal_fs,
     EXACT_NUMBER_DATATYPES as _EXACT_BASES,
 )
+from ._folding import flat_operands, fold_chain
+from ._lexical import (
+    COMMENT_START, end_of_comment, end_of_word, is_node_id, natural_number,
+)
+from .owl_functional import to_owl_functional, to_owl_functional_class_expression
 from .tableau import (
-    RESERVED_TOP_ROLES, RoleExpressionError, _reject_concept_role,
-    _reject_concept_roles_deep, reserved_role,
+    ABox, TBox, RESERVED_TOP_ROLES, RoleExpressionError, _reject_concept_role,
+    _COMPARISON_ROLE_NAMES, _comparison_name_message, _reject_concept_roles_deep,
+    reserved_role,
 )
 
 __all__ = [
@@ -359,6 +386,15 @@ _KEYWORDS = {
     "Self": "SELF", "inverse": "INVERSE",
 }
 
+#: The four keywords of the grammar that ARE datatypes, ``Datatype ::= datatypeIRI |
+#: 'integer' | 'decimal' | 'float' | 'string'``, with the datatype each one names. They
+#: get a token type of their own, so that a position that wants a datatype reads the
+#: datatype and every other position refuses the word like any other keyword.
+_DATATYPE_KEYWORDS = {
+    "integer": "xsd:integer", "decimal": "xsd:decimal", "float": "xsd:float",
+    "string": "xsd:string",
+}
+
 # Axiom-frame keywords, accepted with or without a trailing colon (see module docstring).
 _AXIOM_KEYWORDS = {"SubClassOf": "SUBCLASSOF", "EquivalentTo": "EQUIVALENTTO"}
 
@@ -383,6 +419,10 @@ _STRUCT_TOKENS = {
     ",": "COMMA",
 }
 
+#: The characters no bare name can hold: the structural ones, and the ``#`` that opens
+#: a comment. A name that holds one has to be written as a full IRI.
+_WORD_ENDS = frozenset(_STRUCT_TOKENS) | {COMMENT_START}
+
 # A Token is (type: str, value: str, pos: int).
 _Token = Tuple[str, str, int]
 
@@ -404,9 +444,14 @@ def _unbracket(name: str) -> str:
 
 
 def _classify_word(word: str) -> str:
-    """Classify a maximal non-structural, non-whitespace run as a keyword or NAME."""
+    """Classify a maximal non-structural, non-whitespace run as a keyword, a node ID
+    or a NAME."""
     if word in _KEYWORDS:
         return _KEYWORDS[word]
+    if word in _DATATYPE_KEYWORDS:
+        return "DATATYPE"
+    if is_node_id(word):
+        return "NODEID"
     bare = word[:-1] if word.endswith(":") else word
     if bare in _AXIOM_KEYWORDS:
         return _AXIOM_KEYWORDS[bare]
@@ -417,7 +462,8 @@ def _classify_word(word: str) -> str:
 
 def _tokenize(text: str) -> List[_Token]:
     """Split ``text`` into structural/keyword/NAME tokens plus a trailing EOF
-    sentinel (whose ``pos`` is ``len(text)``, for error messages).
+    sentinel (whose ``pos`` is ``len(text)``, for error messages). White space and
+    comments separate tokens and are dropped.
     """
     tokens: List[_Token] = []
     i, n = 0, len(text)
@@ -425,6 +471,9 @@ def _tokenize(text: str) -> List[_Token]:
         ch = text[i]
         if ch.isspace():
             i += 1
+            continue
+        if ch == COMMENT_START:
+            i = end_of_comment(text, i)
             continue
         if ch in _STRUCT_TOKENS:
             tokens.append((_STRUCT_TOKENS[ch], ch, i))
@@ -435,7 +484,7 @@ def _tokenize(text: str) -> List[_Token]:
             # ... and it must END there: `<http://x.org/a>b` is one odd word, as
             # it always was, not an IRI followed by a name.
             if iri is not None and (iri.end() == n or text[iri.end()].isspace()
-                                    or text[iri.end()] in _STRUCT_TOKENS):
+                                    or text[iri.end()] in _WORD_ENDS):
                 tokens.append(("NAME", iri.group(0)[1:-1], i))   # stored WITHOUT brackets
                 i = iri.end()
                 continue
@@ -455,13 +504,11 @@ def _tokenize(text: str) -> List[_Token]:
             iri = _FULL_IRI.match(text, i + 2) if text.startswith("^^", i) else None
             if iri is not None:
                 i = iri.end()           # "..."^^<IRI>: the datatype IRI is one name
-            while i < n and not text[i].isspace() and text[i] not in _STRUCT_TOKENS:
-                i += 1
+            i = end_of_word(text, i, _STRUCT_TOKENS)
             tokens.append(("LITERAL", text[start:i], start))
             continue
         start = i
-        while i < n and not text[i].isspace() and text[i] not in _STRUCT_TOKENS:
-            i += 1
+        i = end_of_word(text, start, _STRUCT_TOKENS)
         word = text[start:i]
         tokens.append((_classify_word(word), word, start))
     tokens.append(("EOF", "", n))
@@ -482,7 +529,8 @@ class _Parser:
         self._text = text
         self._i = 0
         self._datatypes: FrozenSet[str] = frozenset(
-            canonical_datatype_name(_unbracket(name)) for name in datatypes)
+            canonical_datatype_name(_unbracket(_DATATYPE_KEYWORDS.get(name, name)))
+            for name in datatypes)
 
     def _peek(self) -> _Token:
         return self._tokens[self._i]
@@ -498,6 +546,7 @@ class _Parser:
     def _expect(self, ttype: str, what: str) -> _Token:
         tok = self._peek()
         if tok[0] != ttype:
+            self._reject_node_id(tok)
             found = "end of input" if tok[0] == "EOF" else f"{tok[1]!r}"
             raise self._error(
                 f"parse_manchester: expected {what} but found {found} "
@@ -515,6 +564,14 @@ class _Parser:
         raise self._error(
             f"parse_manchester: {what} — not supported outside ALC "
             f"(found {tok[1]!r} at position {tok[2]})")
+
+    def _reject_node_id(self, tok: _Token) -> None:
+        """Refuse ``_:x`` by name wherever it stands: it is the label of an anonymous
+        individual ("some individual"), which this fragment has no reading for, and
+        never the name of an individual, a class or a property. The Functional-Style
+        reader refuses the same token with the same words."""
+        if tok[0] == "NODEID":
+            self._reject("anonymous individuals ('_:nodeID')", tok)
 
     def _checked(self, concept: Concept, pos: int) -> Concept:
         """``concept``, unless its role is an OWL 2 built-in property name (or
@@ -534,21 +591,22 @@ class _Parser:
     # -- grammar levels, loosest first (mirrors the W3C production order) -- #
 
     def _description(self) -> Concept:
-        left = self._conjunction()
+        parts = [self._conjunction()]
         while self._peek()[0] == "OR":
             self._advance()
-            left = Or(left, self._conjunction())
-        return left
+            parts.append(self._conjunction())
+        return fold_chain(Or, parts)
 
     def _conjunction(self) -> Concept:
-        left = self._primary()
+        parts = [self._primary()]
         while self._peek()[0] == "AND":
             self._advance()
-            left = And(left, self._primary())
-        return left
+            parts.append(self._primary())
+        return fold_chain(And, parts)
 
     def _primary(self) -> Concept:
         ttype, value, pos = self._peek()
+        self._reject_node_id(self._peek())
         if ttype == "NOT":
             self._advance()
             return Not(self._primary())
@@ -598,26 +656,30 @@ class _Parser:
                     value, self._expect("NAME", "an individual name or a literal")[1]), pos)
             if nxt[0] == "SELF":
                 self._reject("Self restrictions ('Self')", nxt)
-            canonical = canonical_datatype_name(value)
-            if canonical == "owl:Thing":
-                return Top()
-            if canonical == "owl:Nothing":
-                return Bottom()
+            builtin = builtin_class(value)
+            if builtin is not None:
+                return builtin
             if self._is_datatype(value):
-                raise self._error(
-                    f"parse_manchester: {value!r} (at position {pos}) is a "
-                    f"DATATYPE, not a class — OWL 2 does not let one name be "
-                    f"both. Use it as the filler of a data restriction "
-                    f"('d some {value}') or read it with parse_manchester_data_range")
+                raise self._datatype_as_class(value, pos)
             return Atomic(value)
+        if ttype == "DATATYPE":
+            raise self._datatype_as_class(value, pos)
         found = "end of input" if ttype == "EOF" else f"{value!r}"
         raise self._error(
             f"parse_manchester: unexpected {found} at position {pos}; "
             "expected a class name, 'not', 'owl:Thing', 'owl:Nothing', or '('")
 
+    def _datatype_as_class(self, name: str, pos: int) -> ManchesterSyntaxError:
+        """The refusal of a datatype where a class is wanted."""
+        return self._error(
+            f"parse_manchester: {name!r} (at position {pos}) is a "
+            f"DATATYPE, not a class — OWL 2 does not let one name be "
+            f"both. Use it as the filler of a data restriction "
+            f"('d some {name}') or read it with parse_manchester_data_range")
+
     # -- qualified number restrictions ('min'/'max'/'exactly') ---------- #
 
-    _PRIMARY_START = {"NOT", "INVERSE", "LBRACE", "LPAREN", "NAME"}
+    _PRIMARY_START = {"NOT", "INVERSE", "LBRACE", "LPAREN", "NAME", "DATATYPE", "NODEID"}
 
     def _number_restriction(self, kind: str, role: str) -> Concept:
         """Parse the ``n primary?`` tail of ``role (min|max|exactly) n primary?``,
@@ -642,9 +704,10 @@ class _Parser:
 
     def _expect_nonneg_int(self) -> int:
         tok = self._peek()
-        if tok[0] == "NAME" and tok[1].isdigit():
+        n = natural_number(tok[1]) if tok[0] == "NAME" else None
+        if n is not None:
             self._advance()
-            return int(tok[1])
+            return n
         found = "end of input" if tok[0] == "EOF" else f"{tok[1]!r}"
         raise self._error(
             f"parse_manchester: expected a non-negative integer but found {found} "
@@ -668,8 +731,8 @@ class _Parser:
         """Does the filler that starts at the cursor read as a DATA range?
 
         Looks only at the filler's HEAD, skipping any ``not`` and ``(`` in front
-        of it: a name that is a datatype or is followed by a facet bracket, or a
-        brace-enclosed list that starts with a literal. This is the one signal a
+        of it: a datatype keyword, a name that is a datatype or is followed by a facet
+        bracket, or a brace-enclosed list that starts with a literal. This is the one signal a
         context-free Manchester parse has (see the module docstring's "Data
         restrictions"); it never consumes anything.
         """
@@ -677,6 +740,8 @@ class _Parser:
         while tokens[i][0] in ("NOT", "LPAREN"):
             i += 1
         ttype, value, _pos = tokens[i]
+        if ttype == "DATATYPE":
+            return True
         if ttype == "NAME":
             return tokens[i + 1][0] == "LBRACKET" or self._is_datatype(value)
         if ttype == "LBRACE":
@@ -726,6 +791,7 @@ class _Parser:
         restriction ``dt[facet lit, …]``, a literal set ``{lit, …}`` or a
         parenthesised data range."""
         ttype, value, pos = self._peek()
+        self._reject_node_id(self._peek())
         if ttype == "NOT":
             self._advance()
             return DataComplementOf(self._data_primary())
@@ -742,8 +808,8 @@ class _Parser:
                 values.append(self._expect_literal())
             self._expect("RBRACE", "'}'")
             return DataOneOf(tuple(values))
-        if ttype == "NAME":
-            if canonical_datatype_name(value) in ("owl:Thing", "owl:Nothing"):
+        if ttype in ("NAME", "DATATYPE"):
+            if builtin_class(value) is not None:
                 # The mirror of the "is a DATATYPE, not a class" refusal in
                 # _primary, and the same policy dl.parse_owl_functional has: a
                 # class is not a data range, and a datatype called owl:Thing
@@ -754,6 +820,8 @@ class _Parser:
                     f"The data domain's own 'everything' is rdfs:Literal; use a "
                     f"datatype name here")
             self._advance()
+            if ttype == "DATATYPE":
+                value = _DATATYPE_KEYWORDS[value]
             if self._peek()[0] == "LBRACKET":
                 return self._facet_restriction(value, pos)
             return Datatype(value)
@@ -843,6 +911,10 @@ _FACET_SYMBOLS = {
 _SYMBOL_OF_FACET = {facet: symbol for symbol, facet in _FACET_SYMBOLS.items()}
 
 _BARE_NUMERAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\Z")
+#: The numerals the writer leaves unquoted: the grammar's ``integerLiteral`` and
+#: ``decimalLiteral``, ``[sign] digits '.' digits``. The reader also takes ``.5``, which
+#: the grammar has only as a floating-point literal (``.5f``), so it is written quoted.
+_WRITTEN_NUMERAL = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?\Z")
 #: The W3C grammar's ``floatingPointLiteral``: a sign, ``digits ['.' digits]`` or
 #: ``'.' digits``, an optional exponent, and the ``f``/``F`` that makes it a
 #: float. Group 1 is the lexical form WITHOUT the suffix (``1.0e+2f`` is the
@@ -882,9 +954,14 @@ def _literal_from_token(token: str, pos: int = 0) -> Literal:
     if match.group(3) is not None:
         return Literal(lexical, "xsd:string", match.group(3))
     datatype = match.group(2) or "xsd:string"
+    datatype = _DATATYPE_KEYWORDS.get(datatype, datatype)
+    if is_node_id(datatype):
+        raise UnsupportedDatatypeError(
+            f"{datatype!r} is a node ID ('_:nodeID'), the label of an anonymous "
+            f"individual, and not the name of a datatype")
     if datatype.startswith("<") and datatype.endswith(">"):
         datatype = datatype[1:-1]
-    if canonical_datatype_name(datatype) in ("owl:Thing", "owl:Nothing"):
+    if builtin_class(datatype) is not None:
         # the same refusal a data range gets (see _Parser._data_primary), for the
         # datatype of a literal, in either spelling of the name
         raise UnsupportedDatatypeError(
@@ -908,11 +985,13 @@ def parse_manchester_literal(text: str) -> Literal:
     Raises:
         ManchesterSyntaxError: malformed text, an ill-typed literal.
     """
-    text = text.strip()
+    tokens = _tokenize(text)
+    # One token and nothing after it; anything else is no literal, and is named whole.
+    token = tokens[0][1] if len(tokens) == 2 else text.strip()
     try:
-        if _bare_numeral(text):
-            return _bare_literal(text, None)
-        return _literal_from_token(text)
+        if _bare_numeral(token):
+            return _bare_literal(token, None)
+        return _literal_from_token(token)
     except UnsupportedDatatypeError as exc:
         raise ManchesterSyntaxError(
             f"parse_manchester_literal: {exc} in {text!r}") from exc
@@ -944,7 +1023,7 @@ def to_manchester_data_range(datarange: DataRange) -> str:
     to_manchester_data_range(dr)) == dr`` for every data range. A facet bound is
     written as a bare numeral exactly when reading that numeral back gives the
     same literal; otherwise as a typed literal."""
-    return _render_datarange(datarange)
+    return _written(lambda: _render_datarange(datarange))
 
 
 def parse_manchester(text: str, *, datatypes: Iterable[str] = ()) -> Concept:
@@ -969,9 +1048,10 @@ def parse_manchester(text: str, *, datatypes: Iterable[str] = ()) -> Concept:
     Raises:
         ManchesterSyntaxError: On malformed input (unbalanced parentheses, a
             stray keyword, trailing garbage, …) or on syntax that is valid
-            Manchester/OWL 2 but outside ALC (cardinalities, ``value``,
-            ``Self``, ``inverse``, nominals, datatype facets — see the module
-            docstring's "Rejected constructs").
+            Manchester/OWL 2 but outside this fragment: ``Self``, ``inverse``,
+            nominals, anonymous individuals, and the datatype facets with no
+            first-order image (``length``, ``pattern``, an ordering facet on a
+            non-numeric base) — see "Rejected" in the module docstring.
     """
     return _Parser(_tokenize(text), text, datatypes).parse_description()
 
@@ -1006,7 +1086,9 @@ def to_manchester(concept: Concept) -> str:
             spelled like a numeral.
     """
     _reject_concept_roles_deep(concept, where="to_manchester")
-    return _render(concept)
+    return _written(lambda: _render(concept),
+                    lambda: to_owl_functional_class_expression(concept),
+                    "the concept with dl.to_owl_functional_class_expression")
 
 
 def parse_manchester_axiom(text: str, *,
@@ -1108,8 +1190,13 @@ def _check_role_axiom_name(role: str, where: str) -> None:
     ``dl.parse_owl_functional`` consumes as a no-op: a single-axiom parser has
     no return shape for "this axiom is nothing". Deliberate asymmetry between
     the two parsers, documented in both (see "Role axioms" in this module's
-    docstring and "The OWL 2 built-in roles" in ``dl.tableau``'s).
+    docstring and "The OWL 2 built-in roles" in ``dl.tableau``'s). The name of a
+    comparison atom of the first-order image (``=``, ``≤`` ...) is refused as every
+    other route refuses it.
     """
+    if role in _COMPARISON_ROLE_NAMES:
+        raise ManchesterSyntaxError(
+            _comparison_name_message("parse_manchester_role_axiom", role))
     builtin = reserved_role(role)
     if builtin is None:
         return
@@ -1126,6 +1213,9 @@ def _check_role_axiom_name(role: str, where: str) -> None:
            "parser has no return shape for — dl.parse_owl_functional reads "
            "that shape and consumes it as a documented no-op."
            if universal else
+           "'P is empty' is the concept inclusion 'owl:Thing SubClassOf P max 0 "
+           "rdfs:Literal', which parse_manchester_axiom does read."
+           if "Data" in builtin else
            "'P is empty' is the concept inclusion 'owl:Thing SubClassOf P only "
            "owl:Nothing', which parse_manchester_axiom does read.")
     )
@@ -1178,6 +1268,11 @@ def parse_manchester_role_axiom(text: str) -> Tuple[object, ...]:
     def error(message: str) -> ManchesterSyntaxError:
         return ManchesterSyntaxError(f"parse_manchester_role_axiom: {message} in {text!r}")
 
+    for tok in tokens:
+        if tok[0] == "NODEID":
+            raise error(
+                f"an anonymous individual ('_:nodeID') is not supported outside ALC, "
+                f"and it is no role name (found {tok[1]!r} at position {tok[2]})")
     if tokens[0][0] != "NAME":
         found = "end of input" if tokens[0][0] == "EOF" else f"{tokens[0][1]!r}"
         raise error(f"expected a role name but found {found} at position {tokens[0][2]}")
@@ -1272,15 +1367,18 @@ def _why_no_spelling(name: str) -> str:
         return ("it already holds the angle brackets of a full IRI, and the reader "
                 "stores an IRI without them, so <...> reads back as another name "
                 "(the text between the brackets)")
+    if is_node_id(name):
+        return ("it is spelled like a node ID, the label of an anonymous individual, "
+                "which stands for SOME individual and names none")
     if any(ch.isspace() for ch in name):
         return ("it holds whitespace, where the reader splits a name, and only a "
                 "full IRI (a scheme, no whitespace) is written in angle brackets")
     if _classify_word(name) != "NAME":
         return ("it is a keyword of this syntax, which has no escape for it: only "
                 "a full IRI (a scheme, no whitespace) is written in angle brackets")
-    if any(ch in _STRUCT_TOKENS for ch in name):
-        return ("it holds one of ( ) { } [ ] , and has no scheme to be bracketed "
-                "with as a full IRI")
+    if any(ch in _WORD_ENDS for ch in name):
+        return ("it holds one of ( ) { } [ ] , or the # that opens a comment, and has "
+                "no scheme to be bracketed with as a full IRI")
     return "no spelling of it is read back as one name"
 
 
@@ -1289,6 +1387,42 @@ def _names_a_builtin_datatype(name: str) -> bool:
     either spelling of its namespace (``xsd:integer`` or the full IRI, bracketed
     or not) — what the reader takes for a datatype wherever a datatype can stand."""
     return canonical_datatype_name(name) in BUILTIN_DATATYPES
+
+
+class _NoSpelling(ValueError):
+    """A name this syntax has no spelling for, raised where the name is met. What to do
+    about it depends on the whole text to be written, so the public writers catch it and
+    add the remedy (:func:`_written`)."""
+
+    def __init__(self, message: str, advice: str = "") -> None:
+        super().__init__(message)
+        self.advice = advice
+
+
+def _written(render: Callable[[], str], elsewhere: Optional[Callable[[], object]] = None,
+             instead: str = "") -> str:
+    """``render()``, with a :class:`_NoSpelling` re-raised as a ``ValueError`` that says
+    what to do.
+
+    ``elsewhere`` writes the same input in the Functional-Style Syntax, whose ``<...>``
+    carries almost any name. It is TRIED, and named (``instead``) only when it accepts
+    the input: that writer has no inverse roles and no nominals, and it refuses some
+    names itself, so a fixed recommendation would send the caller in a circle.
+    """
+    try:
+        return render()
+    except _NoSpelling as exc:
+        message, advice = str(exc), exc.advice
+    if not advice:
+        advice = "Rename it."
+        if elsewhere is not None:
+            try:
+                elsewhere()
+                advice = (f"Rename it, or write {instead}, whose <...> carries a name that "
+                          f"has no '>' in it.")
+            except (ValueError, TypeError):
+                pass
+    raise ValueError(f"{message} {advice}")
 
 
 _DATATYPE_CLASS_REASON = (
@@ -1321,7 +1455,7 @@ def _name_spelling(name: str, kind: str) -> Tuple[Optional[str], str]:
     """
     candidates: List[str] = []
     bracketed = f"<{name}>"
-    if ("://" in name or any(ch in _STRUCT_TOKENS for ch in name)) \
+    if ("://" in name or any(ch in _WORD_ENDS for ch in name)) \
             and _FULL_IRI.fullmatch(bracketed):
         candidates.append(bracketed)
     candidates.append(name)
@@ -1372,17 +1506,17 @@ def _render_name(name: str, kind: str = "name") -> str:
     """
     spelling, reason = _name_spelling(name, kind)
     if spelling is None:
+        advice = ""
         if reason == _DATATYPE_CLASS_REASON:
-            remedy = ("Rename the class: every reader of this kit reads a "
+            advice = ("Rename the class: every reader of this kit reads a "
                       "built-in datatype's name as that datatype, or refuses it as "
                       "a class.")
-        else:
-            remedy = ("Rename it, or write the concept with "
-                      "dl.to_owl_functional_class_expression, whose <...> carries a "
-                      "name that has no '>' in it.")
-        raise ValueError(
+        elif kind == "class" and builtin_class(name) is not None:
+            constructor = type(builtin_class(name)).__name__
+            advice = f"Build dl.{constructor}() if that class is meant, or rename this one."
+        raise _NoSpelling(
             f"to_manchester: the name {name!r} cannot be written so that "
-            f"parse_manchester reads it back as that name: {reason}. {remedy}")
+            f"parse_manchester reads it back as that name: {reason}.", advice)
     return spelling
 
 
@@ -1417,24 +1551,25 @@ def _render(c: Concept) -> str:
         # DATA values, not for a nominal, so an individual spelled like a numeral
         # has no nominal spelling that reads back as it (cf. the value restriction).
         if _bare_numeral(c.individual):
-            raise ValueError(
+            raise _NoSpelling(
                 f"to_manchester: the individual {c.individual!r} of the nominal "
                 f"{c.to_unicode()} is spelled like a numeral, and Manchester Syntax "
                 f"reads '{{{c.individual}}}' behind a role keyword as a set of DATA "
-                f"values. There is no spelling that reads back as this individual: "
-                f"rename it, or write the concept with "
-                f"dl.to_owl_functional_class_expression.")
+                f"values. There is no spelling that reads back as this individual.")
         return "{" + _render_name(c.individual) + "}"
     if isinstance(c, Not):
-        return "not " + _paren(c.concept, 3)
-    # The reader folds a flat chain LEFT (``A and B and C`` is ``(A and B) and C``),
-    # so only a LEFT operand of the same connective may go unparenthesised: the
-    # right operand is written one level tighter, and an ``and`` inside an
-    # ``and`` (an ``or`` inside an ``or``) on the right keeps its parentheses.
+        # ``primary ::= ['not'] (restriction | atomic)``: ONE ``not``, so a second one
+        # needs parentheses (``not (not A)``), although this module's reader takes
+        # ``not not A`` as well.
+        return "not " + _paren(c.concept, 4 if isinstance(c.concept, Not) else 3)
+    # The reader folds a flat chain into ONE tree (``A and B and C`` is ``(A and B) and
+    # C``, see _folding.fold_chain), so exactly the operands of that tree may go without
+    # parentheses: every other ``and`` inside an ``and`` (``or`` inside an ``or``), a
+    # right operand first of all, keeps its own.
     if isinstance(c, And):
-        return f"{_paren(c.left, 2)} and {_paren(c.right, 3)}"
+        return " and ".join(_paren(part, 3) for part in flat_operands(c, And))
     if isinstance(c, Or):
-        return f"{_paren(c.left, 1)} or {_paren(c.right, 2)}"
+        return " or ".join(_paren(part, 2) for part in flat_operands(c, Or))
     if isinstance(c, Exists):
         return f"{_render_role(c.role)} some {_paren(c.concept, 3)}"
     if isinstance(c, ForAll):
@@ -1445,13 +1580,12 @@ def _render(c: Concept) -> str:
         # be written so that it reads back as an individual. Refused by name,
         # like every other text this writer would not read back as it was.
         if _bare_numeral(c.individual):
-            raise ValueError(
+            raise _NoSpelling(
                 f"to_manchester: the individual {c.individual!r} of the value "
                 f"restriction {c.to_unicode()} is spelled like a numeral, and "
                 f"Manchester Syntax reads '{_render_role(c.role)} value "
                 f"{c.individual}' as a DATA value restriction to that literal. "
-                f"There is no spelling that reads back as this individual: "
-                f"rename it, or write the axiom with dl.to_owl_functional.")
+                f"There is no spelling that reads back as this individual.")
         # No _paren: the operand is an individual NAME, never a nested
         # description, so there is no precedence question to ask.
         return f"{_render_role(c.role)} value {_render_name(c.individual, 'individual')}"
@@ -1476,10 +1610,10 @@ def _render(c: Concept) -> str:
 
 
 def _render_bound(bound: Literal, base: str) -> str:
-    """A facet bound as a bare numeral if reading it back gives the same
-    literal, else as a typed literal."""
-    bare = bound.lexical.strip()
-    if _bare_numeral(bare):
+    """A facet bound as a bare numeral if the grammar has it as one and reading it back
+    gives the same literal, else as a typed literal."""
+    bare = bound.lexical
+    if _WRITTEN_NUMERAL.match(bare):
         try:
             if _bare_literal(bare, base) == bound:
                 return bare
@@ -1500,7 +1634,9 @@ def _render_datarange(dr: DataRange, *, paren: bool = False) -> str:
     if isinstance(dr, DataOneOf):
         return "{" + ", ".join(_render_bound(v, "") for v in dr.values) + "}"
     if isinstance(dr, DataComplementOf):
-        return "not " + _render_datarange(dr.datarange, paren=True)
+        # one ``not`` per ``dataPrimary``, as for a class expression
+        inner = _render_datarange(dr.datarange, paren=True)
+        return f"not ({inner})" if isinstance(dr.datarange, DataComplementOf) else f"not {inner}"
     if isinstance(dr, DataIntersectionOf):
         inner = " and ".join(_render_datarange(r, paren=True) for r in dr.ranges)
         return f"({inner})" if paren else inner
@@ -1605,6 +1741,30 @@ def role_axiom_to_manchester(*axiom: object) -> str:
     # `object` because the Domain:/Range: shapes carry a Concept, and a lookup
     # keyed on an un-narrowed `object` is exactly the kind of thing the pinned
     # mypy configuration refuses.
+    return _written(lambda: _render_role_axiom(*axiom), lambda: _functional_axiom(*axiom),
+                    "the axiom, stored in a dl.TBox, with dl.to_owl_functional")
+
+
+#: ``tag -> the TBox builder`` that stores the axiom, where it is not ``add_<tag>_role``.
+_BUILDER_OF_TAG = {
+    "subproperty": "add_role_inclusion", "equivalentproperty": "add_equivalent_roles",
+    "inverse": "add_inverse_roles", "disjoint": "add_disjoint_roles",
+    "domain": "add_role_domain", "range": "add_role_range",
+    "inversefunctional": "add_inverse_functional_role",
+}
+
+
+def _functional_axiom(*axiom: object) -> str:
+    """A role axiom, in the tuple shape of :func:`parse_manchester_role_axiom`, as a
+    Functional-Style document."""
+    tbox = TBox()
+    getattr(tbox, _BUILDER_OF_TAG.get(str(axiom[0]), f"add_{axiom[0]}_role"))(*axiom[1:])
+    return to_owl_functional(tbox, ABox())
+
+
+def _render_role_axiom(*axiom: object) -> str:
+    """:func:`role_axiom_to_manchester` without the remedy for a name that cannot be
+    written."""
     tag = axiom[0] if axiom else None
     if not isinstance(tag, str):
         raise ValueError(

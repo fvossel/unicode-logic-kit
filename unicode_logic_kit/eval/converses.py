@@ -56,7 +56,7 @@ docstring for the differential test that proves this bridges correctly under
 unsorted formulas.
 """
 
-from typing import Sequence, Tuple
+from typing import Any, FrozenSet, Sequence, Tuple
 
 from unicode_logic_kit.fol.nodes import Node, Atom, Iff, Quantifier, Variable
 from .validate import _BUILTIN_PREDS
@@ -73,11 +73,38 @@ _SymKey = Tuple[str, int]
 ConverseDeclaration = Tuple[_SymKey, _SymKey, Tuple[int, ...]]
 
 
+def _read_declaration(declaration: Any) -> ConverseDeclaration:
+    """One declaration with its parts as tuples, whatever sequences it was given in.
+
+    A declaration written to JSON comes back with a list for every tuple, and is the same
+    declaration.
+
+    Raises:
+        ValueError: it is not ``((name, arity), (name, arity), permutation)``.
+    """
+    try:
+        (a_name, a_arity), (b_name, b_arity), permutation = declaration
+        read = ((a_name, a_arity), (b_name, b_arity), tuple(permutation))
+    except (TypeError, ValueError):
+        read = None
+    if read is None or not (
+            all(isinstance(name, str) for name, _arity in read[:2])
+            and all(isinstance(n, int) and not isinstance(n, bool)
+                    for n in (a_arity, b_arity, *read[2]))):
+        raise ValueError(
+            f"validate_converses: {declaration!r} is no declaration — one is "
+            "((name, arity), (name, arity), permutation), e.g. "
+            "(('LovedBy', 2), ('Loves', 2), (1, 0))")
+    return read
+
+
 def validate_converses(declarations: Sequence[ConverseDeclaration]) -> None:
     """Raise :class:`ValueError` for any structurally invalid declaration.
 
+    A declaration may be written with lists for its tuples, as JSON gives it back.
     Checked per declaration, in this order:
 
+    * it has the shape ``((name, arity), (name, arity), permutation)``;
     * ``a_key`` and ``b_key`` have the same arity (a converse cannot relate
       predicates of different arity — there is no argument permutation
       between them);
@@ -105,7 +132,7 @@ def validate_converses(declarations: Sequence[ConverseDeclaration]) -> None:
     committing to a solver run.
     """
     seen_pairs: set = set()
-    for a_key, b_key, permutation in declarations:
+    for a_key, b_key, permutation in map(_read_declaration, declarations):
         a_name, a_arity = a_key
         b_name, b_arity = b_key
 
@@ -143,6 +170,16 @@ def validate_converses(declarations: Sequence[ConverseDeclaration]) -> None:
                 "converses once (this also rejects two contradictory "
                 "permutations for the same pair)")
         seen_pairs.add(pair)
+
+
+def declared_predicates(declarations: Sequence[ConverseDeclaration]) -> FrozenSet[_SymKey]:
+    """The ``(name, arity)`` keys that ``declarations`` say something about.
+
+    Each names a relation the caller tells apart from the others by declaring how they are
+    related, so no matching of names may take one of them for another symbol.
+    """
+    return frozenset(key for declaration in map(_read_declaration, declarations)
+                     for key in declaration[:2])
 
 
 def converse_axioms(declarations: Sequence[ConverseDeclaration]) -> Tuple[Node, ...]:
@@ -184,7 +221,7 @@ def converse_axioms(declarations: Sequence[ConverseDeclaration]) -> Tuple[Node, 
     validate_converses(declarations)
 
     axioms = []
-    for a_key, b_key, permutation in declarations:
+    for a_key, b_key, permutation in map(_read_declaration, declarations):
         a_name, arity = a_key
         b_name, _b_arity = b_key
 

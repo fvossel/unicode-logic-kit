@@ -130,7 +130,8 @@ def test_a_fraction_is_no_bound_of_a_count():
 
 
 def test_a_bool_is_no_bound_of_a_count():
-    with pytest.raises(NotImplementedError, match="not an integer"):
+    # It is no number at all: the node is refused before a bound could be read from it.
+    with pytest.raises(ValueError, match="bool"):
         _render(Atom("=", [_count(), Number(True)]))
 
 

@@ -107,7 +107,9 @@ def test_tptp_problem_file():
     assert result[0].name == "ax1" and result[0].role == "axiom"
     assert result[1].formula == Atom("Man", [Constant("socrates")])
     assert result[2].role == "conjecture"
-    assert result[3].formula == Or(Not(Atom("P", [Variable("x")])), Atom("Q", [Variable("x")]))
+    # The variable of a clause is universal: the statement says ∀x (¬P(x) ∨ Q(x)).
+    assert result[3].formula == Quantifier("∀", Variable("x"), Or(
+        Not(Atom("P", [Variable("x")])), Atom("Q", [Variable("x")])))
 
 
 def test_tptp_equality_and_arithmetic():

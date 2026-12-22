@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 
 from unicode_logic_kit.fol.naming import ParsingError
-from unicode_logic_kit.fol.nodes import Atom, Constant, Variable
+from unicode_logic_kit.fol.nodes import Atom, Constant, Quantifier, Variable
 from unicode_logic_kit.fol.signature import Signature, PredicateDecl, ConstantDecl
 from unicode_logic_kit.fol.tptp_input import (
     parse_tptp, parse_tptp_formula, load_tptp,
@@ -254,8 +254,10 @@ def test_four_and_five_field_annotations_discarded_fof():
 def test_four_field_annotation_discarded_cnf():
     three = parse_tptp("cnf(cl1, axiom, p(X)).")
     four = parse_tptp("cnf(cl1, axiom, p(X), file('Src', cl1)).")
+    # The variable of a clause is universal: the statement says ∀x P(x).
     assert three == four == [
-        TptpFormula("cl1", "axiom", Atom("P", [Variable("x")]))]
+        TptpFormula("cl1", "axiom",
+                    Quantifier("∀", Variable("x"), Atom("P", [Variable("x")])))]
 
 
 def test_five_field_annotation_discarded_tff():

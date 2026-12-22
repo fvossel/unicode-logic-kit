@@ -70,7 +70,7 @@ from typing import (
     Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Union,
 )
 
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, _register_dataset_info, not_first_order
 
 __all__ = ["load_fracas", "solve_example", "ace_census", "FRACAS_ANSWERS"]
 
@@ -126,7 +126,7 @@ def _premises(problem: ET.Element) -> List[str]:
     numbered = []
     for element in problem.findall("p"):
         raw_idx = element.get("idx")
-        if raw_idx is None or not raw_idx.isdigit():
+        if raw_idx is None or not (raw_idx.isascii() and raw_idx.isdigit()):
             raise ValueError(
                 f"fracas: problem {problem.get('id')!r} has a <p> without a "
                 f"numeric idx (got {raw_idx!r})")
@@ -301,10 +301,11 @@ def solve_example(example: DatasetExample, *,
     Raises:
         ValueError: the example has no hypothesis (the four question-less
             problems), ``on_indefinite`` is not one of the three modes, or a
-            translated string does not parse.
+            translated string does not parse, or puts a predicate in argument
+            position (``Cat(Tom)`` for ``Cat(tom)``).
     """
     from ... import api
-    from ...fol.nodes import Node, Not
+    from ...fol.nodes import Node, Not, PredicateTerm
 
     if on_indefinite not in ("label", "abstain", "raise"):
         raise ValueError(
@@ -325,10 +326,16 @@ def solve_example(example: DatasetExample, *,
                 f"returned {type(produced).__name__}, expected a formula "
                 "string or a kit node")
         parsed = api.parse_any(produced)
-        if not parsed.ok:
+        if parsed.formula is None:
             raise ValueError(
                 f"fracas: example {example.id}: the translation "
                 f"{produced!r} of {sentence!r} does not parse")
+        if any(isinstance(node, PredicateTerm) for node in parsed.formula.walk()):
+            # A translation may be modal (FraCaS has a section on attitudes), but a predicate in
+            # argument position is what a capitalised constant reads as, and no prover decides it.
+            raise ValueError(
+                f"fracas: example {example.id}: the translation {produced!r} of {sentence!r} "
+                f"is read as third-order: {not_first_order(parsed.formula)}")
         return parsed.formula
 
     premises = [_formula(sentence) for sentence in example.nl_premises]

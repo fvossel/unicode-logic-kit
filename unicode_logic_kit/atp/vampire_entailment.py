@@ -23,6 +23,7 @@ callers that want the full ``atp.protocol`` status/reason vocabulary and a proof
 DAG rather than a bare bool.
 """
 
+import math
 import os
 import re
 import subprocess
@@ -31,6 +32,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from ..fol.nodes import Node
 from ._ascii_names import reverse_map_text
+from ._process import run_tool, to_wsl_path as _to_wsl_path, wsl_command
 from ._tff_problem import generate_tff_arith_problem
 from ._tptp_problem import generate_tptp_problem_for_prover, generate_tptp_problem_with_mapping
 from ._writer_support import names_kwargs
@@ -139,41 +141,22 @@ def _ended_by_itself(stdout: str) -> Optional[Tuple[str, str]]:
     return "incomplete", why
 
 
-def _to_wsl_path(windows_path: str) -> str:
-    """Translate a Windows path to its WSL ``/mnt/...`` form via ``wslpath``.
-
-    Backslashes are turned into forward slashes first: the WSL interop layer
-    swallows backslashes in arguments (``C:\\Users\\…`` reaches ``wslpath`` as
-    ``C:Users…`` with the separators gone), whereas ``wslpath`` accepts the
-    forward-slash spelling ``C:/Users/…`` directly.
-    """
-    result = subprocess.run(
-        ["wsl.exe", "wslpath", "-u", windows_path.replace("\\", "/")],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    wsl_path = result.stdout.strip()
-    if not wsl_path:
-        raise RuntimeError(
-            f"wslpath could not translate {windows_path!r} (is WSL available?): "
-            f"{result.stderr.strip()}"
-        )
-    return wsl_path
-
-
 def _spawn_vampire(input_str: str, vampire_path: str, timeout: int = 30,
                    use_wsl: bool = False,
                    extra_args: Tuple[str, ...] = ()) -> Tuple[str, bool]:
     """Write the TPTP problem to a temp file, run Vampire, return its raw stdout.
 
     Shared by :func:`_run_vampire` (the original bool-returning route, which
-    calls this with ``extra_args=()`` — an unchanged command line) and
+    calls this with ``extra_args=()``) and
     :func:`check_entailment_vampire_detailed` (the SZS/TSTP-reading route,
     which adds ``--proof tptp`` so Vampire's proof is printed as annotated
     TSTP ``fof(...)`` statements instead of its native ``N. formula [rule
     N1,N2]`` numbered-line format — only the TSTP form is what
     :func:`atp.tstp.parse_tstp_derivation` reads).
+
+    ``timeout`` (seconds) is also Vampire's own ``--time_limit``: without it Vampire
+    stops at a limit of its own (60 s), so a larger budget would be cut short. A
+    caller that passes a time limit among ``extra_args`` keeps its own.
 
     Returns:
         ``(stdout, timed_out)`` — ``stdout`` is Vampire's captured stdout text
@@ -199,18 +182,15 @@ def _spawn_vampire(input_str: str, vampire_path: str, timeout: int = 30,
         temp_file.write(input_str)
         temp_filename = temp_file.name
 
+    own_limit = any(arg in ("-t", "--time_limit") for arg in extra_args)
+    arguments = [*(() if own_limit else ("--time_limit", str(max(1, math.ceil(timeout))))), *extra_args]
     try:
         if use_wsl:
-            command = ["wsl.exe", vampire_path, *extra_args, _to_wsl_path(temp_filename)]
+            command = wsl_command(vampire_path, *arguments, _to_wsl_path(temp_filename))
         else:
-            command = [vampire_path, *extra_args, temp_filename]
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return (result.stdout or "") + (result.stderr or ""), False
+            command = [vampire_path, *arguments, temp_filename]
+        result = run_tool(command, timeout=timeout)
+        return result.stdout + result.stderr, False
     except subprocess.TimeoutExpired:
         return "", True
     finally:
@@ -272,19 +252,17 @@ def check_logical_entailment_vampire(premises: List[Node], conclusion: Node,
 
     Returns:
         ``True`` iff Vampire proves the conclusion follows from the premises.
-        Note that every premise and the conclusion must be a closed sentence:
-        Vampire rejects formulas with unquantified (free) variables, and such a
-        rejection is reported as ``False`` (no proof), not raised — EXCEPT on
-        the ``sort=`` route, which refuses a free variable
-        (:class:`~unicode_logic_kit.atp._tff_problem.TfaRefusal`, a ``ValueError`` and a
-        ``NotImplementedError``) instead of silently picking an implicit-closure
-        convention (see :mod:`atp._tff_problem`'s module docstring).
+        ``False`` means that no proof was found within ``timeout``, never that
+        the problem was not asked: what the problem writer cannot write is
+        raised (see below).
 
     Raises:
         FileNotFoundError: ``vampire_path`` does not point to an executable (or,
             with ``use_wsl=True``, ``wsl.exe`` itself is not found).
-        NotImplementedError: either a formula is outside the fragment the
-            selected route covers (see :func:`_generate_vampire_input`), or
+        NotImplementedError: a formula has a free variable (every variable of a
+            TPTP formula must be bound; no route picks an implicit closure), or
+            is outside the fragment the selected route covers (see
+            :func:`_generate_vampire_input`), or
             two distinct predicate (or function/constant, or — ``tff``/
             ``sort`` route — sort) names across ``premises``/``conclusion``
             would render as the same TPTP identifier — see
@@ -366,8 +344,8 @@ def check_entailment_vampire_detailed(premises: List[Node], conclusion: Node,
             (``--output_axiom_names on``), which it otherwise replaces by ``unknown``, so
             that ``relevant_premises`` below can be read.
         axiom_names: ask Vampire for the names of the axioms of its proof without naming
-            the premises (they are then ``premise_<i>``). The command line stays
-            ``--proof tptp`` when neither this nor ``premise_names`` is given.
+            the premises (they are then ``premise_<i>``). The names are not asked for
+            when neither this nor ``premise_names`` is given.
 
     Returns:
         A JSON-compatible dict:

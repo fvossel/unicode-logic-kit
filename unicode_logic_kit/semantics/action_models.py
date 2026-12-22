@@ -360,12 +360,16 @@ def product_update(model: KripkeModel, action: "ActionModel") -> KripkeModel:
       do otherwise — see the module docstring).
     - **Domains**: if ``model`` carries per-world object domains, ``(w, e)``
       inherits ``model``'s domain of ``w`` unchanged (same "no factual
-      change" reasoning as the valuation). ``Nominals`` are NOT propagated —
-      neither does :func:`~unicode_logic_kit.semantics.dynamic_epistemic.announce`,
-      whose restricted model this function is a strict generalisation of, so
-      the two stay consistent (see ``public_announcement_action`` /
-      ``tests/test_action_models.py`` for the differential check against
-      ``announce``).
+      change" reasoning as the valuation).
+    - **Nominals**: a nominal names exactly one world, so ``i`` naming ``w``
+      names ``(w, e)`` in the product when ``e`` is the ONE event executable at
+      ``w``. That is every surviving world of a public announcement, where the
+      product agrees with
+      :func:`~unicode_logic_kit.semantics.dynamic_epistemic.announce` (see
+      ``public_announcement_action`` / ``tests/test_action_models.py`` for the
+      differential check). A nominal whose world has no copy in the product,
+      or more than one, names no world of it, and evaluating a formula that
+      needs it raises with that reason.
 
     Neither ``model`` nor ``action`` is mutated.
     """
@@ -412,7 +416,17 @@ def product_update(model: KripkeModel, action: "ActionModel") -> KripkeModel:
     if model.domains is not None:
         domains = {(w, e): set(model.domain_at(w)) for (w, e) in worlds}
 
-    return KripkeModel(worlds, relations, valuation, domains=domains)
+    copies = {name: [pair for pair in worlds if pair[0] == w]
+              for name, w in model.nominals.items()}
+    product = KripkeModel(
+        worlds, relations, valuation, domains=domains,
+        nominals={name: pairs[0] for name, pairs in copies.items() if len(pairs) == 1})
+    product.lost_nominals = {
+        **model.lost_nominals,
+        **{name: f"the world {model.nominals[name]!r} it names has {len(pairs)} copies in the "
+                 "product with the action model"
+           for name, pairs in copies.items() if len(pairs) != 1}}
+    return product
 
 
 # The single event public_announcement_action uses, spelled with the kit's own

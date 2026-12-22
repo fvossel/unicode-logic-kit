@@ -8,8 +8,13 @@ typed by hand in the same notation — round-trips: ``parse_concept(c.to_unicode
 == c`` for every constructor, including the qualified number restrictions
 ``AtLeast``/``AtMost`` (≥n r.C / ≤n r.C), with the documented exceptions below.
 
+``owl:Thing`` and ``owl:Nothing`` are ``⊤`` and ``⊥`` under another name and are read as
+them (and so print as ``⊤`` and ``⊥``), as the Manchester and the Functional-Style readers
+read them.
+
 The reader folds a flat chain of one connective to the LEFT (``A ⊓ B ⊓ C`` is
-``(A ⊓ B) ⊓ C``), so the printer writes a nested operand of the SAME connective
+``(A ⊓ B) ⊓ C``; a chain of more than 32 operands folds balanced, so that a long flat text
+is not a deep tree), so the printer writes a nested operand of the SAME connective
 without parentheses on the left only: ``And(A, And(B, C))`` is ``A ⊓ (B ⊓ C)``,
 never ``A ⊓ B ⊓ C``, which reads back as the other tree. The round trip is
 therefore exact for every shape, not only for left-nested chains.
@@ -120,8 +125,11 @@ against hand-picked expected ``(Concept, Concept)`` pairs instead.
 from typing import List, Tuple
 
 from .datatypes import is_builtin_datatype
+from ._folding import fold_chain
+from ._lexical import natural_number
 from .concepts import (
     Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
+    builtin_class,
 )
 from .tableau import RoleExpressionError, _reject_concept_role
 
@@ -214,18 +222,18 @@ class _Parser:
     # -- grammar levels, loosest first (mirrors concepts.py's _PREC) -------- #
 
     def _or(self) -> Concept:
-        left = self._and()
+        parts = [self._and()]
         while self._peek()[0] == "OR":
             self._advance()
-            left = Or(left, self._and())
-        return left
+            parts.append(self._and())
+        return fold_chain(Or, parts)
 
     def _and(self) -> Concept:
-        left = self._unary()
+        parts = [self._unary()]
         while self._peek()[0] == "AND":
             self._advance()
-            left = And(left, self._unary())
-        return left
+            parts.append(self._unary())
+        return fold_chain(And, parts)
 
     def _checked(self, concept: Concept, pos: int) -> Concept:
         """``concept``, unless its role is an OWL 2 built-in property name (or
@@ -285,9 +293,10 @@ class _Parser:
     def _expect_number(self) -> int:
         """Consume a NAME token of only ASCII digits (the ``n`` in ``≥n``/``≤n``)."""
         tok = self._peek()
-        if tok[0] == "NAME" and tok[1].isdigit():
+        n = natural_number(tok[1]) if tok[0] == "NAME" else None
+        if n is not None:
             self._advance()
-            return int(tok[1])
+            return n
         found = "end of input" if tok[0] == "EOF" else f"{tok[1]!r}"
         raise self._error(
             f"parse_concept: expected a non-negative integer but found {found} "
@@ -335,7 +344,10 @@ class _Parser:
                     f"dl.parse_owl_functional_class_expression "
                     f"('DataSomeValuesFrom(d {value})')")
             self._advance()
-            return Atomic(value)
+            # owl:Thing and owl:Nothing are ⊤ and ⊥ under another name, as the two
+            # OWL readers read them: an ordinary class of that name has another
+            # verdict (∃r.owl:Nothing would be satisfiable).
+            return builtin_class(value) or Atomic(value)
         if ttype == "LPAREN":
             self._advance()
             inner = self._or()

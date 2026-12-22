@@ -934,6 +934,7 @@ and `find_model` already return. See {doc}`guide/finite-domain`.
    dependency_graph
    unfold
    UnfoldDepthExceeded
+   UnfoldSizeExceeded
    minimal_model_size
    MinimalModelResult
    generality_report
@@ -994,6 +995,7 @@ carrying a `SpanMap` (see "Source spans" above) across it, and
 .. autosummary::
    :nosignatures:
 
+   CHEMLOG_GROUPS
    CHEMLOG_TO_PAPER
    PAPER_TO_CHEMLOG
 ```

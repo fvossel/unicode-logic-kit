@@ -33,7 +33,10 @@ at 1. :func:`analyse_signatures` takes any number of formulas and returns one
 :class:`Signatures` for all of them: it collects the constraints (an application
 fixes its head's arity; a λ-argument fixes its slot's arity by binder depth; a
 PredicateTerm links its own arity to its slot's) and closes them under
-propagation until nothing moves.
+propagation until nothing moves. A predicate bound by ``∀P`` / ``∃P`` is typed per
+binder, whatever other predicate has its name (:func:`rename_predicates_apart`), and the
+arity a parsed binder carries is the one this pass finds
+(:func:`settle_predicate_arities`).
 
 Three ways that can fail, all raised rather than papered over: a predicate applied
 at two different arities (``ConflictingArityError``, shared with the second-order
@@ -55,14 +58,14 @@ guessed — the HOL exporters print them as a comment in the emitted theory.
 """
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, Sequence, Set, Tuple
+from itertools import count
+from typing import Dict, FrozenSet, Iterator, List, Mapping, Sequence, Set, Tuple
 
 from ._fol_nodes import (
     Node, Z3Env, NODE_CLASSES, Atom, PARSER_OPS, ParserOp, parser_ops_for_mode,
 )
-from ._so_nodes import (
-    SecondOrderQuantifier, ConflictingArityError, _infer_so_arity,
-)
+from ._identifiers import symbol_names
+from ._so_nodes import SecondOrderQuantifier, ConflictingArityError
 from ._truth_constants import truth_value
 from .naming import ParsingError
 
@@ -87,6 +90,9 @@ class PredicateTerm(Node):
     property of the whole theory, not of this occurrence, and is answered by
     :func:`analyse_signatures`.
     """
+
+    _IS_TERM = True
+    _NAMES = ("predicate", "name")
 
     name: str
 
@@ -220,12 +226,73 @@ def _lambda_depth(node: Node) -> int:
     return depth
 
 
+def rename_predicates_apart(formulas: Sequence[Node]) -> Tuple[List[Node], Dict[str, str]]:
+    """Give every ``∀P`` / ``∃P`` of ``formulas`` a predicate name of its own.
+
+    Returns the renamed formulas and ``{fresh name: name as written}``, in the order of the binders
+    (formula by formula, an outer one first, then left to right). An occurrence of a predicate, as a
+    head or in argument position, belongs to the innermost binder of its name; a free one keeps its
+    name, and no fresh name is one that ``formulas`` use. Formulas that bind no predicate come back
+    as they are.
+
+    What is known about a bound predicate, its arity and what its slots hold, belongs to its binder
+    and not to its spelling: two binders of one name are two variables. An analysis that reads
+    names runs on formulas renamed apart.
+    """
+    if not any(isinstance(node, SecondOrderQuantifier)
+               for formula in formulas for node in formula.walk()):
+        return list(formulas), {}
+    taken = symbol_names(*formulas)
+    fresh_names = (f"Bound{i}" for i in count(1) if f"Bound{i}" not in taken)
+    original: Dict[str, str] = {}
+
+    def rename(node: Node, bound: Dict[str, str]) -> Node:
+        if isinstance(node, SecondOrderQuantifier):
+            fresh = next(fresh_names)
+            original[fresh] = node.predicate
+            return SecondOrderQuantifier(node.type, fresh, node.arity,
+                                         rename(node.formula, {**bound, node.predicate: fresh}))
+        node = node.map_children(lambda child: rename(child, bound))
+        if isinstance(node, Atom) and node.predicate in bound:
+            return Atom(bound[node.predicate], node.args)
+        if isinstance(node, PredicateTerm) and node.name in bound:
+            return PredicateTerm(bound[node.name])
+        return node
+
+    return [rename(formula, {}) for formula in formulas], original
+
+
+def _atoms(formula: Node) -> Iterator[Tuple[Atom, bool]]:
+    """Every atom of ``formula`` in pre-order, with whether it shows the arity of its predicate.
+
+    A bare name that is the argument of a lambda application does not: in ``(λP. P(a))(Q)`` the
+    ``Q`` is written like a proposition and is a predicate of one argument. Every other atom applies
+    its predicate to the arguments it has. (``$true`` / ``$false`` are constants, not predicates:
+    nothing to type.)
+    """
+    from ._msfl_nodes import Application       # lazy, as in _lambda_depth
+    stack: List[Tuple[Node, bool]] = [(formula, True)]
+    while stack:
+        node, applied = stack.pop()
+        if isinstance(node, Atom) and truth_value(node) is None:
+            yield node, applied or bool(node.args)
+        passed = node.arg if isinstance(node, Application) else None
+        stack.extend((child, child is not passed) for child in reversed(list(node._child_nodes())))
+
+
 def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
     """Infer every predicate's arity and argument signature across ``formulas``.
 
     Runs over the formulas TOGETHER, because that is the scope on which the
     answer is determined: ``Positive(Phi)`` in one axiom and ``Phi(x)`` in
     another jointly fix Phi's arity at 1, and neither does so alone.
+
+    A FREE name is one symbol in all the formulas. A bound one is a variable of its binder, and each
+    binder is typed on its own. The result is keyed by name, though, so it can only answer where the
+    bindings of a name, and a free predicate of that name, all have one typing; where they differ
+    this raises, and never lets one of them speak for the other. A caller that has to read such
+    formulas passes them through :func:`rename_predicates_apart` first, which gives every binder
+    a name of its own.
 
     Raises ConflictingArityError if a predicate is applied at two arities,
     :class:`MixedSlotError` if one slot holds an individual in one place and a
@@ -235,13 +302,41 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
     arity 1 and is listed in the result's ``defaulted`` — see this module's
     docstring for why 1 and not 0.
     """
+    apart, original = rename_predicates_apart(formulas)
+    typed = _analyse(apart, original)
+    if not original:
+        return typed
+    arity: Dict[str, int] = {}
+    slots: Dict[str, Tuple[object, ...]] = {}
+    for name, own_arity in typed.arity.items():
+        written, own_slots = original.get(name, name), typed.slots[name]
+        if arity.setdefault(written, own_arity) != own_arity:
+            raise ConflictingArityError(written, sorted((arity[written], own_arity)))
+        for position, (one, other) in enumerate(zip(slots.setdefault(written, own_slots), own_slots)):
+            if one == other:
+                continue
+            if INDIVIDUAL in (one, other):
+                raise MixedSlotError(written, position)
+            raise ConflictingArityError(f"{written}[{position}]", sorted((one[1], other[1])))
+    return Signatures(arity, slots, frozenset(
+        (original.get(name, name), position) for name, position in typed.defaulted))
+
+
+def _analyse(formulas: Sequence[Node], original: Mapping[str, str]) -> Signatures:
+    """:func:`analyse_signatures` for formulas renamed apart; an error names a bound predicate as it
+    is written (``original``, the map :func:`rename_predicates_apart` returns)."""
     app_arity: Dict[str, Set[int]] = {}
+    # Predicates that only occur as the argument of a lambda application so far.
+    passed: Set[str] = set()
     # slot_kind[(pred, pos)] is INDIVIDUAL, or ("p", None) until its arity is known.
     slot_kind: Dict[Tuple[str, int], object] = {}
     # Which predicate NAMES occupy which slots (a slot may be occupied by several).
     slot_occupants: Dict[Tuple[str, int], Set[str]] = {}
     # Property arities pinned directly by a λ-argument's binder depth.
     slot_lambda_arity: Dict[Tuple[str, int], Set[int]] = {}
+
+    def shown(name: str) -> str:
+        return original.get(name, name)
 
     def note_slot(pred: str, pos: int, kind: object) -> None:
         prev = slot_kind.get((pred, pos))
@@ -251,41 +346,38 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
         prev_is_prop = prev != INDIVIDUAL
         now_is_prop = kind != INDIVIDUAL
         if prev_is_prop != now_is_prop:
-            raise MixedSlotError(pred, pos)
-
-    def visit(node: Node) -> None:
-        if isinstance(node, Atom) and truth_value(node) is None:
-            # (`$true` / `$false` are constants, not predicates: nothing to type.)
-            app_arity.setdefault(node.predicate, set()).add(len(node.args))
-            for pos, arg in enumerate(node.args):
-                if isinstance(arg, PredicateTerm):
-                    note_slot(node.predicate, pos, ("p", None))
-                    slot_occupants.setdefault((node.predicate, pos), set()).add(arg.name)
-                elif _lambda_depth(arg) > 0:
-                    note_slot(node.predicate, pos, ("p", None))
-                    slot_lambda_arity.setdefault((node.predicate, pos), set()).add(
-                        _lambda_depth(arg))
-                else:
-                    note_slot(node.predicate, pos, INDIVIDUAL)
-        for child in node._child_nodes():
-            visit(child)
+            raise MixedSlotError(shown(pred), pos)
 
     for formula in formulas:
-        visit(formula)
+        for atom, applied in _atoms(formula):
+            if not applied:
+                passed.add(atom.predicate)
+                continue
+            app_arity.setdefault(atom.predicate, set()).add(len(atom.args))
+            for pos, arg in enumerate(atom.args):
+                if isinstance(arg, PredicateTerm):
+                    note_slot(atom.predicate, pos, ("p", None))
+                    slot_occupants.setdefault((atom.predicate, pos), set()).add(arg.name)
+                elif _lambda_depth(arg) > 0:
+                    note_slot(atom.predicate, pos, ("p", None))
+                    slot_lambda_arity.setdefault((atom.predicate, pos), set()).add(
+                        _lambda_depth(arg))
+                else:
+                    note_slot(atom.predicate, pos, INDIVIDUAL)
 
     # An application fixes its head's arity outright; two different arities for
     # one name is the same error the second-order inference already raises.
     arity: Dict[str, int] = {}
     for pred, arities in app_arity.items():
         if len(arities) > 1:
-            raise ConflictingArityError(pred, sorted(arities))
+            raise ConflictingArityError(shown(pred), sorted(arities))
         arity[pred] = next(iter(arities))
 
     # A λ-argument pins its slot's arity directly.
     slot_arity: Dict[Tuple[str, int], int] = {}
     for slot, depths in slot_lambda_arity.items():
         if len(depths) > 1:
-            raise ConflictingArityError(f"{slot[0]}[{slot[1]}]", sorted(depths))
+            raise ConflictingArityError(f"{shown(slot[0])}[{slot[1]}]", sorted(depths))
         slot_arity[slot] = next(iter(depths))
 
     # A predicate that sits in a property slot is typed as a property of INDIVIDUALS (a slot
@@ -298,7 +390,7 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
     for (host, host_position), occupants in sorted(slot_occupants.items()):
         for occupant in sorted(occupants):
             if occupant in property_position:
-                raise NestedPropertySlotError(host, host_position, occupant,
+                raise NestedPropertySlotError(shown(host), host_position, shown(occupant),
                                               property_position[occupant])
 
     # Close under propagation: a known predicate arity fixes every slot it sits
@@ -311,7 +403,7 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
             if slot in slot_arity:
                 known.add(slot_arity[slot])
             if len(known) > 1:
-                raise ConflictingArityError(f"{slot[0]}[{slot[1]}]", sorted(known))
+                raise ConflictingArityError(f"{shown(slot[0])}[{slot[1]}]", sorted(known))
             if not known:
                 continue
             value = next(iter(known))
@@ -321,7 +413,7 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
             for p in occupants:
                 if arity.get(p) != value:
                     if p in arity:
-                        raise ConflictingArityError(p, sorted({arity[p], value}))
+                        raise ConflictingArityError(shown(p), sorted({arity[p], value}))
                     arity[p] = value
                     changed = True
 
@@ -335,6 +427,10 @@ def analyse_signatures(formulas: Sequence[Node]) -> Signatures:
             defaulted.add(slot)
             for p in slot_occupants.get(slot, ()):
                 arity.setdefault(p, 1)
+
+    # A predicate that is only ever passed to a lambda term is a proposition as far as this shows.
+    for pred in sorted(passed):
+        arity.setdefault(pred, 0)
 
     slots: Dict[str, Tuple[object, ...]] = {}
     for pred, n in arity.items():
@@ -352,9 +448,7 @@ def has_property_argument(node: Node) -> bool:
     """True iff some predicate application in ``node`` has a property argument.
 
     That is the syntactic marker of third order — a PredicateTerm or a
-    λ-abstraction sitting in an argument slot. Used to keep the second-order
-    path exactly as it was: a formula without one is answered by the cheaper
-    application-scan, unchanged, and pays nothing for the richer inference.
+    λ-abstraction sitting in an argument slot.
     """
     if isinstance(node, Atom):
         for arg in node.args:
@@ -363,43 +457,45 @@ def has_property_argument(node: Node) -> bool:
     return any(has_property_argument(child) for child in node._child_nodes())
 
 
-def infer_bound_arity(body: Node, predname: str) -> int:
-    """Infer a third-order-bound predicate variable's arity from ``body``.
+def settle_predicate_arities(formula: Node, *, third_order: bool) -> Node:
+    """``formula`` with the arity of every ``∀P`` / ``∃P`` set from the whole formula.
 
-    The third-order counterpart of ``_so_nodes._infer_so_arity``: it answers the
-    same question, but has one more source of evidence to consult, because in a
-    third-order formula ``predname`` may never be applied at all and still be a
-    property — ``∀Phi (Positive(Phi) → □Positive(Phi))``. Delegates to
-    :func:`analyse_signatures`, whose propagation covers both cases; falls back
-    to 0 for a name that genuinely occurs nowhere, matching the second-order
-    reading of an unapplied predicate variable as propositional.
+    The parser calls this once the formula is built, because the evidence need not be under the
+    binder: in ``(∀Phi Positive(Phi)) → (Positive(R) ∧ R(a, b))`` it is the right-hand side that
+    makes ``Positive`` take binary relations, and so ``Phi`` one. With ``third_order`` the arity is
+    the one :func:`analyse_signatures` finds, so the node and the analysis never disagree, and a
+    formula that has no typing is refused here. Without it (second order, where no predicate stands
+    in an argument slot) it is the number of arguments the bound predicate is applied to. A bound
+    predicate that is never applied has arity 0.
 
-    A body with no property argument at all IS a second-order body, and is sent
-    straight to ``_infer_so_arity`` — same answer, same cost, and the
-    second-order mode's behaviour is then unchanged by construction rather than
-    by inspection.
-
-    Shadowing follows ``_infer_so_arity``: an inner binder over the SAME name
-    starts a fresh binding, so its scope is cut out before the analysis.
+    Raises:
+        ConflictingArityError, MixedSlotError, NestedPropertySlotError: as
+            :func:`analyse_signatures`, each binder typed on its own; at second order only the
+            first, and only for a bound predicate.
     """
-    if not has_property_argument(body):
-        return _infer_so_arity(body, predname)
-    pruned = _prune_shadowed(body, predname)
-    signatures = analyse_signatures([pruned])
-    return signatures.arity.get(predname, 0)
+    apart, original = rename_predicates_apart([formula])
+    if third_order:
+        arity = _analyse(apart, original).arity
+    else:
+        applied: Dict[str, Set[int]] = {}
+        for atom, shows_arity in _atoms(apart[0]):
+            if shows_arity and atom.predicate in original:
+                applied.setdefault(atom.predicate, set()).add(len(atom.args))
+        for name, arities in applied.items():
+            if len(arities) > 1:
+                raise ConflictingArityError(original[name], sorted(arities))
+        arity = {name: next(iter(arities)) for name, arities in applied.items()}
+    if not original:
+        return formula
+    binders = iter(original)                    # in the order this walk meets them, too
 
+    def settle(node: Node) -> Node:
+        if isinstance(node, SecondOrderQuantifier):
+            own_arity = arity.get(next(binders), 0)
+            return SecondOrderQuantifier(node.type, node.predicate, own_arity, settle(node.formula))
+        return node.map_children(settle)
 
-def _prune_shadowed(node: Node, predname: str) -> Node:
-    """Replace every subformula that rebinds ``predname`` with a constant-true stand-in.
-
-    The inner binder's scope must not contribute evidence about the OUTER
-    binding, so it is cut away before the signature analysis runs. The stand-in
-    is a zero-argument atom under a reserved name that no source formula can
-    spell (it contains a space), so it cannot collide with a real predicate.
-    """
-    if isinstance(node, SecondOrderQuantifier) and node.predicate == predname:
-        return Atom("shadowed scope", [])
-    return node.map_children(lambda child: _prune_shadowed(child, predname))
+    return settle(formula)
 
 
 # =========================

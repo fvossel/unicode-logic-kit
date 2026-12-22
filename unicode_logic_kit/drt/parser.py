@@ -259,6 +259,12 @@ _GLYPHS = {
 _Token = Tuple[str, str, int]
 
 
+def _is_digit(ch: str) -> bool:
+    """True iff ``ch`` is one of ``0`` … ``9``. ``str.isdigit`` alone also holds for ``²``,
+    which is no digit of a number, and for the digits of other scripts (``٣``)."""
+    return ch.isascii() and ch.isdigit()
+
+
 def _tokenize_drs(text: str) -> List[_Token]:
     """Split ``text`` into box-notation tokens, plus a trailing EOF sentinel."""
     tokens: List[_Token] = []
@@ -280,9 +286,9 @@ def _tokenize_drs(text: str) -> List[_Token]:
                 tokens.append(("CMP", ch, i))
                 i += 1
             continue
-        if ch.isdigit():
+        if _is_digit(ch):
             j = i
-            while j < n and text[j].isdigit():
+            while j < n and _is_digit(text[j]):
                 j += 1
             tokens.append(("NUMBER", text[i:j], i))
             i = j
@@ -336,7 +342,10 @@ class _DRSParser:
         self._tokens = tokens
         self._text = text
         self._i = 0
-        self._mapping = NameMapping()
+        # The bare constants of the text keep their names, so a quoted one that is rewritten
+        # ("John Doe" to c_JohnDoe) gets a name none of them has.
+        bare = {value: value for ttype, value, _ in tokens if ttype == "CONST"}
+        self._mapping = NameMapping(constant=bare, used=set(bare))
 
     def _peek(self, ahead: int = 0) -> _Token:
         return self._tokens[min(self._i + ahead, len(self._tokens) - 1)]

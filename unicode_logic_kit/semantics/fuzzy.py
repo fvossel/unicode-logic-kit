@@ -312,21 +312,24 @@ def _functional_argument(argument: Node, valuation: Dict[str, float],
                              functionals)
         return named
     if isinstance(argument, Lambda):
-        parameters = []
+        places = 0
         body: Node = argument
         while isinstance(body, Lambda):
-            parameters.append(body.param)
+            places += 1
             body = body.body
 
         def abstracted(*names: str) -> float:
-            if len(names) != len(parameters):
+            if len(names) != places:
                 raise TypeError(
                     f"evaluate: the lambda term {argument.to_unicode_str()!r} binds "
-                    f"{len(parameters)} variable(s) and was applied to {len(names)} "
+                    f"{places} variable(s) and was applied to {len(names)} "
                     "name(s).")
-            instance = body
-            for parameter, name in zip(parameters, names):
-                instance = substitute(instance, parameter, Constant(name))
+            # Beta reduction, one binder at a time: the name goes into the body of the outermost
+            # λ, where an inner λ over the same variable keeps the occurrences that are its own.
+            instance: Node = argument
+            for name in names:
+                assert isinstance(instance, Lambda)
+                instance = substitute(instance.body, instance.param, Constant(name))
             return _evaluate(instance, valuation, domain, sort_universes, tnorm, keys,
                              functionals)
         return abstracted

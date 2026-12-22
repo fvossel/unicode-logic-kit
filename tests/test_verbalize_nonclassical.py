@@ -16,7 +16,7 @@ from unicode_logic_kit.fol.nodes import (
 )
 from unicode_logic_kit.fol._so_nodes import SecondOrderQuantifier
 from unicode_logic_kit.fol.verbalize import to_english
-from unicode_logic_kit.fol.naming import _MIXING_INFO
+from unicode_logic_kit.fol.naming import mixing_info
 
 p, q = Atom("p", ()), Atom("q", ())
 
@@ -58,8 +58,8 @@ def test_second_order_verbalisation():
     assert "predicate P" in text and "every" in text
 
 
-def test_mixing_info_has_modal_and_so_keys():
-    assert "modal" in _MIXING_INFO and "so" in _MIXING_INFO
-    # The classical connective set is what the modal/so same-level group forbids mixing.
-    assert _MIXING_INFO["modal"][0] == {"∧", "∨", "⊕"}
-    assert _MIXING_INFO["so"][0] == {"∧", "∨", "⊕"}
+def test_mixing_info_of_the_modal_and_the_second_order_mode():
+    # The classical connective set is what the modal/so same-level group forbids mixing. The
+    # concessive connective Ⓒ is one of them in every classical mode.
+    assert mixing_info("modal")[0] == {"∧", "∨", "⊕", "Ⓒ"}
+    assert mixing_info("so")[0] == {"∧", "∨", "⊕", "Ⓒ"}

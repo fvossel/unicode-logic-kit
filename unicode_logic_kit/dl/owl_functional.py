@@ -18,6 +18,12 @@ Supported fragment (ALCHQ — this kit's DL fragment, see
 :mod:`unicode_logic_kit.dl.tableau`'s module docstring for the RBox/counting
 machinery this reduces to):
 
+    - **Comments**: ``#`` to the end of the line, wherever white space may stand
+      (OWL 2 Structural Specification §2.1), as the OWL API writes them above
+      its axiom blocks. A comment is skipped, so an axiom that is commented out
+      is not in the result. Inside ``<...>`` and inside a quoted string a ``#``
+      is an ordinary character, and it ends a bare word, so a name that holds
+      one is written ``<A#1>``;
     - **Document shell**: zero or more ``Prefix(pfx:=<iri>)`` lines (parsed and
       discarded — see "IRIs and names" below), then one
       ``Ontology(<iri>? <version-iri>? axiom*)`` wrapper (both IRIs optional and,
@@ -28,9 +34,10 @@ machinery this reduces to):
       ``<http://www.w3.org/2002/07/owl#Thing>``/``...#Nothing``);
       ``ObjectIntersectionOf(CE CE+)``, ``ObjectUnionOf(CE CE+)`` (n-ary,
       folding **left** into the binary :class:`~unicode_logic_kit.dl.concepts.And`/
-      :class:`~unicode_logic_kit.dl.concepts.Or` AST, matching
-      :mod:`unicode_logic_kit.dl.owl_manchester`'s documented left-fold for
-      ``and``/``or`` chains); ``ObjectComplementOf(CE)``;
+      :class:`~unicode_logic_kit.dl.concepts.Or` AST, as
+      :mod:`unicode_logic_kit.dl.owl_manchester` folds an ``and``/``or`` chain; a
+      list of more than 32 operands folds balanced instead, so that a long flat
+      list is not a deep tree); ``ObjectComplementOf(CE)``;
       ``ObjectSomeValuesFrom(OPE CE)``, ``ObjectAllValuesFrom(OPE CE)``,
       ``ObjectHasValue(OPE a)`` (a value restriction ->
       :class:`~unicode_logic_kit.dl.concepts.HasValue`, a concept kind of its own
@@ -132,7 +139,7 @@ literal in this syntax (it is in Manchester Syntax) and is a syntax error.
 A whole ontology, with the refusals as data
 --------------------------------------------
 :func:`parse_owl_functional` is STRICT: it raises on the FIRST construct
-outside the fragment, so a real ontology carrying one ``DataPropertyRange``
+outside the fragment, so a real ontology carrying one ``HasKey``
 yields no TBox at all. :func:`parse_owl_functional_axioms` is the per-axiom
 reader — one tokenization, one pass, recovering at AXIOM boundaries — and
 returns an :class:`OwlFunctionalResult` holding the TBox/ABox it could build
@@ -160,7 +167,8 @@ containing ``"://"`` (i.e., shaped like an absolute IRI with a network scheme) i
 wrapped back in ``<...>``; every other name is written bare when the tokenizer
 reads it as ONE plain word, and in ``<...>`` otherwise. The brackets are the
 syntax's own escape and carry ANY name that has no ``>`` in it — whitespace, the
-structural characters ``()=<>"``, the empty name, a name spelled like a keyword
+structural characters ``()=<>"``, the ``#`` that would open a comment, the empty
+name, a name spelled like a keyword
 the reader dispatches on (``ObjectUnionOf``, ``Annotation``, ...) and an
 anonymous-individual label (``_:x``) alike — because the reader takes everything
 up to the first ``>`` for one name. So
@@ -296,21 +304,25 @@ way back in — loudly, never as a different knowledge base.
 import functools
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from .concepts import (
     Concept, Top, Bottom, Atomic, Not, And, Or, Exists, ForAll, AtLeast, AtMost,
     InverseRole, Nominal, HasValue, DataExists, DataForAll, DataHasValue,
-    DataAtLeast, DataAtMost, DATA_CONCEPTS,
+    DataAtLeast, DataAtMost, DATA_CONCEPTS, builtin_class,
 )
 from .datatypes import (
     DataRange, Datatype, DatatypeRestriction, DataOneOf, DataComplementOf,
     DataIntersectionOf, DataUnionOf, Literal, UnsupportedDatatypeError,
     is_builtin_datatype, render_datarange_fs, render_literal_fs,
 )
+from ._folding import fold_chain
+from ._lexical import (
+    COMMENT_START, end_of_comment, end_of_word, is_node_id, natural_number,
+)
 from .tableau import (
     TBox, ABox, RESERVED_TOP_ROLES, is_tautological_role_inclusion,
-    reserved_role, _reject_abox_roles, _reject_concept_roles_deep,
+    reserved_role, _COMPARISON_ROLE_NAMES, _comparison_name_message, _reject_abox_roles, _reject_concept_roles_deep,
     _tbox_class_expressions, _validate_data_box, _validate_role_box,
 )
 from .translate import _collect_vocabulary
@@ -372,9 +384,11 @@ class OwlFunctionalUnsupportedError(OwlFunctionalSyntaxError):
 # maximal run of everything else -- prefixed names, plain names, and every
 # axiom/class-expression keyword alike; keywords are matched by exact string
 # comparison in the parser, not pre-classified here, since the grammar is a
-# flat prefix S-expression with no infix operators to disambiguate).
+# flat prefix S-expression with no infix operators to disambiguate). A comment
+# (dl._lexical.COMMENT_START to the end of the line) is skipped like white space.
 # --------------------------------------------------------------------------- #
 
+#: The characters that end a bare word because each starts a token of its own.
 _STRUCT_CHARS = set("()=<>\"")
 
 # A Token is (type: str, value: str, pos: int).
@@ -383,7 +397,9 @@ _Token = Tuple[str, str, int]
 
 def _tokenize(text: str) -> List[_Token]:
     """Split ``text`` into structural/IRI/string/word tokens plus a trailing
-    EOF sentinel (whose ``pos`` is ``len(text)``, for error messages).
+    EOF sentinel (whose ``pos`` is ``len(text)``, for error messages). White
+    space and comments separate tokens and are dropped; what a comment holds (a
+    parenthesis, a quote, a whole axiom) is never looked at.
     """
     tokens: List[_Token] = []
     i, n = 0, len(text)
@@ -391,6 +407,9 @@ def _tokenize(text: str) -> List[_Token]:
         ch = text[i]
         if ch.isspace():
             i += 1
+            continue
+        if ch == COMMENT_START:
+            i = end_of_comment(text, i)
             continue
         if ch == "(":
             tokens.append(("LPAREN", ch, i))
@@ -436,8 +455,7 @@ def _tokenize(text: str) -> List[_Token]:
             raise OwlFunctionalSyntaxError(
                 f"parse_owl_functional: unexpected '>' at position {i} in {text!r}")
         start = i
-        while i < n and not text[i].isspace() and text[i] not in _STRUCT_CHARS:
-            i += 1
+        i = end_of_word(text, start, _STRUCT_CHARS)
         tokens.append(("WORD", text[start:i], start))
     tokens.append(("EOF", "", n))
     return tokens
@@ -450,15 +468,57 @@ def _tokenize(text: str) -> List[_Token]:
 #: The longest document a message quotes in full (see ``_Parser._where``).
 _QUOTED_DOCUMENT_LIMIT = 2000
 
-_TOP_SPELLINGS = {"owl:Thing", "http://www.w3.org/2002/07/owl#Thing"}
-_BOTTOM_SPELLINGS = {"owl:Nothing", "http://www.w3.org/2002/07/owl#Nothing"}
+def _exactly(at_least, at_most):
+    """``n P F`` as the conjunction ``ExactCardinality`` abbreviates."""
+    return lambda n, prop, filler: And(at_least(n, prop, filler), at_most(n, prop, filler))
+
+
+#: The class expressions the reader builds: ``keyword -> (shape of the arguments, what
+#: they are handed to)``. The reader dispatches on this table and on nothing else, and
+#: the writer brackets every name that is a key of it (:data:`_NAME_KEYWORDS`), so a
+#: keyword cannot be known to the one and not to the other.
+_CLASS_EXPRESSIONS: Dict[str, Tuple[str, Callable[..., Concept]]] = {
+    "ObjectIntersectionOf": ("operands", And),
+    "ObjectUnionOf": ("operands", Or),
+    "ObjectComplementOf": ("operand", Not),
+    "ObjectSomeValuesFrom": ("restriction", Exists),
+    "ObjectAllValuesFrom": ("restriction", ForAll),
+    # ObjectHasValue(OPE Individual) is a concept kind of its own, NOT Exists(role,
+    # Nominal(individual)): the two are distinct OWL 2 structural objects
+    # (ObjectSomeValuesFrom(r ObjectOneOf(a)) is the other one, and still refused), and
+    # folding them together would break the round-trip guarantee for whichever lost.
+    # See dl.concepts.HasValue.
+    "ObjectHasValue": ("value", HasValue),
+    "ObjectMinCardinality": ("cardinality", AtLeast),
+    "ObjectMaxCardinality": ("cardinality", AtMost),
+    "ObjectExactCardinality": ("cardinality", _exactly(AtLeast, AtMost)),
+    "DataSomeValuesFrom": ("data restriction", DataExists),
+    "DataAllValuesFrom": ("data restriction", DataForAll),
+    "DataHasValue": ("data value", DataHasValue),
+    "DataMinCardinality": ("data cardinality", DataAtLeast),
+    "DataMaxCardinality": ("data cardinality", DataAtMost),
+    "DataExactCardinality": ("data cardinality", _exactly(DataAtLeast, DataAtMost)),
+}
+
+#: The same for the data ranges.
+_DATA_RANGES: Dict[str, Tuple[str, Callable[..., DataRange]]] = {
+    "DataIntersectionOf": ("operands", DataIntersectionOf),
+    "DataUnionOf": ("operands", DataUnionOf),
+    "DataComplementOf": ("operand", DataComplementOf),
+    "DataOneOf": ("literals", DataOneOf),
+    "DatatypeRestriction": ("facets", DatatypeRestriction),
+}
+
+#: The words the reader looks for in front of an object property or an axiom's first
+#: argument.
+_INVERSE, _CHAIN, _ANNOTATION = "ObjectInverseOf", "ObjectPropertyChain", "Annotation"
 
 # Class-expression keywords rejected outright (outside ALCHQ), keyed by their
 # OWL name -> a human-readable phrase naming the construct for the error message.
 _REJECTED_CE = {
     "ObjectHasSelf": "Self restrictions (ObjectHasSelf)",
     "ObjectOneOf": "nominal concepts (ObjectOneOf)",
-    "ObjectInverseOf": "inverse object properties (ObjectInverseOf)",
+    _INVERSE: "inverse object properties (ObjectInverseOf)",
 }
 
 # The seven OWL 2 object-property CHARACTERISTIC axioms, each a one-role
@@ -491,26 +551,12 @@ _ANNOTATION_PROPERTY_AXIOMS = frozenset({
 })
 
 
-#: The keywords that start a data range: a word like these in a position that
-#: wants a datatype NAME is a mistake worth naming, not a datatype called that.
-_DATA_RANGE_KEYWORDS = frozenset({
-    "DataIntersectionOf", "DataUnionOf", "DataComplementOf", "DataOneOf",
-    "DatatypeRestriction",
-})
-
-#: Every bare word the reader takes for a KEYWORD where a name could stand: the
-#: class-expression keywords, the data-range keywords, ``ObjectInverseOf`` (an
-#: object property expression) and ``Annotation`` (skipped in front of every
-#: axiom's first argument). A name spelled like one of them is written in angle
+#: Every bare word the reader takes for a KEYWORD where a name could stand: the keys of
+#: the tables it dispatches on, and the three words it looks for in front of an argument.
+#: A name spelled like one of them is written in angle
 #: brackets, which the reader takes for a name whatever it says.
-_NAME_KEYWORDS = frozenset({
-    "ObjectIntersectionOf", "ObjectUnionOf", "ObjectComplementOf",
-    "ObjectSomeValuesFrom", "ObjectAllValuesFrom", "ObjectHasValue",
-    "ObjectMinCardinality", "ObjectMaxCardinality", "ObjectExactCardinality",
-    "DataSomeValuesFrom", "DataAllValuesFrom", "DataHasValue",
-    "DataMinCardinality", "DataMaxCardinality", "DataExactCardinality",
-    "Annotation",
-}) | frozenset(_REJECTED_CE) | _DATA_RANGE_KEYWORDS
+_NAME_KEYWORDS = (frozenset(_CLASS_EXPRESSIONS) | frozenset(_REJECTED_CE)
+                  | frozenset(_DATA_RANGES) | {_INVERSE, _CHAIN, _ANNOTATION})
 
 
 def _unescape_string(raw: str) -> str:
@@ -628,6 +674,12 @@ class _Parser:
             f"{what} is not supported — outside ALCHQ (this kit's DL fragment), "
             f"found {tok[1]!r} at position {tok[2]}", tok[1], tok[2])
 
+    def _reject_node_id(self, tok: _Token) -> None:
+        """Refuse a bare ``_:x`` by name, whatever the position wants: it is the
+        label of an anonymous individual and never a name."""
+        if is_node_id(tok[1]):
+            self._reject("anonymous individuals ('_:nodeID')", tok)
+
     # -- names: full IRIs ('<...>') and prefixed/plain names, taken verbatim -- #
 
     def _parse_name(self) -> str:
@@ -636,8 +688,7 @@ class _Parser:
             self._advance()
             return tok[1]
         if tok[0] == "WORD":
-            if tok[1].startswith("_:"):
-                self._reject("anonymous individuals ('_:nodeID')", tok)
+            self._reject_node_id(tok)
             self._advance()
             return tok[1]
         found = "end of input" if tok[0] == "EOF" else f"{tok[1]!r}"
@@ -660,7 +711,7 @@ class _Parser:
         refused there, and so is a nested ``ObjectInverseOf``.
         """
         tok = self._peek()
-        if tok[0] == "WORD" and tok[1] == "ObjectInverseOf":
+        if tok[0] == "WORD" and tok[1] == _INVERSE:
             self._advance()
             self._expect("LPAREN", "'('")
             inner = self._parse_object_property_expression()
@@ -681,8 +732,8 @@ class _Parser:
         as a no-op.
         """
         tok = self._peek()
-        if tok[0] == "WORD" and tok[1] == "ObjectInverseOf":
-            self._reject(_REJECTED_CE["ObjectInverseOf"], tok)
+        if tok[0] == "WORD" and tok[1] == _INVERSE:
+            self._reject(_REJECTED_CE[_INVERSE], tok)
         name = self._parse_name()
         if not allow_reserved:
             self._check_role_name(name, "a role position", tok[2])
@@ -704,8 +755,13 @@ class _Parser:
         built-in property name is valid OWL 2 that this fragment has no reading
         for, which is exactly the class
         :func:`parse_owl_functional_axioms` recovers from. Without that, one
-        such axiom would abort a whole-document read.
+        such axiom would abort a whole-document read. The name of a comparison atom
+        of the first-order image (``≤``, written bare or as ``<=>``) is refused here for
+        the same reason: every route refuses it as a role.
         """
+        if role in _COMPARISON_ROLE_NAMES:
+            raise self._unsupported(
+                _comparison_name_message(axiom, role), role, position)
         builtin = reserved_role(role)
         if builtin is None:
             return
@@ -735,9 +791,13 @@ class _Parser:
                       "kit does not have it")
         else:
             what = "the empty property (it relates no pair at all)"
+            # An object restriction over a data property would make it an object
+            # property too, which every image of the knowledge base refuses.
+            empty = ("DataMaxCardinality(0 P)" if builtin_is_data else
+                     "ObjectAllValuesFrom(P owl:Nothing)")
             remedy = ("An inclusion OUT OF it is a tautology and IS accepted, "
                       "as a no-op; 'P is empty' is the concept inclusion "
-                      "SubClassOf(owl:Thing ObjectAllValuesFrom(P owl:Nothing))")
+                      f"SubClassOf(owl:Thing {empty})")
         raise self._unsupported(
             f"the OWL 2 BUILT-IN property {role!r} ({builtin} — {what}) in "
             f"{axiom} is not supported — outside ALCHQ (this kit's DL "
@@ -771,7 +831,7 @@ class _Parser:
 
     def _parse_datatype_name(self) -> str:
         tok = self._peek()
-        if tok[0] == "WORD" and tok[1] in _DATA_RANGE_KEYWORDS:
+        if tok[0] == "WORD" and tok[1] in _DATA_RANGES:
             raise self._error(
                 f"expected a datatype name but found the data range "
                 f"{tok[1]!r} at position {tok[2]}")
@@ -828,6 +888,7 @@ class _Parser:
             self._advance()
             rest = nxt[1][2:]
             if rest:
+                self._reject_node_id(("WORD", rest, nxt[2] + 2))
                 datatype = rest
             else:
                 iri = self._peek()
@@ -868,50 +929,37 @@ class _Parser:
             raise self._error(
                 f"expected a data range but found {found} at position {tok[2]}")
         word = tok[1]
-        if word in ("DataIntersectionOf", "DataUnionOf"):
+        if word in _DATA_RANGES:
+            shape, build = _DATA_RANGES[word]
             self._advance()
             self._expect("LPAREN", "'('")
-            ranges: List[DataRange] = []
+            if shape == "operand":
+                inner = self._parse_data_range()
+                self._expect("RPAREN", "')'")
+                return build(inner)
+            base = self._parse_datatype_name() if shape == "facets" else ""
+            parts: List[object] = []
             while self._peek()[0] != "RPAREN":
-                ranges.append(self._parse_data_range())
+                if shape == "operands":
+                    parts.append(self._parse_data_range())
+                elif shape == "literals":
+                    parts.append(self._parse_literal())
+                else:
+                    facet = self._parse_name()
+                    parts.append((facet, self._parse_literal()))
             self._expect("RPAREN", "')'")
-            if len(ranges) < 2:
-                raise self._error(f"{word} expects at least 2 data ranges, "
-                                  f"found {len(ranges)}")
-            return (DataIntersectionOf if word == "DataIntersectionOf"
-                    else DataUnionOf)(tuple(ranges))
-        if word == "DataComplementOf":
-            self._advance()
-            self._expect("LPAREN", "'('")
-            inner = self._parse_data_range()
-            self._expect("RPAREN", "')'")
-            return DataComplementOf(inner)
-        if word == "DataOneOf":
-            self._advance()
-            self._expect("LPAREN", "'('")
-            values: List[Literal] = []
-            while self._peek()[0] != "RPAREN":
-                values.append(self._parse_literal())
-            self._expect("RPAREN", "')'")
-            if not values:
-                raise self._error("DataOneOf expects at least 1 literal, found 0")
-            return DataOneOf(tuple(values))
-        if word == "DatatypeRestriction":
-            self._advance()
-            self._expect("LPAREN", "'('")
-            base = self._parse_datatype_name()
-            facets: List[Tuple[str, Literal]] = []
-            while self._peek()[0] != "RPAREN":
-                facet = self._parse_name()
-                facets.append((facet, self._parse_literal()))
-            self._expect("RPAREN", "')'")
-            if not facets:
-                raise self._error("DatatypeRestriction expects at least one "
-                                  "(facet literal) pair, found none")
-            first_facet = facets[0][0]
-            return self._datatype_construct(
-                lambda: DatatypeRestriction(Datatype(base), tuple(facets)),
-                first_facet, tok[2])
+            if shape == "facets":
+                if not parts:
+                    raise self._error("DatatypeRestriction expects at least one "
+                                      "(facet literal) pair, found none")
+                return self._datatype_construct(
+                    lambda: build(Datatype(base), tuple(parts)), parts[0][0], tok[2])
+            minimum, what = (2, "data ranges") if shape == "operands" else (1, "literal")
+            if len(parts) < minimum:
+                raise self._error(f"{word} expects at least {minimum} {what}, "
+                                  f"found {len(parts)}")
+            return build(tuple(parts))
+        self._reject_node_id(tok)
         self._advance()
         if self._peek()[0] == "LPAREN":
             raise self._unsupported(
@@ -973,10 +1021,9 @@ class _Parser:
         return individuals
 
     def _name_to_class_expression(self, name: str, position: int = -1) -> Concept:
-        if name in _TOP_SPELLINGS:
-            return Top()
-        if name in _BOTTOM_SPELLINGS:
-            return Bottom()
+        builtin = builtin_class(name)
+        if builtin is not None:
+            return builtin
         if is_builtin_datatype(name):
             # One reading policy for both OWL readers: Manchester refuses this
             # by name ("is a DATATYPE, not a class"); reading it here as an
@@ -994,7 +1041,7 @@ class _Parser:
         ``owl:Nothing`` (either spelling) -- the mirror of the refusal above: a
         class is not a data range, and a datatype of that name would be the
         class's own predicate."""
-        if name in _TOP_SPELLINGS or name in _BOTTOM_SPELLINGS:
+        if builtin_class(name) is not None:
             raise self._unsupported(
                 f"{name!r} (at position {position}) is a CLASS, not a data range "
                 f"— OWL 2 does not let one name be both. The data domain's own "
@@ -1020,7 +1067,7 @@ class _Parser:
                     "unexpected end of input while skipping a parenthesised group")
 
     def _skip_leading_annotations(self) -> None:
-        while self._peek()[0] == "WORD" and self._peek()[1] == "Annotation":
+        while self._peek()[0] == "WORD" and self._peek()[1] == _ANNOTATION:
             self._advance()
             self._skip_balanced_parens()
 
@@ -1045,95 +1092,39 @@ class _Parser:
             word = tok[1]
             if word in _REJECTED_CE:
                 self._reject(_REJECTED_CE[word], tok)
-            if word == "ObjectIntersectionOf":
+            if word in _CLASS_EXPRESSIONS:
+                shape, build = _CLASS_EXPRESSIONS[word]
                 self._advance()
                 self._expect("LPAREN", "'('")
-                ces = self._parse_ce_list(2, "ObjectIntersectionOf")
-                return _fold_left(And, ces)
-            if word == "ObjectUnionOf":
-                self._advance()
-                self._expect("LPAREN", "'('")
-                ces = self._parse_ce_list(2, "ObjectUnionOf")
-                return _fold_left(Or, ces)
-            if word == "ObjectComplementOf":
-                self._advance()
-                self._expect("LPAREN", "'('")
-                ce = self.parse_class_expression()
+                if shape == "operands":
+                    return fold_chain(build, self._parse_ce_list(2, word))
+                arguments: List[object] = []
+                if shape in ("cardinality", "data cardinality"):
+                    arguments.append(self._expect_nonneg_int())
+                if shape.startswith("data"):
+                    arguments.append(self._parse_data_property_expression())
+                elif shape != "operand":
+                    arguments.append(self._parse_object_property_expression())
+                if shape == "value":
+                    arguments.append(self._parse_name())
+                elif shape == "data value":
+                    arguments.append(self._parse_literal())
+                elif shape == "data cardinality" and self._peek()[0] == "RPAREN":
+                    # the data range is OPTIONAL, defaulting to rdfs:Literal -- the
+                    # data twin of the object cardinalities' owl:Thing default
+                    arguments.append(Datatype("rdfs:Literal"))
+                elif shape.startswith("data"):
+                    arguments.append(self._parse_data_range())
+                elif shape == "cardinality" and self._peek()[0] == "RPAREN":
+                    arguments.append(Top())
+                else:
+                    arguments.append(self.parse_class_expression())
                 self._expect("RPAREN", "')'")
-                return Not(ce)
-            if word == "ObjectSomeValuesFrom":
-                self._advance()
-                self._expect("LPAREN", "'('")
-                role = self._parse_object_property_expression()
-                ce = self.parse_class_expression()
-                self._expect("RPAREN", "')'")
-                return Exists(role, ce)
-            if word == "ObjectAllValuesFrom":
-                self._advance()
-                self._expect("LPAREN", "'('")
-                role = self._parse_object_property_expression()
-                ce = self.parse_class_expression()
-                self._expect("RPAREN", "')'")
-                return ForAll(role, ce)
-            if word == "ObjectHasValue":
-                # ObjectHasValue(OPE Individual) -- its own concept kind, NOT
-                # Exists(role, Nominal(individual)): the two are distinct OWL 2
-                # structural objects (ObjectSomeValuesFrom(r ObjectOneOf(a)) is
-                # the other one, and still refused), and folding them together
-                # would break the round-trip guarantee for whichever lost. See
-                # dl.concepts.HasValue.
-                self._advance()
-                self._expect("LPAREN", "'('")
-                role = self._parse_object_property_expression()
-                individual = self._parse_name()
-                self._expect("RPAREN", "')'")
-                return HasValue(role, individual)
-            if word in ("DataSomeValuesFrom", "DataAllValuesFrom"):
-                self._advance()
-                self._expect("LPAREN", "'('")
-                prop = self._parse_data_property_expression()
-                datarange = self._parse_data_range()
-                self._expect("RPAREN", "')'")
-                return (DataExists if word == "DataSomeValuesFrom"
-                        else DataForAll)(prop, datarange)
-            if word == "DataHasValue":
-                self._advance()
-                self._expect("LPAREN", "'('")
-                prop = self._parse_data_property_expression()
-                value = self._parse_literal()
-                self._expect("RPAREN", "')'")
-                return DataHasValue(prop, value)
-            if word in ("DataMinCardinality", "DataMaxCardinality", "DataExactCardinality"):
-                self._advance()
-                self._expect("LPAREN", "'('")
-                n = self._expect_nonneg_int()
-                prop = self._parse_data_property_expression()
-                # the data range is OPTIONAL, defaulting to rdfs:Literal -- the
-                # data twin of the object cardinalities' owl:Thing default
-                datarange = (self._parse_data_range() if self._peek()[0] != "RPAREN"
-                             else Datatype("rdfs:Literal"))
-                self._expect("RPAREN", "')'")
-                if word == "DataMinCardinality":
-                    return DataAtLeast(n, prop, datarange)
-                if word == "DataMaxCardinality":
-                    return DataAtMost(n, prop, datarange)
-                return And(DataAtLeast(n, prop, datarange),
-                           DataAtMost(n, prop, datarange))      # ExactCardinality
-            if word in ("ObjectMinCardinality", "ObjectMaxCardinality", "ObjectExactCardinality"):
-                self._advance()
-                self._expect("LPAREN", "'('")
-                n = self._expect_nonneg_int()
-                role = self._parse_object_property_expression()
-                filler = self.parse_class_expression() if self._peek()[0] != "RPAREN" else Top()
-                self._expect("RPAREN", "')'")
-                if word == "ObjectMinCardinality":
-                    return AtLeast(n, role, filler)
-                if word == "ObjectMaxCardinality":
-                    return AtMost(n, role, filler)
-                return And(AtLeast(n, role, filler), AtMost(n, role, filler))   # ExactCardinality
+                return build(*arguments)
             # Not a recognised class-expression keyword: an atomic name, UNLESS
             # it is immediately followed by '(' -- an unknown/unsupported
             # construct, not a bare name that merely happens to precede one.
+            self._reject_node_id(tok)
             self._advance()
             if self._peek()[0] == "LPAREN":
                 raise self._unsupported(
@@ -1153,9 +1144,10 @@ class _Parser:
 
     def _expect_nonneg_int(self) -> int:
         tok = self._peek()
-        if tok[0] == "WORD" and tok[1].isdigit():
+        n = natural_number(tok[1]) if tok[0] == "WORD" else None
+        if n is not None:
             self._advance()
-            return int(tok[1])
+            return n
         found = "end of input" if tok[0] == "EOF" else f"{tok[1]!r}"
         raise self._error(
             f"expected a non-negative integer but found {found} at position {tok[2]}")
@@ -1230,7 +1222,7 @@ class _Parser:
             self._expect("LPAREN", "'('")
             self._skip_leading_annotations()
             chain_tok = self._peek()
-            if chain_tok[0] == "WORD" and chain_tok[1] == "ObjectPropertyChain":
+            if chain_tok[0] == "WORD" and chain_tok[1] == _CHAIN:
                 self._advance()
                 self._expect("LPAREN", "'('")
                 chain: List[str] = []
@@ -1269,7 +1261,7 @@ class _Parser:
             tbox.add_role_inclusion(sub_role, sup_role)
             return None
 
-        if word == "ObjectPropertyChain":
+        if word == _CHAIN:
             # Legal OWL 2 only INSIDE SubObjectPropertyOf (handled above);
             # on its own it is not an axiom at all.
             self._advance()
@@ -1619,7 +1611,7 @@ class RefusedAxiom:
 
     * ``keyword`` — the OWL keyword that was refused. For a construct nested
       inside an otherwise-supported axiom this is the INNER one
-      (``SubClassOf(A DataHasValue(d "1"))`` refuses as ``"DataHasValue"``),
+      (``SubClassOf(A ObjectHasSelf(r))`` refuses as ``"ObjectHasSelf"``),
       because that is the construct a caller would have to add support for.
     * ``position`` — its 0-based character offset in the input text.
     * ``text`` — the refused AXIOM's own source slice, keyword through its
@@ -1757,16 +1749,6 @@ class OwlFunctionalResult:
         }
 
 
-def _fold_left(ctor, items: List[Concept]) -> Concept:
-    """Fold ``items`` into ``ctor`` left-associatively (see the module
-    docstring's "Supported fragment" note on ``ObjectIntersectionOf``/``ObjectUnionOf``).
-    """
-    acc = items[0]
-    for item in items[1:]:
-        acc = ctor(acc, item)
-    return acc
-
-
 # --------------------------------------------------------------------------- #
 # Public parsing API.
 # --------------------------------------------------------------------------- #
@@ -1824,7 +1806,7 @@ def parse_owl_functional_axioms(text: str) -> OwlFunctionalResult:
 
     The entry point for a real ontology. :func:`parse_owl_functional` raises as
     soon as it meets a construct it has no reading for, so a document with one
-    ``DataPropertyRange`` yields nothing at all; this returns everything it
+    ``HasKey`` yields nothing at all; this returns everything it
     could read plus a :class:`RefusedAxiom` per axiom it could not, each naming
     the construct, its offset and its own source text. House rule: an
     unsupported fragment is refused LOUDLY, by name — never approximated and
@@ -1844,8 +1826,8 @@ def parse_owl_functional_axioms(text: str) -> OwlFunctionalResult:
         An :class:`OwlFunctionalResult`. ``doc.to_kb()`` is the FOL image (==
         ``dl.kb_to_fol(doc.tbox, doc.abox)``), whose ``premises`` /
         ``tbox_premises`` are what ``api.prove`` wants;
-        ``dl.abox_consistent(doc.tbox and doc.abox)`` is the in-house tableau
-        over the SAME object, and the two must agree.
+        ``dl.abox_consistent(doc.abox, doc.tbox)`` asks the in-house tableau
+        about the SAME knowledge base, and the two must agree.
 
     Raises:
         OwlFunctionalSyntaxError: on MALFORMED input only — an unterminated
@@ -1918,7 +1900,7 @@ def _is_one_word(name: str) -> bool:
     except OwlFunctionalSyntaxError:
         return False
     return (len(tokens) == 2 and tokens[0][0] == "WORD" and tokens[0][1] == name
-            and name not in _NAME_KEYWORDS and not name.startswith("_:"))
+            and name not in _NAME_KEYWORDS and not is_node_id(name))
 
 
 @functools.lru_cache(maxsize=8192)

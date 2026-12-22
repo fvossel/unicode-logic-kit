@@ -74,8 +74,9 @@ def test_a_non_finite_float_is_kept_and_refused_by_name_when_it_is_written(value
 
 
 def test_a_bool_is_not_read_as_a_number():
-    # Number(True) is kept as it is (the routes that need an integer refuse a bool by name).
-    assert Number(True).value is True
+    # Kept as it is, Number(True) would equal Number(1), print as True and be written as 1.
+    with pytest.raises(ValueError, match="bool"):
+        Number(True)
 
 
 _GRID = [0, 0.0, -0.0, 1, 1.0, -1, -1.0, 2.5, 2.50, -2.5, 0.1, 1e-07, 1e16, 10 ** 16, 1e22, 10 ** 22,

@@ -395,7 +395,8 @@ clean.to_unicode_str()                     # → 'HttpexampleorgThing(c_a)'
 p.parse(clean.to_unicode_str()) == clean   # True   (now it round-trips)
 ```
 
-Predicates become `[A-Z][a-zA-Z0-9]*`, functions a multi-letter lowercase name, and a
+Predicates (and sorts, which are unary predicates) become `[A-Z][a-zA-Z0-9]*`, functions a
+lowercase-initial alphanumeric name, and a
 single-letter or digit-bearing constant takes the explicit `c_…` form, a bare word that is no
 variable (a different name from `a`, which the mapping records; the quoted `'a'` keeps the name
 itself, in the Unicode syntax only). The returned `NameMapping` records every renaming and
@@ -407,7 +408,8 @@ mapping.constant     # → {'a': 'c_a'}
 mapping.reverse()    # → {'HttpexampleorgThing': 'http___example_org_Thing', 'c_a': 'a'}
 ```
 
-Already-legal names pass through untouched, so a clean classical formula is unchanged:
+Already-legal names pass through untouched, so a clean classical formula is unchanged. The
+truth constants `⊤` / `⊥` (`$true` / `$false`) are the logic's own and are never renamed:
 
 ```python
 f = p.parse("∀x (Human(x) → Mortal(x))")

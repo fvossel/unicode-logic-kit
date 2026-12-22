@@ -178,13 +178,15 @@ def test_casl_constant_alone():
 # Targets that refuse
 # ---------------------------------------------------------------------------
 
-def test_prolog_export_refuses_the_constants():
+def test_prolog_export_writes_the_constants_in_a_body_and_refuses_them_as_a_head():
     from unicode_logic_kit.fol.prolog_export import formula_to_prolog_clause, PrologExportError
-    with pytest.raises(PrologExportError) as info:
-        formula_to_prolog_clause(Implies(And(P, T), Atom("Q", ())))
-    assert "$true" in str(info.value)
-    with pytest.raises(PrologExportError):
-        formula_to_prolog_clause(Implies(P, F))
+    # In a body Prolog has goals for them: true always succeeds, fail never does.
+    assert formula_to_prolog_clause(Implies(And(P, T), Atom("Q", ()))) == "q :- p, true."
+    assert formula_to_prolog_clause(Implies(F, Atom("Q", ()))) == "q :- fail."
+    # No clause can define them.
+    for clause in (Implies(P, F), Implies(P, T), T, F):
+        with pytest.raises(PrologExportError, match=r"\$(true|false)"):
+            formula_to_prolog_clause(clause)
     # an ordinary clause is unchanged
     assert formula_to_prolog_clause(Implies(P, Atom("Q", ()))) == "q :- p."
 

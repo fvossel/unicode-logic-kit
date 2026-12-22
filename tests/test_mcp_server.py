@@ -2049,6 +2049,7 @@ _DL_OFF_THE_TOOL_PATH = {
     "OwlFunctionalUnsupportedError": "the OWL Functional-Style reader; no tool reads it",
     "OwlRdfXmlSyntaxError": "the OWL RDF/XML reader; no tool reads it",
     "_Refusal": "inside the OWL RDF/XML reader, which reports it as a RefusedAxiom",
+    "_NoSpelling": "inside the Manchester writer, which adds the remedy and raises a ValueError",
     "OwlReasonerError": "the external HermiT route; no dl_* tool calls it",
     "RoleBoxOmittedError": "raised by dl.kb_to_fol; no dl_* tool renders FOL",
 }

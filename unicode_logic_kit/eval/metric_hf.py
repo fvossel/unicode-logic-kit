@@ -81,7 +81,12 @@ __all__ = ["compute_fol_metrics", "FolEquivalence", "load"]
 
 def _score_pair(prediction: str, reference: str, method: str, timeout_ms: int,
                 converses=None) -> dict:
-    """Score ONE ``(prediction, reference)`` pair. Never raises.
+    """Score ONE ``(prediction, reference)`` pair.
+
+    A text that does not parse and a pair the solver level cannot decide are scores, never
+    exceptions. What :func:`~unicode_logic_kit.eval.equivalence.equivalent` refuses as a wrong
+    CALL is raised: a pair of modal formulas together with ``converses``
+    (``NotImplementedError``), an unknown ``method`` (``ValueError``).
 
     Returns ``{"parse_failure", "syntax_equal", "equivalent_true",
     "partial_credit", "solver_unknown", "method_used"}`` (all bool except
@@ -210,6 +215,11 @@ def compute_fol_metrics(predictions: List[str], references: List[str], *,
             (``"exact"``/``"canonical"``/``"predicate_align"`` — also
             checked unconditionally, matching :func:`~unicode_logic_kit.eval
             .equivalence.equivalent`'s own check for ``n >= 1``).
+        NotImplementedError: a non-empty ``converses`` and a pair that reaches
+            the solver level and is not classical (a modal formula): a declared
+            converse has no bridging axiom there, and scoring the pair without
+            it would answer another question than the caller asked. Score such
+            pairs in a call without ``converses``.
     """
     if len(predictions) != len(references):
         raise ValueError(

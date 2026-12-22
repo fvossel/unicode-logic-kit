@@ -190,8 +190,12 @@ two-or-more-character) CASL keywords; the check runs anyway, both for
 uniformity with the constant/function path and as a safety net if the kit's
 variable grammar or the keyword list ever changes) and refuses with
 :class:`ValueError` on any collision. ``spec_name`` (the ``spec <NAME> = ...``
-header) is validated separately: it must match the simple-identifier pattern
-``[A-Za-z][A-Za-z0-9_]*`` and must not itself be a keyword.
+header) is validated separately, by the same two rules.
+
+A name must also be ONE word of CASL (:data:`CASL_WORD`): groups of letters, digits and
+primes, joined by SINGLE underscores, starting with a letter. ``__`` is CASL's marker for the
+place of an argument, so ``a__b`` is read as a mixfix symbol with a place in the middle,
+and ``Part_`` is no word at all; both are refused like any other name that is not a word.
 
 Formula emission rules (exact, classical two-valued reading)
 ------------------------------------------------------------
@@ -343,7 +347,15 @@ _CASL_KEYWORDS = frozenset({
     "when", "with", "within",
 })
 
-_SIMPLE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+#: One word of CASL: what an ordinary identifier is. ``__`` is a token of its own (the place
+#: of an argument in a mixfix symbol), and no word ends in an underscore.
+CASL_WORD = r"[A-Za-z][A-Za-z0-9']*(?:_[A-Za-z0-9']+)*"
+
+_SIMPLE_ID_RE = re.compile(CASL_WORD)
+
+_NOT_A_WORD = ("is not a simple CASL identifier: a CASL word is groups of letters, digits and "
+               "primes joined by single underscores, starting with a letter ('__' marks the "
+               "place of an argument)")
 
 
 def _check_reserved(name: str, kind: str) -> None:
@@ -366,20 +378,14 @@ def _check_reserved(name: str, kind: str) -> None:
             f"CASL keyword '{name}' and cannot be emitted as an identifier."
         )
     if not _SIMPLE_ID_RE.fullmatch(name):
-        raise ValueError(
-            f"CASL export: {kind} name {name!r} is not a simple CASL "
-            "identifier matching [A-Za-z][A-Za-z0-9_]*."
-        )
+        raise ValueError(f"CASL export: {kind} name {name!r} {_NOT_A_WORD}.")
 
 
 def _validate_spec_name(name: str) -> None:
     """Refuse a ``spec_name`` that is not a simple CASL identifier, or that
     is itself a CASL keyword."""
     if not _SIMPLE_ID_RE.fullmatch(name):
-        raise ValueError(
-            f"CASL export: spec_name {name!r} is not a simple CASL "
-            "identifier matching [A-Za-z][A-Za-z0-9_]*."
-        )
+        raise ValueError(f"CASL export: spec_name {name!r} {_NOT_A_WORD}.")
     if name in _CASL_KEYWORDS:
         raise ValueError(
             f"CASL export: spec_name {name!r} collides with the reserved "

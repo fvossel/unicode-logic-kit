@@ -42,8 +42,12 @@ and with the ``dl`` route.
 The mangling is not invertible (a printed form containing a literal ``_u`` is
 indistinguishable from a mangled separator), so this module never inverts it:
 the reverse indexes are built FROM the forward map, and
-:class:`HetsSymbolCollisionError` is raised at build time if two printed forms
-mangle to the same symbol, rather than silently keeping whichever came last.
+:class:`HetsSymbolCollisionError` is raised at build time if two ENTITIES
+mangle to the same symbol, rather than silently keeping whichever came last. An
+entity is a kind and an IRI: OWL 2 lets a class, a property and an individual share an
+IRI (punning), and a class and a property of one IRI get one symbol from the rule
+above. An annotation property never stands in a formula, so it contends for no symbol
+with an entity of another kind.
 
 The 73 declarations with no TPTP symbol are a FACT, not an error
 ----------------------------------------------------------------
@@ -100,12 +104,13 @@ from __future__ import annotations
 import collections
 import re
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 # Imported rather than re-implemented ON PURPOSE: ``kit_name`` has to be what
 # tptp_input's reader actually produces for a TPTP predicate, so if that
 # convention ever changes this table changes with it instead of silently
 # desynchronising.
+from ..dl.owl_functional import _unescape_string
 from ..fol.tptp_input import _cap
 
 __all__ = [
@@ -167,8 +172,9 @@ class HetsSymbolCollisionError(RuntimeError):
     """Two declared entities mangle to the same HETS TPTP symbol.
 
     Raised when the table is BUILT, not when it is queried, and it names both
-    IRIs. The mangling ``[^A-Za-z0-9_] -> "_u"`` is not injective, so a
-    collision is possible in principle (it does not occur in OEO). Keeping
+    entities, each by its kind and IRI. The mangling ``[^A-Za-z0-9_] -> "_u"`` is not
+    injective, and it gives a class and a property of ONE IRI the same symbol, so a
+    collision is possible (it does not occur in OEO). Keeping
     whichever declaration came last would make every later lookup for the
     other entity silently answer about the wrong one — which is the kind of
     quiet wrong answer this kit refuses.
@@ -239,21 +245,43 @@ class HetsSymbolTable:
     unmapped_tptp: Tuple[str, ...]
     unexpanded_prefixes: Tuple[str, ...] = ()
 
-    def by_iri(self, iri: str) -> Optional[HetsSymbol]:
-        """The entity with this full IRI, or ``None``."""
-        return self._index("iri").get(iri)
+    def by_iri(self, iri: str, *, kind: Optional[str] = None) -> Optional[HetsSymbol]:
+        """The entity with this full IRI, or ``None``.
 
-    def by_printed(self, printed: str) -> Optional[HetsSymbol]:
-        """The entity with this printed (possibly CURIE) name, or ``None``."""
-        return self._index("printed").get(printed)
+        A class, a property and an individual may share an IRI. Where they do, ``kind``
+        (``"Class"``, ``"Individual"``, ...) says which one is meant, and a lookup
+        without it raises ``ValueError`` naming them instead of picking one.
+        """
+        return self._look_up("iri", iri, kind)
+
+    def by_printed(self, printed: str, *, kind: Optional[str] = None) -> Optional[HetsSymbol]:
+        """The entity with this printed (possibly CURIE) name, or ``None``; ``kind`` as in
+        :meth:`by_iri`."""
+        return self._look_up("printed", printed, kind)
 
     def by_tptp_name(self, name: str) -> Optional[HetsSymbol]:
-        """The entity behind this HETS TPTP symbol, or ``None``."""
-        return self._index("tptp_name").get(name)
+        """The entity behind this HETS TPTP symbol, or ``None``. One entity at most: the
+        table is not built when two contend for a symbol, and an annotation property,
+        which no formula mentions, gives way to an entity of another kind."""
+        return self._behind("tptp_name", name)
 
     def by_kit_name(self, name: str) -> Optional[HetsSymbol]:
-        """The entity behind this kit predicate/function name, or ``None``."""
-        return self._index("kit_name").get(name)
+        """The entity behind this kit predicate/function name, or ``None``; one at most,
+        as in :meth:`by_tptp_name`."""
+        return self._behind("kit_name", name)
+
+    def _look_up(self, field: str, key: str, kind: Optional[str]) -> Optional[HetsSymbol]:
+        found = [s for s in self._index(field).get(key, ()) if kind is None or s.kind == kind]
+        if len(found) > 1:
+            raise ValueError(
+                f"hets: {len(found)} declared entities share {key!r}: "
+                f"{', '.join(f'the {s.kind} {s.printed}' for s in found)}. Say which one with "
+                f"kind=<kind>, or read them all from .symbols.")
+        return found[0] if found else None
+
+    def _behind(self, field: str, name: str) -> Optional[HetsSymbol]:
+        contenders = _contenders(self._index(field).get(name, ()))
+        return contenders[0] if contenders else None
 
     def by_label(self, label: str, *, lang: str = "en") -> Tuple[HetsSymbol, ...]:
         """Every entity carrying this ``rdfs:label`` in this language.
@@ -266,7 +294,7 @@ class HetsSymbolTable:
         return tuple(symbol for symbol in self.symbols
                      if (label, lang) in symbol.labels)
 
-    def _index(self, field: str) -> Dict[str, HetsSymbol]:
+    def _index(self, field: str) -> Dict[str, List[HetsSymbol]]:
         # Built lazily from the forward map and cached on the (frozen)
         # instance via object.__setattr__ -- never by inverting the mangling,
         # which is not injective.
@@ -275,24 +303,42 @@ class HetsSymbolTable:
             cache = {}
             object.__setattr__(self, "_indexes", cache)
         if field not in cache:
-            cache[field] = {getattr(s, field): s for s in self.symbols}
+            index: Dict[str, List[HetsSymbol]] = {}
+            seen = set()
+            for symbol in self.symbols:
+                if (symbol.kind, symbol.printed) not in seen:     # declared twice is one entity
+                    seen.add((symbol.kind, symbol.printed))
+                    index.setdefault(getattr(symbol, field), []).append(symbol)
+            cache[field] = index
         return cache[field]
+
+
+def _contenders(sharing: Iterable[HetsSymbol]) -> List[HetsSymbol]:
+    """Those of the entities that share a TPTP symbol which a formula over it can be
+    about: all but the annotation properties, unless there is nothing else."""
+    sharing = list(sharing)
+    return [s for s in sharing if s.kind != "AnnotationProperty"] or sharing
 
 
 @dataclass(frozen=True)
 class UntranslatedAxiom:
-    """One ``/dg`` axiom with no formula in the TPTP translation.
+    """One ``/dg`` axiom with no formula in the TPTP translation, or none that can be
+    found.
 
     Fields:
 
     * ``name`` — the ``/dg`` axiom item name, ``"Ax4027"``.
     * ``owl`` — the axiom's OWL functional-syntax text, verbatim.
     * ``kind`` — its leading functor, ``"DataPropertyRange"``.
+    * ``unmatched`` — ``True`` when :attr:`name` is not of the form ``Ax<N>``. The number
+      is what a formula is found by, so for this axiom it is not known whether it was
+      translated: it is reported because it is not accounted for.
     """
 
     name: str
     owl: str
     kind: str
+    unmatched: bool = False
 
 
 def hets_prefixes(theory_text: str) -> Dict[str, str]:
@@ -386,7 +432,8 @@ def _labels_by_subject(axioms) -> Dict[str, Tuple[Tuple[str, str], ...]]:
         match = _LABEL_AXIOM.match(axiom.get("Axiom", "").strip())
         if match:
             subject, label, lang = match.groups()
-            found[subject].append((label, lang or ""))
+            # The label is the text the literal denotes, not its spelling.
+            found[subject].append((_unescape_string(label), lang or ""))
     return {subject: tuple(pairs) for subject, pairs in found.items()}
 
 
@@ -410,7 +457,8 @@ def hets_symbol_table(dg: Mapping, tptp: str, *,
         A :class:`HetsSymbolTable`.
 
     Raises:
-        HetsSymbolCollisionError: two declarations mangle to one symbol.
+        HetsSymbolCollisionError: two entities mangle to one symbol, a class and a
+            property of the same IRI included.
         ValueError: the node cannot be identified.
     """
     prefixes = dict(prefixes or {})
@@ -427,11 +475,10 @@ def hets_symbol_table(dg: Mapping, tptp: str, *,
         printed = declaration.get("iri") or declaration.get("name") or ""
         kind = declaration.get("kind") or ""
         tptp_name = _mangle(printed, kind)
-        by_tptp_name[tptp_name].append(printed)
         iri, missing_prefix = _expand(printed, prefixes)
         if missing_prefix is not None:
             unexpanded.add(missing_prefix)
-        symbols.append(HetsSymbol(
+        symbol = HetsSymbol(
             printed=printed,
             iri=iri,
             name=declaration.get("name") or printed,
@@ -440,18 +487,23 @@ def hets_symbol_table(dg: Mapping, tptp: str, *,
             kit_name=_cap(tptp_name),
             in_tptp=tptp_name in present,
             labels=labels.get(printed, ()),
-        ))
+        )
+        symbols.append(symbol)
+        by_tptp_name[tptp_name].append(symbol)
 
-    clashes = {name: sorted(set(owners))
-               for name, owners in by_tptp_name.items()
-               if len(set(owners)) > 1}
+    clashes = {}
+    for name, sharing in by_tptp_name.items():
+        owners = {(symbol.kind, symbol.printed) for symbol in _contenders(sharing)}
+        if len(owners) > 1:
+            clashes[name] = [f"the {kind} {printed}" for kind, printed in sorted(owners)]
     if clashes:
         detail = "; ".join(
             f"{name} <- {', '.join(owners)}" for name, owners in sorted(clashes.items()))
         raise HetsSymbolCollisionError(
             f"hets: {len(clashes)} HETS TPTP symbol(s) are claimed by more "
             f"than one declared entity: {detail}. HETS' mangling "
-            "([^A-Za-z0-9_] -> '_u') is not injective, so this table cannot "
+            "([^A-Za-z0-9_] -> '_u', and one prefix for classes and properties) is not "
+            "injective, so this table cannot "
             "say which entity a formula over such a symbol is about. It "
             "refuses to build rather than keep whichever declaration came "
             "last and answer every later lookup about the wrong entity.")
@@ -489,8 +541,9 @@ def untranslated_axioms(dg: Mapping, tptp: str, *, node: Optional[str] = None,
 
     Returns:
         One :class:`UntranslatedAxiom` per axiom with no image, in ``/dg``
-        order. An EMPTY tuple means "computed, and nothing was omitted" — it
-        never means "not computed".
+        order, and one with ``unmatched=True`` per axiom whose item is not named
+        ``Ax<N>``, which no formula can be matched to. An EMPTY tuple means "computed,
+        and nothing was omitted" — it never means "not computed".
 
     Raises:
         ValueError: the node cannot be identified.
@@ -501,12 +554,12 @@ def untranslated_axioms(dg: Mapping, tptp: str, *, node: Optional[str] = None,
     for axiom in chosen.get("Axioms") or []:
         name = axiom.get("name") or ""
         item = _AX_ITEM.match(name)
-        if not item or int(item.group(1)) in present:
+        if item and int(item.group(1)) in present:
             continue
         text = axiom.get("Axiom") or ""
         functor = _LEADING_FUNCTOR.match(text)
         kind = functor.group(1) if functor else ""
         if not include_annotations and kind in _ANNOTATION_KINDS:
             continue
-        omitted.append(UntranslatedAxiom(name=name, owl=text, kind=kind))
+        omitted.append(UntranslatedAxiom(name=name, owl=text, kind=kind, unmatched=not item))
     return tuple(omitted)

@@ -78,6 +78,11 @@ not :func:`~unicode_logic_kit.semantics.kripke.satisfies_modal`'s bool one):
   is taken by NAME. So ``Pos(G)`` and ``Pos(H)`` are two letters even where
   ``G`` and ``H`` have the same degrees everywhere, and a predicate quantifier
   that binds a predicate standing in argument position is refused by name.
+- A comparison atom (``=``, ``≠``, ``<``, ``>``, ``≤``, ``≥``) is refused by name wherever
+  it stands: no term is interpreted here, and a missing key would give ``alice = alice``
+  the degree 0. Two different atoms with one key (over the numeral ``1`` and a constant
+  named ``1``) are refused too. Both are the refusals of
+  :func:`~unicode_logic_kit.semantics.fuzzy.evaluate`.
 
 **Scope.** The modal operators read are ``Box`` / ``Diamond`` / ``Knows`` /
 ``Believes`` / ``Says`` / ``Wants``, each by one step of aggregation. Every
@@ -133,10 +138,10 @@ from ..fol._modal_nodes import (
     Announce, AnnounceDiamond,
     EverybodyKnows, DistributedKnowledge, CommonKnowledge,
 )
-from ..fol._atom_keys import find_key
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import LAMBDA_TYPES, reject_lambda
+from ._names import EvaluationNames
 from .tnorm import TNorm, LUKASIEWICZ
 
 # Note on _modal_reject reuse: that module's FUZZY_TYPES / reject_fuzzy
@@ -314,7 +319,8 @@ def _aggregation_domain(rel_name: str, model: FuzzyKripkeModel, world: World) ->
     return model.worlds | successors
 
 
-def _residuated_box(rel_name: str, formula: Node, model: FuzzyKripkeModel, world: World) -> float:
+def _residuated_box(rel_name: str, formula: Node, model: FuzzyKripkeModel, world: World,
+                    names: EvaluationNames) -> float:
     """``inf_{w'} tnorm.impl(R(rel_name)(world, w'), deg(formula, w'))`` over the
     aggregation domain (see :func:`_aggregation_domain`).
 
@@ -327,12 +333,13 @@ def _residuated_box(rel_name: str, formula: Node, model: FuzzyKripkeModel, world
     t = model.tnorm
     return min(
         t.impl(model.relation_weight(rel_name, world, w2),
-               _degree(formula, model, w2))
+               _degree(formula, model, w2, names))
         for w2 in domain
     )
 
 
-def _tnorm_diamond(rel_name: str, formula: Node, model: FuzzyKripkeModel, world: World) -> float:
+def _tnorm_diamond(rel_name: str, formula: Node, model: FuzzyKripkeModel, world: World,
+                   names: EvaluationNames) -> float:
     """``sup_{w'} tnorm.conj(R(rel_name)(world, w'), deg(formula, w'))`` over the
     aggregation domain (see :func:`_aggregation_domain`).
 
@@ -346,7 +353,7 @@ def _tnorm_diamond(rel_name: str, formula: Node, model: FuzzyKripkeModel, world:
     t = model.tnorm
     return max(
         t.conj(model.relation_weight(rel_name, world, w2),
-               _degree(formula, model, w2))
+               _degree(formula, model, w2, names))
         for w2 in domain
     )
 
@@ -480,9 +487,11 @@ def satisfies_fuzzy_modal(formula: Node, model: FuzzyKripkeModel, world: World) 
             temporal/hybrid/PAL/group-epistemic/deontic node (see the module
             docstring), a predicate quantifier under a t-norm that is not
             Łukasiewicz or Gödel, a predicate quantifier whose bound predicate
-            stands in argument position, or an otherwise unsupported node type.
+            stands in argument position, or an otherwise unsupported node type; on two
+            different atoms with one key, which the valuation could not tell apart.
         TypeError: on a classical crisp connective (build the formula with
-            fuzzy connective nodes instead).
+            fuzzy connective nodes instead), and on a comparison atom anywhere in the
+            formula.
         ValueError: the valuation of a world holds both spellings of an atom (its key and
             its text as a formula) with different degrees; a quantifier is reached and
             the model has no ``domain`` (no ``sort_universes`` entry for its sort), or
@@ -491,13 +500,16 @@ def satisfies_fuzzy_modal(formula: Node, model: FuzzyKripkeModel, world: World) 
         RuntimeError: a predicate quantifier whose degree Z3 did not determine
             within its time limit.
     """
-    from .fuzzy import check_sorted_constants
+    from .fuzzy import _reject_comparison_atom, check_sorted_constants
     check_sorted_constants(formula, model.sort_universes, "satisfies_fuzzy_modal")
-    return _degree(formula, model, world)
+    for node in formula.walk():
+        _reject_comparison_atom(node, "the graded Kripke evaluator")
+    return _degree(formula, model, world, EvaluationNames("satisfies_fuzzy_modal", formula))
 
 
-def _degree(formula: Node, model: FuzzyKripkeModel, world: World) -> float:
-    """The body of :func:`satisfies_fuzzy_modal`."""
+def _degree(formula: Node, model: FuzzyKripkeModel, world: World, names: EvaluationNames) -> float:
+    """The body of :func:`satisfies_fuzzy_modal`; ``names`` records and checks the key of
+    every atom reached."""
     t = model.tnorm
 
     # --- atomic ---
@@ -508,17 +520,17 @@ def _degree(formula: Node, model: FuzzyKripkeModel, world: World) -> float:
         # The key first, then the text of the atom as a formula: a valuation keyed either
         # way is read, and a key found in neither spelling reads as degree 0.0.
         degrees = model.valuation.get(world, MappingProxyType({}))
-        found = find_key(degrees, formula)
+        found = names.find(degrees, formula)
         return 0.0 if found is None else _clamp(model.atom_degree(world, found))
 
     # --- Łukasiewicz connectives: verbatim dispatch into model.tnorm ---
     if isinstance(formula, LukNegation):
-        return _clamp(t.neg(_degree(formula.formula, model, world)))
+        return _clamp(t.neg(_degree(formula.formula, model, world, names)))
     if isinstance(formula, (WeakConjunction, WeakDisjunction,
                             StrongConjunction, StrongDisjunction,
                             LukImplication, LukEquivalence)):
-        x = _degree(formula.left, model, world)
-        y = _degree(formula.right, model, world)
+        x = _degree(formula.left, model, world, names)
+        y = _degree(formula.right, model, world, names)
         if isinstance(formula, WeakConjunction):
             return _clamp(min(x, y))
         if isinstance(formula, WeakDisjunction):
@@ -533,24 +545,25 @@ def _degree(formula: Node, model: FuzzyKripkeModel, world: World) -> float:
 
     # --- alethic: residuated universal Box, t-norm existential Diamond ---
     if isinstance(formula, Box):
-        return _clamp(_residuated_box(_ALETHIC, formula.formula, model, world))
+        return _clamp(_residuated_box(_ALETHIC, formula.formula, model, world, names))
     if isinstance(formula, Diamond):
-        return _clamp(_tnorm_diamond(_ALETHIC, formula.formula, model, world))
+        return _clamp(_tnorm_diamond(_ALETHIC, formula.formula, model, world, names))
 
     # --- epistemic / doxastic / assertive / bouletic (all four residuated-universal,
     # matching kripke.py's satisfies_modal where all four are all(...)-quantified) ---
     if isinstance(formula, (Knows, Believes, Says, Wants)):
         rel = relation_name(formula)
         assert rel is not None
-        return _clamp(_residuated_box(rel, formula.formula, model, world))
+        return _clamp(_residuated_box(rel, formula.formula, model, world, names))
 
     # --- individual quantifiers: infimum / supremum over the names of the domain ---
     if isinstance(formula, (Quantifier, SortedQuantifier)):
-        names = quantifier_universe(formula, model.domain, model.sort_universes,
-                                    "satisfies_fuzzy_modal")
+        individuals = quantifier_universe(formula, model.domain, model.sort_universes,
+                                          "satisfies_fuzzy_modal")
         degrees_over = [
-            _degree(substitute(formula.formula, formula.variable, Constant(name)), model, world)
-            for name in names]
+            _degree(substitute(formula.formula, formula.variable, names.term_of(individual)),
+                    model, world, names)
+            for individual in individuals]
         if formula.type in ("∀", "forall"):
             return min(degrees_over)
         if formula.type in ("∃", "exists"):

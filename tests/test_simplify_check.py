@@ -350,9 +350,10 @@ def test_all_different_true_does_not_cross_a_sorted_quantifiers_own_shadowing():
 
 
 # ---------------------------------------------------------------------------
-# Idempotence, and a formula exercising every rule at once (with a second-
-# order effect: removing x≠y leaves y with no remaining occurrence, so the
-# ∃y around it becomes vacuous too, on the SAME pass).
+# Idempotence, and a formula exercising every rule at once. Removing x≠y leaves
+# y with no remaining occurrence, but the ∃y stays: under all_different it takes
+# an individual other than x's, so the formula is false on a one-element domain
+# and ∃x( c(x) ∧ … ) is not.
 # ---------------------------------------------------------------------------
 
 def test_idempotent_and_composes_across_rule_kinds():
@@ -363,30 +364,31 @@ def test_idempotent_and_composes_across_rule_kinds():
     #   x=x                    -> unchanged (removed only at the filter step)
     #   ¬¬P(a)                 -> P(a)                          [1 removal]
     #   x≠y                    -> unchanged (removed only at the filter step)
-    #   ∃z Q(a)  (z not in Q(a)) -> Q(a)                        [1 removal]
-    # -> parts = [c(x), c(x), x=x, P(a), x≠y, Q(a)]
+    #   ∃z Q(a)  (z not in Q(a)) -> unchanged: under ∃x ∃y it asks for a
+    #                               third individual
+    # -> parts = [c(x), c(x), x=x, P(a), x≠y, ∃z Q(a)]
     #
     # Dedupe: second c(x) is a duplicate of the first                [1 removal]
-    # -> kept = [c(x), x=x, P(a), x≠y, Q(a)]
+    # -> kept = [c(x), x=x, P(a), x≠y, ∃z Q(a)]
     #
     # all_different filter: x=x is trivial (drop), x≠y is redundant
     # (x,y both ∃-bound, drop)                                    [2 removals]
-    # -> kept = [c(x), P(a), Q(a)]  ==  And(And(c(x),P(a)),Q(a))
+    # -> kept = [c(x), P(a), ∃z Q(a)]
     #
-    # Back at ∃y: y no longer occurs free in the new body (its only
-    # occurrence, x≠y, is gone) -> ∃y is now itself vacuous          [1 removal]
-    # Back at ∃x: x DOES occur free (c(x)) -> ∃x is kept.
+    # Back at ∃y: y no longer occurs free in the new body, but it still takes a
+    # second individual -> ∃y is kept, and so is ∃x.
     #
-    # Total removed: 1+1+1+2+1 = 6. Result: ∃x( c(x) ∧ P(a) ∧ Q(a) ).
+    # Total removed: 1+1+2 = 4. Result: ∃x∃y( c(x) ∧ P(a) ∧ ∃z Q(a) ).
     formula = Quantifier("∃", x, Quantifier("∃", y, _conj(
         Atom("c", [x]), Atom("c", [x]), Atom("=", [x, x]),
         Not(Not(P(a))), Atom("≠", [x, y]),
         Quantifier("∃", z, Q(a)),
     )))
     first = simplify_for_checking(formula, all_different=True)
-    expected = Quantifier("∃", x, And(And(Atom("c", [x]), P(a)), Q(a)))
+    expected = Quantifier("∃", x, Quantifier("∃", y, And(
+        And(Atom("c", [x]), P(a)), Quantifier("∃", z, Q(a)))))
     assert first.simplified == expected
-    assert len(first.removed) == 6
+    assert len(first.removed) == 4
     assert first.changed is True
 
     second = simplify_for_checking(first.simplified, all_different=True)

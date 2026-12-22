@@ -86,6 +86,12 @@ that never looked at it. Decide identity with :func:`unicode_logic_kit.fol.qml.q
 a first-order route; the other arithmetic comparisons (``<``, ``≤`` …) are
 ordinary keyed atoms here, exactly as before.
 
+A comparison with a CARDINALITY is arithmetic and needs no term semantics:
+``|{x : φ}| ≥ 2`` and ``|{x : φ}| = |{x : ψ}|`` count the individuals of the current world's
+domain that satisfy the matrix there, as the counting quantifiers do, and compare the
+numbers. A cardinality anywhere else (an argument of a predicate, compared with an
+individual) is refused by name, as by the Tarskian evaluator.
+
 Second-order quantifiers (``SecondOrderQuantifier``, ``∀P φ`` / ``∃P φ``) are
 interpreted. A bound predicate is an INTENSION: it has an extension of its own at
 each world, so ``∀P`` ranges over every way of making each ground atom headed by
@@ -252,7 +258,7 @@ from ..fol.nodes import (
     Historically, Once, Previous, Since,
     Obligatory, Permitted,
     Nominal, At, Down,
-    Constant, Variable, substitute, sort_membership_axioms,
+    Cardinality, Constant, Number, Variable, substitute, sort_membership_axioms,
 )
 from ..fol._modal_nodes import (
     Announce, AnnounceDiamond,
@@ -262,9 +268,12 @@ from ..fol._atom_keys import atom_key, find_key, other_key
 from ..fol._msfl_nodes import _SORTED_NODE_TYPES, key_text
 from ..fol._truth_constants import truth_value as _truth_value
 from ._modal_reject import (
-    EQUALITY_PREDICATES, FUZZY_TYPES, LAMBDA_TYPES,
-    reject_equality, reject_equality_in, reject_fuzzy, reject_lambda,
+    EQUALITY_PREDICATES, FUZZY_TYPES, LAMBDA_TYPES, holds_cardinality,
+    reject_equality, reject_fuzzy, reject_lambda,
 )
+from ._names import EvaluationNames, individual_name, refuse_alike_individuals
+from ._sizes import power
+from .tarski import _ORDER_OPS, _refuse_cardinality_as_individual
 
 # Quantifier-type spellings used by the AST.
 _FORALL = ("∀", "forall")
@@ -344,7 +353,10 @@ class KripkeModel:
         Supplying either lets :func:`satisfies_modal` interpret object quantifiers
         (``∀x`` / ``∃x``) *actualistically* — at a world ``w`` they range over
         ``D_w`` — so the Barcan formulas come out valid or invalid according to how
-        the domains vary. Omit both for the purely propositional fragment.
+        the domains vary. Omit both for the purely propositional fragment. An individual
+        is any hashable value and is named in a key of the valuation by its text: ``P(7)``
+        for the individual ``7``, ``P(alice)`` for ``"alice"``. Two individuals of one name
+        (``7`` and ``"7"``) are refused.
 
         ``nominals`` maps each hybrid nominal name to the ONE world it names;
         every referenced world must exist in ``worlds`` (checked here, so a
@@ -366,7 +378,12 @@ class KripkeModel:
             self.domains = {world: const for world in self.worlds}
         else:
             self.domains = None
+        if self.domains is not None:
+            refuse_alike_individuals(list(self.domains.values()), "KripkeModel")
         self.nominals: Dict[str, World] = dict(nominals or {})
+        #: The nominals a model update took from this model, because the world they name is not
+        #: in it any more, with what happened to it (for the message of an evaluation).
+        self.lost_nominals: Dict[str, str] = {}
         for name, named in self.nominals.items():
             if named not in self.worlds:
                 raise ValueError(
@@ -381,6 +398,40 @@ class KripkeModel:
             f"relations={ {k: set(v) for k, v in self.relations.items()} !r}, "
             f"valuation={ {k: set(v) for k, v in self.valuation.items()} !r})"
         )
+
+    def replaced(self, *, worlds: Optional[Iterable[World]] = None,
+                 relations: Optional[Mapping[str, Iterable[Edge]]] = None,
+                 valuation: Optional[Mapping[World, Iterable[str]]] = None,
+                 nominals: Optional[Mapping[str, World]] = None) -> "KripkeModel":
+        """This model with the components given here, and every other one carried over.
+
+        The one way an evaluation builds a model out of a model. With ``worlds`` the model is
+        restricted to them: every relation keeps the edges between two of them, the valuation
+        and the domains their entries, and a nominal its world if that is one of them. A
+        nominal whose world is left out has lost its referent: it is not in the new model, and
+        an evaluation that needs it says why.
+        """
+        kept = self.worlds if worlds is None else frozenset(worlds)
+        everything = kept == self.worlds
+        if relations is None:
+            relations = self.relations if everything else {
+                name: {(a, b) for (a, b) in edges if a in kept and b in kept}
+                for name, edges in self.relations.items()}
+        if valuation is None:
+            valuation = self.valuation if everything else {
+                w: self.atoms_true_at(w) for w in kept}
+        domains = self.domains
+        if domains is not None and not everything:
+            domains = {w: domains.get(w, frozenset()) for w in kept}
+        named = dict(self.nominals if nominals is None else nominals)
+        lost = {name: w for name, w in named.items() if w not in kept}
+        model = KripkeModel(kept, relations, valuation, domains=domains,
+                            nominals={n: w for n, w in named.items() if n not in lost})
+        model.lost_nominals = {
+            **{n: why for n, why in self.lost_nominals.items() if n not in named},
+            **{n: f"the world {w!r} it names was deleted by an announcement"
+               for n, w in lost.items()}}
+        return model
 
     def relation(self, name: str) -> FrozenSet[Edge]:
         """Return the edge set of a named relation (empty if undeclared)."""
@@ -514,7 +565,10 @@ class KripkeModel:
                 [binary, "-Tsvg"],
                 input=self.to_dot(),
                 capture_output=True,
-                text=True,
+                # Graphviz reads DOT and writes SVG as UTF-8, whatever the locale of the
+                # machine is; ``text=True`` alone would encode a label like ``x ≤ y`` in it.
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError as exc:
             raise RuntimeError(
@@ -573,6 +627,7 @@ def _until_holds(
     right: Node,
     model: KripkeModel,
     world: World,
+    names: EvaluationNames,
 ) -> bool:
     """Decide ``Until(left, right)`` at ``world`` by finite-path search.
 
@@ -587,9 +642,9 @@ def _until_holds(
 
     def search(w: World, visited: FrozenSet[World]) -> bool:
         """Return whether some path from ``w`` witnesses the Until."""
-        if satisfies_modal(right, model, w):
+        if _holds(right, model, w, names):
             return True
-        if not satisfies_modal(left, model, w):
+        if not _holds(left, model, w, names):
             return False
         next_visited = visited | {w}
         for w2 in {b for (a, b) in edges if a == w}:
@@ -610,6 +665,7 @@ def _since_holds(
     right: Node,
     model: KripkeModel,
     world: World,
+    names: EvaluationNames,
 ) -> bool:
     """Decide ``Since(left, right)`` at ``world`` — the backward mirror of Until.
 
@@ -622,9 +678,9 @@ def _since_holds(
 
     def search(w: World, visited: FrozenSet[World]) -> bool:
         """Return whether some backward path from ``w`` witnesses the Since."""
-        if satisfies_modal(right, model, w):
+        if _holds(right, model, w, names):
             return True
-        if not satisfies_modal(left, model, w):
+        if not _holds(left, model, w, names):
             return False
         next_visited = visited | {w}
         for w0 in {a for (a, b) in edges if b == w}:
@@ -642,6 +698,10 @@ def _nominal_world(model: KripkeModel, name: str) -> World:
     modelling error — the ValueError names the offending nominal and shows the
     ``nominals=`` fix rather than silently picking a truth value.
     """
+    if name not in model.nominals and name in model.lost_nominals:
+        raise ValueError(
+            f"satisfies_modal: the nominal {name!r} names no world of this model — "
+            f"{model.lost_nominals[name]}, so a formula about that world has no value here.")
     if name not in model.nominals:
         raise ValueError(
             f"satisfies_modal: the nominal {name!r} has no world assignment in "
@@ -669,7 +729,7 @@ def _bound_instances(node: SecondOrderQuantifier, model: KripkeModel) -> List[At
     here are exactly the atoms an evaluation can look up. The scope of an inner quantifier
     over the same predicate name is skipped, since its atoms are its own.
 
-    Returned in the order of their keys, each key once.
+    Returned in the order of their names, each key once.
 
     Raises:
         NotImplementedError: the bound predicate stands in ARGUMENT position (third order).
@@ -718,10 +778,11 @@ def _bound_instances(node: SecondOrderQuantifier, model: KripkeModel) -> List[At
             for values in assignments:
                 instance: Node = sub
                 for variable, individual in zip(variables, values):
-                    instance = substitute(instance, Variable(variable), Constant(individual))
+                    instance = substitute(instance, Variable(variable),
+                                          Constant(individual_name(individual)))
                 assert isinstance(instance, Atom)
                 found.setdefault(atom_key(instance), instance)
-        if isinstance(sub, (Quantifier, Count)):      # both bind an object variable
+        if isinstance(sub, (Quantifier, Count, Cardinality)):   # they bind an object variable
             inner = bound if sub.variable.name in bound else bound + (sub.variable.name,)
             visit(sub.formula, inner)
             return
@@ -756,7 +817,7 @@ def _predicate_interpretations(node: SecondOrderQuantifier,
         if other is not None:
             spellings.add(other)
     width = len(worlds) * len(keys)
-    if (1 << width) > MAX_PREDICATE_INTERPRETATIONS:
+    if power(2, width) > MAX_PREDICATE_INTERPRETATIONS:
         raise ValueError(
             f"satisfies_modal: the predicate quantifier {node.type}{node.predicate} ranges "
             f"over 2 ** ({len(worlds)} worlds * {len(keys)} atoms) = 2 ** {width} "
@@ -770,8 +831,7 @@ def _predicate_interpretations(node: SecondOrderQuantifier,
         for position, w in enumerate(worlds):
             bits = (mask >> (position * len(keys))) & per_world
             valuation[w] = kept[w] | {keys[i] for i in range(len(keys)) if (bits >> i) & 1}
-        yield KripkeModel(model.worlds, model.relations, valuation,
-                          domains=model.domains, nominals=model.nominals)
+        yield model.replaced(valuation=valuation)
 
 
 def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
@@ -780,7 +840,9 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
     The Kripke satisfaction relation for the propositional / ground modal
     fragment:
 
-    - ``Atom`` — its Unicode key is in the world's valuation.
+    - ``Atom`` — its key is in the world's valuation. A comparison with a cardinality
+      term (``|{x : φ}| ≥ 2``) is arithmetic instead: the individuals of the world's domain
+      that satisfy ``φ`` are counted, as ``Count`` counts them.
     - ``Nominal i`` — true iff ``world`` IS the world ``model.nominals[i]``
       names (a nominal holds at exactly one world).
     - ``At(i, φ)`` — φ holds at the world named ``i``, regardless of the
@@ -830,13 +892,18 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
             BEFORE relativizing, since relativizing runs a whole-tree
             structural recursion that would otherwise reach one of these
             first and raise a less specific error), and on an equality /
-            disequality atom (``=`` / ``≠``) anywhere in the formula — see the
-            module docstring's "Equality is NOT interpreted" section. Also on a
+            disequality atom (``=`` / ``≠``) between terms anywhere in the formula — see
+            the module docstring's "Equality is NOT interpreted" section — and on a
+            cardinality term that is not compared with a number. Also on two different
+            atoms with one key (over the numeral ``1`` and a constant named ``1``), which
+            the valuation could not tell apart. Also on a
             predicate that is bound by a ``∀P`` / ``∃P`` and stands in argument
             position (third order), and on a bound predicate that has the name
             of a sort of the formula.
         ValueError: on a predicate quantifier that would enumerate more than
-            :data:`MAX_PREDICATE_INTERPRETATIONS` interpretations.
+            :data:`MAX_PREDICATE_INTERPRETATIONS` interpretations, and on a nominal that
+            names no world of the model (never given one, or its world was deleted by an
+            announcement).
     """
     # --- many-sorted formulas: relativize the WHOLE formula once, here, before
     # any dispatch below — see the docstring above and the module docstring's
@@ -848,6 +915,7 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
     # raise a generic RuntimeError ("call to_msfol() before _relativize")
     # instead of this function's own documented NotImplementedError contract
     # (see test_fuzzy_node_rejected / test_lambda_node_rejected). ---
+    _refuse_unread_atoms(formula, "satisfies_modal")
     sorts: Set[str] = set()
     bound_predicates: Set[str] = set()
     for node in formula.walk():
@@ -855,10 +923,6 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
             reject_fuzzy(node, "satisfies_modal")
         if isinstance(node, LAMBDA_TYPES):
             reject_lambda(node, "satisfies_modal")
-        # Equality has no interpretation here (module docstring); refuse it by
-        # name from the WHOLE tree, up front, so no short-circuit or vacuous
-        # branch can let an equality atom through unexamined.
-        reject_equality(node, "satisfies_modal")
         if isinstance(node, _SORTED_NODE_TYPES):
             sorts.add(node.sort)
         elif isinstance(node, SecondOrderQuantifier):
@@ -875,24 +939,73 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
             f"predicate of its name are ONE symbol, so a quantifier over it would rebind "
             f"the predicate but not the sort; rename the bound predicate variable.")
     formula = formula._relativize([])
+    return _holds(formula, model, world, EvaluationNames("satisfies_modal", formula))
 
+
+def _refuse_unread_atoms(formula: Node, caller: str) -> None:
+    """Refuse the atoms this evaluator does not read, from the WHOLE tree and up front, so no
+    short-circuit or vacuous branch can let one through unexamined.
+
+    That is an identity between terms, and a cardinality that is not compared with a number.
+    ``|{x : φ}| = 2`` compares two numbers and is read.
+    """
+    _refuse_cardinality_as_individual([formula], caller)
+    for node in formula.walk():
+        if not holds_cardinality(node):
+            reject_equality(node, caller)
+
+
+def _count_satisfying(binder: Node, model: KripkeModel, world: World,
+                      names: EvaluationNames) -> int:
+    """How many individuals of the domain of ``world`` satisfy the matrix of ``binder``.
+
+    ``binder`` is a counting quantifier or a cardinality term. Two individuals are two
+    elements of the domain, so counting needs no identity of terms (which this evaluator
+    does not interpret). A sorted one arrives relativized, its matrix carrying the sort guard.
+    """
+    return sum(
+        _holds(substitute(binder.formula, binder.variable, names.term_of(d)),
+               model, world, names)
+        for d in model.domain_at(world))
+
+
+def _compare_cardinalities(atom: Atom, model: KripkeModel, world: World,
+                           names: EvaluationNames) -> bool:
+    """The value at ``world`` of a comparison with a cardinality operand: arithmetic on counts."""
+    left, right = (
+        operand.value if isinstance(operand, Number)
+        else _count_satisfying(operand, model, world, names)
+        for operand in atom.args)
+    if atom.predicate in EQUALITY_PREDICATES:
+        return (left == right) == (atom.predicate == "=")
+    return _ORDER_OPS[atom.predicate](left, right)
+
+
+def _holds(formula: Node, model: KripkeModel, world: World, names: EvaluationNames) -> bool:
+    """:func:`satisfies_modal` on a formula its entry has checked and relativized.
+
+    ``names`` holds the atoms of the formula seen so far and refuses a second one of the same
+    text, and names the individuals the quantifiers put in place of their variables.
+    """
     # --- atomic ---
     if isinstance(formula, Atom):
         constant = _truth_value(formula)
         if constant is not None:
             return constant         # `$true` / `$false`: the same at every world
+        if holds_cardinality(formula):
+            return _compare_cardinalities(formula, model, world, names)
         # The key of the atom first, then its formula text: an element ``a`` of a domain is
         # substituted as ``Constant("a")``, which the formula text writes ``P('a')``, and the
         # valuation holds the key the user typed, ``P(a)``, or the text of the atom as a
         # formula, ``P('a')``, which the guide taught as the key of a hand-built atom.
-        return find_key(model.atoms_true_at(world), formula) is not None
+        return names.find(model.atoms_true_at(world), formula) is not None
 
     # --- hybrid: a nominal is true exactly at the world it names; @ jumps there ---
     if isinstance(formula, Nominal):
         return world == _nominal_world(model, formula.name)
     if isinstance(formula, At):
-        return satisfies_modal(formula.formula, model,
-                               _nominal_world(model, formula.nominal.name))
+        return _holds(formula.formula, model,
+                      _nominal_world(model, formula.nominal.name), names)
     if isinstance(formula, Down):
         # ↓x.φ at world: locally rebind the nominal x to THIS world for φ's
         # evaluation (still at the same world) — see the module docstring's
@@ -901,53 +1014,50 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
         # rigidity right. KripkeModel's own constructor re-validates the
         # (harmless, since world ∈ model.worlds whenever a caller reached
         # here in the first place) new nominal assignment.
-        rebound = KripkeModel(
-            model.worlds, model.relations, model.valuation,
-            domains=model.domains,
-            nominals={**model.nominals, formula.variable.name: world},
-        )
-        return satisfies_modal(formula.formula, rebound, world)
+        rebound = model.replaced(
+            nominals={**model.nominals, formula.variable.name: world})
+        return _holds(formula.formula, rebound, world, names)
 
     # --- classical connectives (recurse at the same world) ---
     if isinstance(formula, Not):
-        return not satisfies_modal(formula.formula, model, world)
+        return not _holds(formula.formula, model, world, names)
     if isinstance(formula, (And, Contrast)):     # Contrast is truth-functionally ∧
-        return (satisfies_modal(formula.left, model, world)
-                and satisfies_modal(formula.right, model, world))
+        return (_holds(formula.left, model, world, names)
+                and _holds(formula.right, model, world, names))
     if isinstance(formula, Or):
-        return (satisfies_modal(formula.left, model, world)
-                or satisfies_modal(formula.right, model, world))
+        return (_holds(formula.left, model, world, names)
+                or _holds(formula.right, model, world, names))
     if isinstance(formula, Xor):
-        return (satisfies_modal(formula.left, model, world)
-                != satisfies_modal(formula.right, model, world))
+        return (_holds(formula.left, model, world, names)
+                != _holds(formula.right, model, world, names))
     if isinstance(formula, Implies):
-        return ((not satisfies_modal(formula.left, model, world))
-                or satisfies_modal(formula.right, model, world))
+        return ((not _holds(formula.left, model, world, names))
+                or _holds(formula.right, model, world, names))
     if isinstance(formula, Iff):
-        return (satisfies_modal(formula.left, model, world)
-                == satisfies_modal(formula.right, model, world))
+        return (_holds(formula.left, model, world, names)
+                == _holds(formula.right, model, world, names))
 
     # --- alethic ---
     if isinstance(formula, Box):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_ALETHIC, world)
         )
     if isinstance(formula, Diamond):
         return any(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_ALETHIC, world)
         )
 
     # --- epistemic / doxastic (both universal) ---
     if isinstance(formula, Knows):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_KNOWS_PREFIX + _agent_key(formula.agent), world)
         )
     if isinstance(formula, Believes):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_BELIEVES_PREFIX + _agent_key(formula.agent), world)
         )
 
@@ -973,62 +1083,62 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
     # Says is non-factive / non-doxastic, Wants is non-veridical) ---
     if isinstance(formula, Says):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_SAYS_PREFIX + _agent_key(formula.agent), world)
         )
     if isinstance(formula, Wants):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_WANTS_PREFIX + _agent_key(formula.agent), world)
         )
 
     # --- deontic (Standard Deontic Logic / KD over a serial "deontic" relation) ---
     if isinstance(formula, Obligatory):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_DEONTIC, world)
         )
     if isinstance(formula, Permitted):
         return any(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_DEONTIC, world)
         )
 
     # --- temporal ---
     if isinstance(formula, Next):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in model.successors(_TEMPORAL, world)
         )
     if isinstance(formula, Always):
         reachable = reflexive_transitive_closure(model.relation(_TEMPORAL), [world])
         return all(
-            satisfies_modal(formula.formula, model, w2) for w2 in reachable
+            _holds(formula.formula, model, w2, names) for w2 in reachable
         )
     if isinstance(formula, Eventually):
         reachable = reflexive_transitive_closure(model.relation(_TEMPORAL), [world])
         return any(
-            satisfies_modal(formula.formula, model, w2) for w2 in reachable
+            _holds(formula.formula, model, w2, names) for w2 in reachable
         )
     if isinstance(formula, Until):
-        return _until_holds(formula.left, formula.right, model, world)
+        return _until_holds(formula.left, formula.right, model, world, names)
 
     # --- past tense (over the CONVERSE of the one-step "temporal" relation) ---
     if isinstance(formula, Previous):
         return all(
-            satisfies_modal(formula.formula, model, w2)
+            _holds(formula.formula, model, w2, names)
             for w2 in _predecessors(model, _TEMPORAL, world)
         )
     if isinstance(formula, Historically):
         reverse = [(b, a) for (a, b) in model.relation(_TEMPORAL)]
         reachable = reflexive_transitive_closure(reverse, [world])
-        return all(satisfies_modal(formula.formula, model, w2) for w2 in reachable)
+        return all(_holds(formula.formula, model, w2, names) for w2 in reachable)
     if isinstance(formula, Once):
         reverse = [(b, a) for (a, b) in model.relation(_TEMPORAL)]
         reachable = reflexive_transitive_closure(reverse, [world])
-        return any(satisfies_modal(formula.formula, model, w2) for w2 in reachable)
+        return any(_holds(formula.formula, model, w2, names) for w2 in reachable)
     if isinstance(formula, Since):
-        return _since_holds(formula.left, formula.right, model, world)
+        return _since_holds(formula.left, formula.right, model, world, names)
 
     # --- public announcement logic (PAL): a genuine MODEL UPDATE, not a fixed
     # accessibility relation — this is the ORACLE unicode_logic_kit.fol.pal
@@ -1039,22 +1149,22 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
     # avoid a circular import: dynamic_epistemic imports THIS module at load
     # time) and recurse into ``formula.formula`` there, at the SAME world. ---
     if isinstance(formula, Announce):
-        if not satisfies_modal(formula.announcement, model, world):
+        if not _holds(formula.announcement, model, world, names):
             return True  # untruthful announcement is not made: vacuously true
         from .dynamic_epistemic import announce  # lazy: avoid import cycle
-        return satisfies_modal(formula.formula, announce(model, formula.announcement), world)
+        return _holds(formula.formula, announce(model, formula.announcement), world, names)
     if isinstance(formula, AnnounceDiamond):
-        if not satisfies_modal(formula.announcement, model, world):
+        if not _holds(formula.announcement, model, world, names):
             return False  # dual of Announce: false whenever the announcement is
         from .dynamic_epistemic import announce  # lazy: avoid import cycle
-        return satisfies_modal(formula.formula, announce(model, formula.announcement), world)
+        return _holds(formula.formula, announce(model, formula.announcement), world, names)
 
     # --- object quantifiers (actualist: range over the CURRENT world's domain D_w) ---
     if isinstance(formula, Quantifier):
         individuals = model.domain_at(world)
         instances = (
-            satisfies_modal(substitute(formula.formula, formula.variable, Constant(d)),
-                            model, world)
+            _holds(substitute(formula.formula, formula.variable, names.term_of(d)),
+                   model, world, names)
             for d in individuals
         )
         if formula.type in _FORALL:
@@ -1063,15 +1173,9 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
             return any(instances)
         raise ValueError(f"satisfies_modal: unknown quantifier type {formula.type!r}")
 
-    # --- counting quantifiers (∃≥n / ∃≤n / ∃=n): how many individuals of the same D_w
-    # satisfy the matrix. Two individuals are two elements of the domain, so counting
-    # needs no identity of terms (which this evaluator does not interpret). A sorted
-    # count arrives relativized, as a Count whose matrix carries the sort guard. ---
+    # --- counting quantifiers (∃≥n / ∃≤n / ∃=n) ---
     if isinstance(formula, Count):
-        satisfied = sum(
-            satisfies_modal(substitute(formula.formula, formula.variable, Constant(d)),
-                            model, world)
-            for d in model.domain_at(world))
+        satisfied = _count_satisfying(formula, model, world, names)
         bound = formula.n.value
         return {"ge": satisfied >= bound, "le": satisfied <= bound,
                 "eq": satisfied == bound}[formula.op]
@@ -1083,9 +1187,9 @@ def satisfies_modal(formula: Node, model: KripkeModel, world: World) -> bool:
     if isinstance(formula, SecondOrderQuantifier):
         reinterpreted = _predicate_interpretations(formula, model)
         if formula.type in _FORALL:
-            return all(satisfies_modal(formula.formula, m, world) for m in reinterpreted)
+            return all(_holds(formula.formula, m, world, names) for m in reinterpreted)
         if formula.type in _EXISTS:
-            return any(satisfies_modal(formula.formula, m, world) for m in reinterpreted)
+            return any(_holds(formula.formula, m, world, names) for m in reinterpreted)
         raise ValueError(
             f"satisfies_modal: unknown predicate quantifier type {formula.type!r}")
 
@@ -1252,7 +1356,7 @@ def ctl_ex(model: KripkeModel, world: World, formula: Node) -> bool:
             successor (where the ``any(...)`` below would never look at
             ``formula``) refuses it too; see the module docstring.
     """
-    reject_equality_in(formula, "ctl_ex")
+    _refuse_unread_atoms(formula, "ctl_ex")
     return any(
         satisfies_modal(formula, model, w2)
         for w2 in model.successors(_TEMPORAL, world)
@@ -1277,7 +1381,7 @@ def ctl_af(model: KripkeModel, world: World, formula: Node) -> bool:
             a dead end and silently pull dead ends into AF's least fixpoint
             for the wrong reason.
     """
-    reject_equality_in(formula, "ctl_af")
+    _refuse_unread_atoms(formula, "ctl_af")
     _require_total_temporal(model)
     phi_worlds = {w for w in model.worlds if satisfies_modal(formula, model, w)}
     z: Set[World] = set()
@@ -1312,7 +1416,7 @@ def ctl_eg(model: KripkeModel, world: World, formula: Node) -> bool:
         NotImplementedError: an equality / disequality atom (``=`` / ``≠``)
             anywhere in ``formula`` — see the module docstring.
     """
-    reject_equality_in(formula, "ctl_eg")
+    _refuse_unread_atoms(formula, "ctl_eg")
     _require_total_temporal(model)
     z = {w for w in model.worlds if satisfies_modal(formula, model, w)}
     while True:
@@ -1338,8 +1442,8 @@ def ctl_au(model: KripkeModel, world: World, phi: Node, psi: Node) -> bool:
         ValueError: the ``"temporal"`` relation is not total on
             ``model.worlds`` — see :func:`_require_total_temporal`.
     """
-    reject_equality_in(phi, "ctl_au")
-    reject_equality_in(psi, "ctl_au")
+    _refuse_unread_atoms(phi, "ctl_au")
+    _refuse_unread_atoms(psi, "ctl_au")
     _require_total_temporal(model)
     phi_worlds = {w for w in model.worlds if satisfies_modal(phi, model, w)}
     psi_worlds = {w for w in model.worlds if satisfies_modal(psi, model, w)}

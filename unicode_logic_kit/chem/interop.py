@@ -23,6 +23,18 @@ this kit has been bitten by before (see ``atp/tptp_ncl``'s collision check).
 construction raises if the mapping is not a bijection on the known
 vocabulary.
 
+**The vocabulary has two open families.** A structure interprets the
+hydrogen-count and charge predicate each of its atoms needs, ``has_4_hs`` for
+the carbon of methane, ``charge_m2`` for a doubly charged anion, beyond the
+canonical ones the tables list. :func:`to_chemlog_names` therefore asks the
+naming functions about a name that is in no table, so that a formula can name
+every predicate a structure can have.
+
+**Only free symbols are renamed.** ``∃C (∃x C(x) ∧ ∃x ¬C(x))`` speaks about
+some property ``C``, not about carbon: a predicate that a quantifier binds
+keeps its name, and a binder whose name a renamed free symbol would run into is
+itself renamed.
+
 Symbols OUTSIDE the chemical vocabulary — the class predicates themselves
 (``amideBond``, ``carboxylicAcid``) and any auxiliary predicate a generator
 invents — are deliberately left in the kit's capitalised form. They have no
@@ -31,11 +43,13 @@ and inventing a round-trip for them would be guessing at a convention the
 source never stated.
 """
 
-from typing import Dict, Tuple
+from typing import Callable, Dict, FrozenSet, Tuple
 
+from ..fol._identifiers import fresh_like, symbol_names
 from ..fol.nodes import Node
 from ..fol.spans import SpanMap, project_spans
 from ..fol.tptp_input import parse_tptp_formula
+from ._naming import CHEMLOG, open_family_alias
 from .signature import CHEMLOG_SIGNATURE
 
 __all__ = [
@@ -123,36 +137,90 @@ CHEMLOG_TO_KIT: Dict[str, str] = _CHEMLOG_TO_KIT
 KIT_TO_CHEMLOG: Dict[str, str] = _KIT_TO_CHEMLOG
 
 
+def _chemlog_name(kit_name: str) -> str:
+    """The ChemLog spelling of a predicate the importer capitalised, ``kit_name`` itself for a
+    predicate outside the chemical vocabulary."""
+    if kit_name in KIT_TO_CHEMLOG:
+        return KIT_TO_CHEMLOG[kit_name]
+    lowered = kit_name[:1].lower() + kit_name[1:]
+    return open_family_alias(lowered, CHEMLOG, CHEMLOG) or kit_name
+
+
+def _kit_name(chemlog_name: str) -> str:
+    """The inverse of :func:`_chemlog_name`."""
+    if chemlog_name in CHEMLOG_TO_KIT:
+        return CHEMLOG_TO_KIT[chemlog_name]
+    return (_kit_spelling(chemlog_name) if open_family_alias(chemlog_name, CHEMLOG, CHEMLOG)
+            else chemlog_name)
+
+
+def _name_map(formula: Node, rename: Callable[[str], str]) -> Dict[str, str]:
+    """``rename`` as a map over the symbols of ``formula``, without the names it keeps."""
+    return {name: rename(name) for name in symbol_names(formula) if rename(name) != name}
+
+
+def _free_predicates(node: Node, bound: FrozenSet[str] = frozenset()) -> FrozenSet[str]:
+    """The predicates of ``node``, applied or in argument position, that no binder in it (and
+    none of ``bound``) binds."""
+    from ..fol.nodes import Atom, PredicateTerm, SecondOrderQuantifier
+
+    if isinstance(node, SecondOrderQuantifier):
+        return _free_predicates(node.formula, bound | {node.predicate})
+    own = (node.predicate if isinstance(node, Atom)
+           else node.name if isinstance(node, PredicateTerm) else None)
+    found = frozenset() if own is None or own in bound else frozenset({own})
+    return found.union(*(_free_predicates(child, bound) for child in node._child_nodes()))
+
+
 def _rename(node: Node, mapping: Dict[str, str]) -> Node:
-    """Rename predicate/function symbols throughout ``node`` by ``mapping``.
+    """Rename the free predicate/function symbols of ``node`` by ``mapping``.
 
     Symbols absent from ``mapping`` are left untouched — that is what keeps
-    class and auxiliary predicates alone (see the module docstring).
+    class and auxiliary predicates alone (see the module docstring), and so is
+    a predicate where a predicate quantifier binds it: it is the variable of
+    that quantifier and no symbol of the vocabulary. A quantifier that binds a
+    name some free symbol of its scope is renamed TO (``∃C`` over the carbon
+    predicate ``c``, which becomes ``C``) would capture it, so the quantifier
+    and what it binds take a fresh name. The shape of the tree never changes.
     """
-    from ..fol.nodes import Atom, Function
+    from ..fol.nodes import Atom, Function, PredicateTerm, SecondOrderQuantifier
     from dataclasses import replace as _replace
 
-    def walk(current: Node) -> Node:
+    taken = set(symbol_names(node)) | set(mapping.values())
+
+    def walk(current: Node, bound: Dict[str, str]) -> Node:
+        def predicate(name: str) -> str:
+            return bound[name] if name in bound else mapping.get(name, name)
+
+        if isinstance(current, SecondOrderQuantifier):
+            name = current.predicate
+            free = _free_predicates(current)
+            if name in {predicate(symbol) for symbol in free}:
+                name = fresh_like(name, avoid=taken)
+                taken.add(name)
+            return _replace(current, predicate=name, formula=walk(
+                current.formula, {**bound, current.predicate: name}))
         if isinstance(current, Atom):
-            renamed = mapping.get(current.predicate, current.predicate)
             return _replace(current,
-                            predicate=renamed,
-                            args=tuple(walk(a) for a in current.args))
+                            predicate=predicate(current.predicate),
+                            args=tuple(walk(a, bound) for a in current.args))
+        if isinstance(current, PredicateTerm):
+            return _replace(current, name=predicate(current.name))
         if isinstance(current, Function):
             renamed = mapping.get(current.name, current.name)
             return _replace(current, name=renamed,
-                            args=tuple(walk(a) for a in current.args))
-        return current.map_children(walk)
+                            args=tuple(walk(a, bound) for a in current.args))
+        return current.map_children(lambda child: walk(child, bound))
 
-    return walk(node)
+    return walk(node, {})
 
 
 def rename_with_spans(node: Node, mapping: Dict[str, str],
                       spans: SpanMap) -> Tuple[Node, SpanMap]:
     """:func:`_rename`, plus propagation of ``spans`` across the rewrite.
 
-    The rename walk (see :func:`_rename`) only ever changes an ``Atom``'s
-    ``predicate`` string or a ``Function``'s ``name`` string — never the
+    The rename walk (see :func:`_rename`) only ever changes the name string of
+    a predicate, a function or a predicate quantifier — never the
     number, order, or TYPE of a node's children — so it is a
     shape-preserving rewrite: :func:`unicode_logic_kit.fol.spans.project_spans`
     carries ``spans`` (PATH-keyed — see that module's docstring for why a
@@ -179,13 +247,13 @@ def to_chemlog_names(formula: Node) -> Node:
     Apply to anything that came through the TPTP importer before evaluating
     it against a :func:`~unicode_logic_kit.chem.mol_to_structure` structure.
     """
-    return _rename(formula, KIT_TO_CHEMLOG)
+    return _rename(formula, _name_map(formula, _chemlog_name))
 
 
 def to_chemlog_names_with_spans(formula: Node, spans: SpanMap) -> Tuple[Node, SpanMap]:
     """:func:`to_chemlog_names`, plus propagation of ``spans`` — see
     :func:`rename_with_spans`."""
-    return rename_with_spans(formula, KIT_TO_CHEMLOG, spans)
+    return rename_with_spans(formula, _name_map(formula, _chemlog_name), spans)
 
 
 def to_kit_names(formula: Node) -> Node:
@@ -213,7 +281,7 @@ def to_kit_names(formula: Node) -> Node:
     does by using a case-preserving renderer rather than assuming any
     TPTP-rendering route is automatically safe.
     """
-    return _rename(formula, CHEMLOG_TO_KIT)
+    return _rename(formula, _name_map(formula, _kit_name))
 
 
 def parse_chemlog_tptp(text: str, *, repair: bool = True) -> Node:

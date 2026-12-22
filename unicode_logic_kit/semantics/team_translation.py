@@ -16,11 +16,12 @@ THE TRANSLATION (Skolemisation with restricted dependency)
 ------------------------------------------------------------
 Each existential — plain ``∃u``, an independence-friendly ``∃u/{V}``, or a
 plain ``∃u`` immediately guarded by a dependence atom ``=(t̄,u)`` — is replaced
-by a fresh GRAPH PREDICATE ``F_u`` of arity ``|args| + 1`` (the last argument is
+by a fresh SKOLEM PREDICATE ``F_u`` of arity ``|args| + 1`` (the last argument is
 ``u``'s value), existentially quantified at the very front of the formula,
-together with two first-order axioms making ``F_u`` TOTAL and FUNCTIONAL in its
-first ``|args|`` positions (so it really is the graph of a function
-``args -> u``):
+together with a first-order axiom making ``F_u`` TOTAL in its first ``|args|``
+positions: ``F_u(args, ·)`` is a non-empty set of values for ``u``, and what
+follows is asked of every one of them (see below for why that says "a function
+``args -> u``"):
 
 - **unguarded** ``∃u φ`` (no dependence atom, not slashed): ``args`` = every
   ``∀``-bound variable enclosing this ``∃`` (in order) — the ordinary
@@ -43,13 +44,29 @@ first ``|args|`` positions (so it really is the graph of a function
   ``t̄`` — the atom's own determinant terms override the default.
 
 Every occurrence is then rewritten in place, innermost, as the classical
-``∃u(F_u(args, u) ∧ φ')`` (``φ'`` = the (recursively translated) rest of the
-guard's body, or bare ``F_u(args,u)`` if the guard was the whole body) — an
-ORDINARY first-order ``∃u``, not a team-semantic one. Every ``F_u`` and its two
-axioms then float to the front: ``(χ ∧ ∃F ρ) ≡ ∃F(χ ∧ ρ)`` for ``F`` fresh is
+``∀u(F_u(args, u) → φ')`` (``φ'`` = the (recursively translated) rest of the
+guard's body; if the guard was the whole body, nothing is asked of ``u`` and
+the occurrence is ``∃u F_u(args,u)``) — an ORDINARY first-order quantifier, not
+a team-semantic one. Every ``F_u`` and its axiom then float to the front:
+``(χ ∧ ∃F ρ) ≡ ∃F(χ ∧ ρ)`` for ``F`` fresh is
 an unconditional second-order equivalence, so nesting position never matters.
 ``∀`` is passed through unchanged; literals (atoms, negated atoms) are passed
 through unchanged (they are already classical).
+
+**Total relations say what functions say, and need no identity.** The graph of a
+Skolem function is a total relation, and for a graph ``∀u(F_u(args,u) → φ')`` is
+``φ'`` at the function's value: functions that make the sentence true give
+relations that do. Conversely let total relations make it true. Each ``F_u``
+occurs outside its axiom exactly once: in ``∃u F_u(args,u)``, which the axiom
+implies, or as the antecedent of an implication in a formula built with ``∧``,
+``∨`` and ``∀`` from literals and such implications, which stays true when
+``F_u`` shrinks. So any function inside ``F_u`` (one exists, ``F_u`` being total)
+does as well. Stating that ``F_u`` is a function instead takes
+an ``=`` the sentence never wrote, and the higher-order exporters
+(:mod:`unicode_logic_kit.hol.secondorder`) write ``=`` as a relation without
+axioms: with the empty relation in its place, "total and functional" holds of no
+``F_u``, and no sentence with an existential could be proved. The only ``=`` of the
+result is one the sentence itself contains.
 
 FAITHFULNESS — exactly what is (and is not) covered
 ------------------------------------------------------
@@ -113,6 +130,7 @@ Public API: :func:`dependence_to_eso`, :func:`dependence_holds_eso`.
 
 from typing import FrozenSet, List, Optional, Tuple
 
+from ..fol._identifiers import fresh_variables
 from ..fol.nodes import (
     Node, Variable, Atom, Not, And, Or, Implies, Quantifier,
     Dependence, SlashedExists, SecondOrderQuantifier,
@@ -163,7 +181,7 @@ def _extract_guard(body: Node, var: str) -> Tuple[Optional[Dependence], Optional
 
 
 # ===========================================================================
-# Totality / functionality axiom for a Skolem graph predicate.
+# Totality axiom for a Skolem predicate.
 # ===========================================================================
 
 def _forall_chain(vs: List[Variable], body: Node) -> Node:
@@ -174,25 +192,17 @@ def _forall_chain(vs: List[Variable], body: Node) -> Node:
     return result
 
 
-def _wf_axiom(fname: str, arity: int) -> Node:
-    """``F`` is TOTAL and FUNCTIONAL in its first ``arity`` arguments.
+def _totality_axiom(fname: str, arity: int) -> Node:
+    """``F`` is TOTAL in its first ``arity`` arguments: ``∀x̄ ∃y F(x̄,y)``.
 
-    Totality: ``∀x̄ ∃y F(x̄,y)`` (a bare ``∃y F(y)`` when ``arity == 0``, i.e.
-    ``F`` is non-empty). Functionality: ``∀x̄∀y1∀y2((F(x̄,y1)∧F(x̄,y2))→y1=y2)``.
-    Together these make ``F``'s graph exactly the graph of a total function
-    ``dom^arity -> dom`` (a single constant when ``arity == 0``).
+    A bare ``∃y F(y)`` when ``arity == 0``, i.e. ``F`` is non-empty. That ``F`` is not
+    said to be functional is the point (see the module docstring, "Total relations say
+    what functions say"). The axiom is closed, so its variables need no more than
+    names the parser reads back.
     """
-    xs = [Variable(f"_{fname}_x{i}") for i in range(arity)]
-    y0, y1, y2 = Variable(f"_{fname}_y0"), Variable(f"_{fname}_y1"), Variable(f"_{fname}_y2")
-    totality = _forall_chain(xs, Quantifier("∃", y0, Atom(fname, tuple(xs) + (y0,))))
-    functionality = _forall_chain(
-        xs + [y1, y2],
-        Implies(
-            And(Atom(fname, tuple(xs) + (y1,)), Atom(fname, tuple(xs) + (y2,))),
-            Atom("=", (y1, y2)),
-        ),
-    )
-    return And(totality, functionality)
+    xs = [Variable(name) for name in fresh_variables(arity, letter="x")]
+    y0 = Variable(fresh_variables(1, letter="y")[0])
+    return _forall_chain(xs, Quantifier("∃", y0, Atom(fname, tuple(xs) + (y0,))))
 
 
 # ===========================================================================
@@ -225,8 +235,9 @@ def dependence_to_eso(sentence: Node) -> Node:
     result is just the classically-translated formula, unwrapped). The result
     is meant for :func:`unicode_logic_kit.semantics.secondorder.satisfies_so` /
     :func:`holds`, or for :func:`unicode_logic_kit.hol.secondorder.to_isabelle_so`
-    / :func:`to_thf_so`. See the module docstring for the exact supported
-    grammar and the faithfulness argument.
+    / :func:`to_thf_so`; it contains an ``=`` only where ``sentence`` does, so the
+    way an exporter writes ``=`` touches no sentence without one. See the module
+    docstring for the exact supported grammar and the faithfulness argument.
 
     Raises:
         NotImplementedError: for any node/shape outside the covered fragment —
@@ -251,7 +262,7 @@ def dependence_to_eso(sentence: Node) -> Node:
 
     used_preds = {n.predicate for n in sentence.walk() if isinstance(n, Atom)}
     skolems: List[Tuple[str, int]] = []
-    wf_axioms: List[Node] = []
+    totality_axioms: List[Node] = []
 
     def fresh_pred(base: str) -> str:
         name, candidate, i = f"F_{base}", f"F_{base}", 0
@@ -266,7 +277,7 @@ def dependence_to_eso(sentence: Node) -> Node:
         fname = fresh_pred(var.name)
         arity = len(args)
         skolems.append((fname, arity + 1))
-        wf_axioms.append(_wf_axiom(fname, arity))
+        totality_axioms.append(_totality_axiom(fname, arity))
         return Atom(fname, args + (var,))
 
     def translate(node: Node, foralls: Tuple[str, ...], scope: Tuple[str, ...],
@@ -328,10 +339,11 @@ def dependence_to_eso(sentence: Node) -> Node:
             else:
                 args = tuple(Variable(n) for n in foralls)
                 rest = node.formula
-            graph_atom = introduce_skolem(node.variable, args)
-            body = (graph_atom if rest is None
-                   else And(graph_atom, translate(rest, foralls, new_scope, new_bound)))
-            return Quantifier("∃", node.variable, body)
+            value = introduce_skolem(node.variable, args)
+            if rest is None:
+                return Quantifier("∃", node.variable, value)
+            return Quantifier("∀", node.variable, Implies(
+                value, translate(rest, foralls, new_scope, new_bound)))
 
         if isinstance(node, SlashedExists):
             name = node.variable.name
@@ -355,14 +367,14 @@ def dependence_to_eso(sentence: Node) -> Node:
             # (every bound name so far) rather than `foralls` here is what
             # makes this case translate faithfully.
             args = tuple(Variable(n) for n in scope if n not in node.slashed)
-            graph_atom = introduce_skolem(node.variable, args)
-            body = And(graph_atom, translate(node.formula, foralls, new_scope, new_bound))
-            return Quantifier("∃", node.variable, body)
+            value = introduce_skolem(node.variable, args)
+            return Quantifier("∀", node.variable, Implies(
+                value, translate(node.formula, foralls, new_scope, new_bound)))
 
         raise _fragment_error(node)
 
     core = translate(sentence, foralls=(), scope=(), bound=frozenset())
-    combined = _rebuild_and(list(wf_axioms) + [core])
+    combined = _rebuild_and(totality_axioms + [core])
     result = combined
     for fname, arity in skolems:
         result = SecondOrderQuantifier("∃", fname, arity, result)

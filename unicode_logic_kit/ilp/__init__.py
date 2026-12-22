@@ -43,7 +43,9 @@ A third guard falls out of the same reasoning: a **0-ary** background
 predicate cannot be attached to an example at all, so it would hold globally
 across every example. It is excluded from an inferred vocabulary (visibly, via
 :attr:`IlpTask.excluded_predicates` and a comment in the emitted file) and
-refused if named explicitly.
+refused if named explicitly. So is a predicate whose Prolog name is taken: by the target,
+by ``pos/1`` or ``neg/1`` of the examples file, or by Prolog itself (``Atom/1`` would be
+``atom/1``, a built-in that accepts no facts).
 
 What this module does NOT do
 ----------------------------

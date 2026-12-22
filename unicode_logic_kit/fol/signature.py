@@ -165,16 +165,22 @@ Signature.from_formulas — scope and what it deliberately does NOT infer
 * every predicate's and every function's arity from how it is actually
   applied (an arity conflict ACROSS the batch — the same symbol used with two
   different argument counts somewhere in the batch — is refused with
-  :class:`ValueError` naming the symbol and every arity seen);
+  :class:`ValueError` naming the symbol and every arity seen). A predicate bound by
+  ``∀P`` / ``∃P`` is a variable: it is not declared, and two binders of one name are two
+  variables, whatever their arities. A free predicate that occurs in argument position only
+  (``Positive(G)``) gets the arity the third-order typing of the batch gives it
+  (:func:`~unicode_logic_kit.fol.nodes.analyse_signatures`);
 * every constant's sort from its :class:`~unicode_logic_kit.fol.nodes.SortedConstant`
   occurrences (a plain, unsorted :class:`~unicode_logic_kit.fol.nodes.Constant`
-  occurrence of the same name contributes no sort; a genuine conflict — the
+  occurrence of the same name contributes no sort, and a function of no arguments is the
+  constant of its name; a genuine conflict — the
   SAME constant name annotated with two different concrete sorts somewhere in
   the batch — is refused with :class:`ValueError`, the same spirit as the
-  arity conflict above);
-* the top-level :attr:`Signature.sorts` set, from every
-  :class:`~unicode_logic_kit.fol.nodes.SortedQuantifier`'s and
-  :class:`~unicode_logic_kit.fol.nodes.SortedConstant`'s own sort name (a plain,
+  arity conflict above). A constant counts wherever it stands: as an argument, as the
+  agent of ``K_alice``, in a dependence atom, as the argument of a lambda application;
+* the top-level :attr:`Signature.sorts` set, from the sort name of every sorted binder
+  (:class:`~unicode_logic_kit.fol.nodes.SortedQuantifier` and the sorted counting forms) and
+  every :class:`~unicode_logic_kit.fol.nodes.SortedConstant` (a plain,
   unsorted :class:`~unicode_logic_kit.fol.nodes.Quantifier` contributes nothing
   here — there is no ``default_sort`` concept in this module, unlike
   ``casl_export``);
@@ -224,7 +230,8 @@ Lambda/Application, Measure, the linear/Lambek/team-semantic connectives, …—
 is transparently recursed into via the generic
 :meth:`~unicode_logic_kit.fol.nodes.Node._child_nodes` traversal rather than
 rejected, so an :class:`Atom` buried inside e.g. a modal box or a counting
-quantifier is still checked; there is no ``casl_export``-style fragment
+quantifier is still checked, and so is a term that stands directly on such a
+node, the agent of ``K_alice`` for one; there is no ``casl_export``-style fragment
 gate here) and returns a list of precise, human-readable violation strings —
 one per OFFENDING OCCURRENCE (an undeclared symbol used twice in the formula
 produces two separate messages, one per use site; this module never
@@ -233,7 +240,8 @@ just a distinct-problem count). An empty list means the formula conforms.
 Five violation shapes are produced, all following the pattern
 ``"<kind> '<symbol>' <detail>"``:
 
-* ``undeclared predicate 'Foo' (arity 2)`` / ``undeclared function 'bar'
+* ``undeclared predicate 'Foo' (arity 2)`` / ``undeclared predicate 'G' (in
+  argument position)`` / ``undeclared function 'bar'
   (arity 1)`` / ``undeclared constant 'alice'`` — the symbol is not a key of
   the corresponding :attr:`Signature.predicates` / :attr:`functions` /
   :attr:`constants` mapping. The six comparison/equality predicates (``=``,
@@ -284,7 +292,9 @@ Variables never need declaring (per the task's own framing) — a bare
 :class:`Variable` is only ever looked up in the quantifier-scope environment
 built while walking, never checked against :attr:`Signature.constants`; an
 unbound (free) variable simply resolves to sort ``None`` and is silently
-skipped, exactly like an unbound one under a plain :class:`Quantifier`.
+skipped, exactly like an unbound one under a plain :class:`Quantifier`. A
+predicate bound by ``∀P`` / ``∃P`` is a variable as well: inside the scope of
+its quantifier it is neither undeclared nor compared with a declaration of its name.
 
 Subsorting (``S < T``) — a subset-semantics reading, not full order-sorted algebra
 -----------------------------------------------------------------------------------
@@ -358,12 +368,12 @@ here means immutable-by-construction, not usable as a ``dict``/``set`` key.
 
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 
+from ._fol_nodes import constant_symbol_name
+from ._ho_nodes import rename_predicates_apart
 from .nodes import (
-    Node, Atom, Function, Constant, SortedConstant, Variable,
-    Quantifier, SortedQuantifier, SortedCount, SortedCardinality,
-    Count, Cardinality,
+    Node, Atom, Function, PredicateTerm, SortedConstant, Variable, analyse_signatures,
 )
 from ._truth_constants import is_truth_constant
 
@@ -392,7 +402,8 @@ def inventory_of(node: Node):
     need to do, minus its refusals: a predicate or function used at two
     different arities somewhere under ``node`` contributes TWO separate
     ``(name, arity)`` entries to the returned set (rather than being
-    refused as a conflict), and a name used both as a bare constant and as
+    refused as a conflict; a predicate bound by ``∀P`` / ``∃P`` is a variable
+    and contributes none), and a name used both as a bare constant and as
     an applied function contributes to BOTH the constants set and the
     functions set (rather than being refused as a namespace clash). It
     exists for :mod:`unicode_logic_kit.eval.predicate_match`, whose whole
@@ -406,33 +417,60 @@ def inventory_of(node: Node):
     constants ``$true`` / ``$false`` excluded, exactly like
     :meth:`from_formulas`'s classification); ``constants`` is
     a set of names (:class:`Constant` and :class:`SortedConstant`
-    occurrences alike — a sorted constant's own inline sort annotation is
+    occurrences alike, and a function of no arguments, which is the constant
+    of its name — a sorted constant's own inline sort annotation is
     not part of this vocabulary-shape inventory).
 
-    The walk is :meth:`~unicode_logic_kit.fol.nodes.Node.walk` — every node in
-    the tree, pre-order, via the generic ``_child_nodes()`` recursion — so a
+    The walk (:func:`_vocabulary`, which :meth:`Signature.from_formulas` reads
+    too) visits every node in the tree, pre-order, via the generic
+    ``_child_nodes()`` recursion, and classifies a node by its class,
+    regardless of whether it sits in formula or term position. So a
     symbol nested under a modal operator, inside a counting quantifier's set
     builder, or under any other construct this module does not itself know
-    about is still found. This flat "classify every node, regardless of
-    whether it sits in formula or term position" pass needs no
-    formula/term dispatch to be complete (unlike :meth:`from_formulas`'s own
-    walk, which routes a nested FORMULA field back through its
-    formula-walker for the same reason) — every ``Node``-valued field,
-    wherever it lives structurally, is a ``walk()`` stop in its own right.
+    about is still found, and so is a term that stands directly on such a
+    node (the agent of ``K_alice``, the arguments of a dependence atom).
     """
     predicates: Set[Tuple[str, int]] = set()
     functions: Set[Tuple[str, int]] = set()
     constants: Set[str] = set()
-    for n in node.walk():
-        if isinstance(n, Atom):
-            if n.predicate not in _BUILTIN_PREDS and not is_truth_constant(n):
-                predicates.add((n.predicate, len(n.args)))
-        elif isinstance(n, Function):
-            if n.name not in _BUILTIN_FUNCS:
-                functions.add((n.name, len(n.args)))
-        elif isinstance(n, (Constant, SortedConstant)):
-            constants.add(n.name)
+    for kind, name, n in _vocabulary(node):
+        if kind == "constant":
+            constants.add(name)
+        elif kind == "function":
+            functions.add((name, len(n.args)))
+        elif isinstance(n, Atom):
+            predicates.add((name, len(n.args)))
     return predicates, functions, constants
+
+
+def _vocabulary(formula: Node) -> Iterator[Tuple[str, str, Node]]:
+    """``(kind, name, node)`` for every occurrence of a symbol of the user's in ``formula``, in
+    pre-order.
+
+    The kinds are ``"predicate"`` (an applied one, and one in argument position), ``"function"``,
+    ``"constant"`` (a function of no arguments is the constant of its name) and ``"sort"``. The
+    built-in operators and the truth constants are no vocabulary, and neither is a predicate that
+    a ``∀P`` / ``∃P`` above the occurrence binds: it is a variable.
+    """
+    stack: List[Tuple[Node, FrozenSet[str]]] = [(formula, frozenset())]
+    while stack:
+        node, bound = stack.pop()
+        if isinstance(getattr(node, "sort", None), str):
+            yield "sort", node.sort, node
+        constant = constant_symbol_name(node)
+        if constant is not None:
+            yield "constant", constant, node
+        elif isinstance(node, Function):
+            if node.name not in _BUILTIN_FUNCS:
+                yield "function", node.name, node
+        elif isinstance(node, (Atom, PredicateTerm)):
+            name = node.predicate if isinstance(node, Atom) else node.name
+            if name not in bound and name not in _BUILTIN_PREDS and not is_truth_constant(node):
+                yield "predicate", name, node
+        binding = node._binding()
+        if binding is not None and binding.kind == "predicate":
+            bound |= {binding.name}         # its scope is its only child
+        stack.extend((child, bound) for child in reversed(list(node._child_nodes())))
 
 
 # =============================================================================
@@ -778,64 +816,37 @@ class Signature:
         refused here and answered there; declare the constant under one
         sort, or leave it out of the signature and let the formulas speak.
         """
+        formulas = list(formulas)
         pred_arities: Dict[str, set] = {}
         func_arities: Dict[str, set] = {}
         const_sorts: Dict[str, set] = {}
         const_names: set = set()
         func_names: set = set()
         literal_sorts: set = set()
+        argument_predicates: set = set()
 
-        def walk_formula(node: Node) -> None:
-            if isinstance(node, Atom):
-                if node.predicate not in _BUILTIN_PREDS and not is_truth_constant(node):
-                    pred_arities.setdefault(node.predicate, set()).add(len(node.args))
-                for a in node.args:
-                    walk_term(a)
-                return
-            if isinstance(node, SortedQuantifier):
-                literal_sorts.add(node.sort)
-                walk_formula(node.formula)
-                return
-            if isinstance(node, SortedCount):
-                # a sort that occurs only in a sorted counting quantifier is a sort of the signature too
-                literal_sorts.add(node.sort)
-            for child in node._child_nodes():
-                walk_formula(child)
-
-        def walk_term(node: Node) -> None:
-            if isinstance(node, SortedConstant):
-                const_names.add(node.name)
-                const_sorts.setdefault(node.name, set()).add(node.sort)
-                literal_sorts.add(node.sort)
-                return
-            if isinstance(node, Constant):
-                const_names.add(node.name)
-                return
-            if isinstance(node, Function):
-                if node.name not in _BUILTIN_FUNCS:
-                    func_arities.setdefault(node.name, set()).add(len(node.args))
-                    func_names.add(node.name)
-                for a in node.args:
-                    walk_term(a)
-                return
-            # TERM nodes that carry a genuine FORMULA field (the counting
-            # comparisons' set builders): route it back through the formula
-            # walker — otherwise every predicate used only inside a
-            # |{v : …}| body would be invisible (review-confirmed gap).
-            formula_field = getattr(node, "formula", None)
-            if formula_field is not None:
-                if isinstance(node, SortedCardinality):
-                    literal_sorts.add(node.sort)
-                walk_formula(formula_field)
-                for child in node._child_nodes():
-                    if child is not formula_field:
-                        walk_term(child)
-                return
-            for child in node._child_nodes():
-                walk_term(child)
-
-        for f in formulas:
-            walk_formula(f)
+        for formula in formulas:
+            for kind, name, node in _vocabulary(formula):
+                if kind == "sort":
+                    literal_sorts.add(name)
+                elif kind == "constant":
+                    const_names.add(name)
+                    if isinstance(node, SortedConstant):
+                        const_sorts.setdefault(name, set()).add(node.sort)
+                elif kind == "function":
+                    func_names.add(name)
+                    func_arities.setdefault(name, set()).add(len(node.args))
+                elif isinstance(node, Atom):
+                    pred_arities.setdefault(name, set()).add(len(node.args))
+                else:
+                    argument_predicates.add(name)
+        # A predicate in argument position (``Positive(G)``) shows no arity of its own. Where it
+        # is applied nowhere, the third-order typing of the whole batch says what it is.
+        if not argument_predicates <= pred_arities.keys():
+            apart, _ = rename_predicates_apart(formulas)
+            typed = analyse_signatures(apart).arity
+            for name in argument_predicates - pred_arities.keys():
+                pred_arities[name] = {typed[name]}
 
         clash = const_names & func_names
         if clash:
@@ -886,8 +897,13 @@ class Signature:
         """Render this signature as the rich, JSON-compatible, key-order-stable dict.
 
         See the module docstring's "The richer explicit dict form" section
-        for the exact shape. ``Signature.from_dict(sig.to_dict())`` always
-        reconstructs a :class:`Signature` equal to ``sig``.
+        for the exact shape. ``Signature.from_dict(sig.to_dict())``
+        reconstructs a :class:`Signature` equal to ``sig`` whenever
+        :attr:`sorts` holds every sort the declarations mention, which is so
+        for every signature ``from_dict`` and ``from_formulas`` build and for
+        every :meth:`merge` of two such signatures. The plain constructor
+        takes ``sorts`` as it is given; what ``from_dict`` rebuilds from a
+        signature that leaves a mentioned sort out has that sort added.
         """
         predicates = {
             name: {
@@ -931,7 +947,7 @@ class Signature:
         rejected).
         """
         violations: List[str] = []
-        _walk_formula(formula, {}, self, violations)
+        _check(formula, {}, self, violations)
         return violations
 
     # -------------------------------------------------------------------
@@ -1140,151 +1156,80 @@ def _merge_section(a: Mapping, b: Mapping, kind: str) -> dict:
 # validate() helpers — a single-pass, generically-recursive walk
 # =============================================================================
 
-def _walk_formula(node: Node, env: Dict[str, Optional[str]], sig: Signature,
-                  violations: List[str]) -> None:
-    """Walk a formula node, threading the sorted-variable environment.
+def _check(node: Node, env: Dict[Tuple[str, str], Optional[str]], sig: Signature,
+           violations: List[str]) -> Optional[str]:
+    """Check one node and everything below it, and return the concrete sort of a term (``None``
+    for a formula and for a term whose sort is unknown: see the module docstring for the rules).
 
-    Recognises :class:`Atom` (checked via :func:`_check_atom`),
-    :class:`SortedQuantifier` and :class:`Quantifier` (both extend ``env``
-    for their body — sorted with a concrete sort, plain with ``None``,
-    correctly shadowing an outer binding of the same variable name), and the
-    counting binders :class:`Count` and :class:`SortedCount`, which extend
-    ``env`` the same way (the set-builder terms are handled in
-    :func:`_term_sort`); every
-    other node type is transparently recursed into via
-    ``node._child_nodes()`` with the SAME ``env`` — this is what lets an
-    ``Atom`` nested under a modal/temporal/counting/… node still get
-    checked, without this module needing to know about every node class in
-    the kit.
+    A node is recognised by its class, not by where it stands, so a term is checked wherever a
+    node class puts one: under an :class:`Atom`, as the agent of ``K_a``, in a dependence atom, as
+    the argument of a lambda application. ``env`` holds what the binders above the node bind,
+    ``(kind, name)`` -> the sort of a variable (``None`` when it has none). A binder extends it over
+    its scope, which shadows an outer binding of the same name; a predicate bound by ``∀P`` /
+    ``∃P`` is a variable, so it needs no declaration.
     """
-    if isinstance(node, Atom):
-        _check_atom(node, env, sig, violations)
-        return
-    if isinstance(node, SortedQuantifier):
-        new_env = dict(env)
-        new_env[node.variable.name] = node.sort
-        _walk_formula(node.formula, new_env, sig, violations)
-        return
-    if isinstance(node, Quantifier):
-        new_env = dict(env)
-        new_env[node.variable.name] = None
-        _walk_formula(node.formula, new_env, sig, violations)
-        return
-    if isinstance(node, (SortedCount, Count)):
-        # A counting quantifier binds its variable exactly as a quantifier
-        # does, so an atom in its matrix sees the variable at the counting
-        # sort (``None`` for the unsorted form).
-        new_env = dict(env)
-        new_env[node.variable.name] = getattr(node, "sort", None)
-        _walk_formula(node.formula, new_env, sig, violations)
-        return
-    for child in node._child_nodes():
-        _walk_formula(child, env, sig, violations)
-
-
-def _check_atom(node: Atom, env: Dict[str, Optional[str]], sig: Signature,
-                violations: List[str]) -> None:
-    """Check one Atom occurrence: declaredness, arity, and per-argument sort."""
-    arity = len(node.args)
-    if node.predicate in _BUILTIN_PREDS:
-        for arg in node.args:
-            _term_sort(arg, env, sig, violations)
-        return
-    if is_truth_constant(node):
-        return          # `$true` / `$false` (and ``⊤`` / ``⊥``): no argument, no vocabulary to declare
-    decl = sig.predicates.get(node.predicate)
-    if decl is None:
-        violations.append(f"undeclared predicate '{node.predicate}' (arity {arity})")
-        for arg in node.args:
-            _term_sort(arg, env, sig, violations)
-        return
-    if decl.arity != arity:
-        violations.append(
-            f"predicate '{node.predicate}' expects arity {decl.arity}, used "
-            f"with arity {arity}"
-        )
-    for i, arg in enumerate(node.args):
-        arg_sort = _term_sort(arg, env, sig, violations)
-        if decl.arg_sorts is not None and i < len(decl.arg_sorts):
-            declared = decl.arg_sorts[i]
-            if declared is not None and arg_sort is not None and not (
-                arg_sort == declared or sig.is_subsort(arg_sort, declared)
-            ):
-                violations.append(
-                    f"predicate '{node.predicate}' argument {i + 1} expects "
-                    f"sort '{declared}', got sort '{arg_sort}'"
-                )
-
-
-def _term_sort(node: Node, env: Dict[str, Optional[str]], sig: Signature,
-               violations: List[str]) -> Optional[str]:
-    """Check one term occurrence and return its resolved concrete sort (or
-    ``None`` if unknown/unsorted) — see the module docstring for the rules
-    determining a term's concrete sort per node kind."""
     if isinstance(node, Variable):
-        return env.get(node.name)
-    if isinstance(node, SortedConstant):
-        decl = sig.constants.get(node.name)
-        if decl is None:
-            violations.append(f"undeclared constant '{node.name}'")
-        elif decl.sort is not None and decl.sort != node.sort:
+        return env.get(("individual", node.name))
+    constant = constant_symbol_name(node)
+    if constant is not None:
+        own_sort = node.sort if isinstance(node, SortedConstant) else None
+        declared = sig.constants.get(constant)
+        if declared is None:
+            violations.append(f"undeclared constant '{constant}'")
+            return own_sort
+        if own_sort is not None and declared.sort is not None and declared.sort != own_sort:
             violations.append(
-                f"constant '{node.name}' is annotated sort '{node.sort}' "
-                f"here but declared sort '{decl.sort}' in the signature"
+                f"constant '{constant}' is annotated sort '{own_sort}' "
+                f"here but declared sort '{declared.sort}' in the signature"
             )
-        return node.sort
-    if isinstance(node, Constant):
-        decl = sig.constants.get(node.name)
-        if decl is None:
-            violations.append(f"undeclared constant '{node.name}'")
-            return None
-        return decl.sort
+        return own_sort if own_sort is not None else declared.sort
+    if isinstance(node, Atom):
+        if node.predicate in _BUILTIN_PREDS or is_truth_constant(node) or (
+                "predicate", node.predicate) in env:
+            _check_arguments(node.args, None, "", env, sig, violations)
+        else:
+            _check_application("predicate", node.predicate, node.args,
+                               sig.predicates.get(node.predicate), env, sig, violations)
+        return None
     if isinstance(node, Function):
-        arity = len(node.args)
         if node.name in _BUILTIN_FUNCS:
-            for arg in node.args:
-                _term_sort(arg, env, sig, violations)
+            _check_arguments(node.args, None, "", env, sig, violations)
             return None
         decl = sig.functions.get(node.name)
-        if decl is None:
-            violations.append(f"undeclared function '{node.name}' (arity {arity})")
-            for arg in node.args:
-                _term_sort(arg, env, sig, violations)
-            return None
-        if decl.arity != arity:
-            violations.append(
-                f"function '{node.name}' expects arity {decl.arity}, used "
-                f"with arity {arity}"
-            )
-        for i, arg in enumerate(node.args):
-            arg_sort = _term_sort(arg, env, sig, violations)
-            if decl.arg_sorts is not None and i < len(decl.arg_sorts):
-                declared = decl.arg_sorts[i]
-                if declared is not None and arg_sort is not None and not (
-                    arg_sort == declared or sig.is_subsort(arg_sort, declared)
-                ):
-                    violations.append(
-                        f"function '{node.name}' argument {i + 1} expects "
-                        f"sort '{declared}', got sort '{arg_sort}'"
-                    )
-        return decl.result_sort
-    # A TERM node with a genuine FORMULA field (Cardinality/SortedCardinality
-    # set builders): the buried Atoms must go back through the FORMULA
-    # walker or they escape declaredness/arity/sort checking entirely
-    # (review-confirmed: '|{v : Votes(x, v)}| > …' validated as clean
-    # against a Signature declaring Votes at the wrong arity).
-    formula_field = getattr(node, "formula", None)
-    if formula_field is not None:
-        inner_env = env
-        if isinstance(node, (SortedCardinality, Cardinality)):
-            # The set builder binds its variable over the matrix.
-            inner_env = dict(env)
-            inner_env[node.variable.name] = getattr(node, "sort", None)
-        _walk_formula(formula_field, inner_env, sig, violations)
-        for child in node._child_nodes():
-            if child is not formula_field:
-                _term_sort(child, env, sig, violations)
+        _check_application("function", node.name, node.args, decl, env, sig, violations)
+        return None if decl is None else decl.result_sort
+    if isinstance(node, PredicateTerm):
+        if ("predicate", node.name) not in env and node.name not in sig.predicates:
+            violations.append(f"undeclared predicate '{node.name}' (in argument position)")
         return None
+    binding = node._binding()
+    inner, scope = env, None
+    if binding is not None:
+        inner = {**env, (binding.kind, binding.name): getattr(node, "sort", None)}
+        scope = getattr(node, binding.scope_field)
     for child in node._child_nodes():
-        _term_sort(child, env, sig, violations)
+        _check(child, inner if child is scope else env, sig, violations)
     return None
+
+
+def _check_application(kind: str, name: str, args: Tuple[Node, ...], decl, env, sig: Signature,
+                       violations: List[str]) -> None:
+    """Check one use of the symbol ``name``: declaredness, arity, and the sort of each argument."""
+    if decl is None:
+        violations.append(f"undeclared {kind} '{name}' (arity {len(args)})")
+    elif decl.arity != len(args):
+        violations.append(
+            f"{kind} '{name}' expects arity {decl.arity}, used with arity {len(args)}")
+    _check_arguments(args, None if decl is None else decl.arg_sorts, f"{kind} '{name}'",
+                     env, sig, violations)
+
+
+def _check_arguments(args: Tuple[Node, ...], arg_sorts, what: str, env, sig: Signature,
+                     violations: List[str]) -> None:
+    """Check each argument, and its sort against the declared one where both are known."""
+    for i, arg in enumerate(args):
+        arg_sort = _check(arg, env, sig, violations)
+        declared = arg_sorts[i] if arg_sorts is not None and i < len(arg_sorts) else None
+        if declared is not None and arg_sort is not None and not sig.is_subsort(arg_sort, declared):
+            violations.append(
+                f"{what} argument {i + 1} expects sort '{declared}', got sort '{arg_sort}'")

@@ -209,6 +209,7 @@ from .nodes import (
     Always, Eventually, Next, Until,
     Historically, Once, Previous, Since,
     Obligatory, Permitted, SortedQuantifier,
+    Constant, Number, Function, Measure,
 )
 from ._hybrid_nodes import Down
 from ._fol_nodes import constant_name_to_ascii
@@ -218,7 +219,7 @@ from ._msfl_nodes import _reduce_nl_nodes, key_text, nonempty_sort_axioms, sort_
 from ._truth_constants import truth_value
 from .frames import (
     FRAME_CONDITIONS, FRAMES as _SHARED_FRAMES, UnsupportedFrameCondition,
-    resolve_frame, parse_geach,
+    require_supported, resolve_frame, parse_geach,
 )
 from ._numeral_symbols import numerals_as_constants, prefixed_numeral_name
 from ._symbol_names import SymbolNames, dedupe
@@ -285,11 +286,18 @@ _FRAMES = _SHARED_FRAMES
 
 
 def _resolve_frame(frame: str, *, route: str = "qml") -> tuple:
-    """The conditions of ``frame``, refusing what a FIRST-ORDER route cannot
-    express: the three non-first-order conditions (Löb, McKinsey, Grz) are
-    named as the scope boundary they are, with the higher-order routes that
-    DO carry them pointed at — never silently dropped, which would answer
-    about a larger frame class than the caller asked for."""
+    """The conditions of ``frame`` — the alethic system or the system of an agent
+    family — refusing what a FIRST-ORDER route cannot express: the three
+    non-first-order conditions (Löb, McKinsey, Grz) are named as the scope boundary
+    they are, with the higher-order routes that DO carry them pointed at — never
+    silently dropped, which would answer about a larger frame class than the caller
+    asked for."""
+    elsewhere = (
+        "Use the higher-order embeddings hol.thf_modal.to_thf_modal_full / "
+        "hol.isabelle_modal.to_isabelle_modal with the same frame — they assert the "
+        "schema itself." if route == "qml" else
+        "For knowledge and belief atp.kripke_enum.modal_enum_search refutes under it on "
+        "finite frames.")
     try:
         conds = resolve_frame(frame)
     except ValueError as exc:
@@ -297,20 +305,20 @@ def _resolve_frame(frame: str, *, route: str = "qml") -> tuple:
     for cond in conds:
         entry = FRAME_CONDITIONS.get(cond)
         if entry is not None and not entry.first_order:
-            raise NotImplementedError(
+            raise UnsupportedFrameCondition(
                 f"{route}: the frame {frame!r} needs the condition {cond!r} "
                 f"({entry.description}), which the first-order embedding "
-                "cannot express. Use the higher-order embeddings "
-                "hol.thf_modal.to_thf_modal_full / "
-                "hol.isabelle_modal.to_isabelle_modal with the same frame — "
-                "they assert the schema itself.")
+                f"cannot express. {elsewhere}")
     return conds
 
 
-def _geach_axiom(spec, W, R):
+def _geach_axiom(spec, W, R, agent=None):
     """The Scott–Lemmon condition of ``G(m,n,r,s)`` as a closed FO axiom::
 
         ∀w,u,v (R^m(w,u) ∧ R^r(w,v) → ∃t (R^n(u,t) ∧ R^s(v,t)))
+
+    ``agent`` is the agent variable of an agent-indexed relation (``R`` then reads it):
+    the axiom holds for every object in its place.
 
     ``R^0(a,b)`` is ``a = b`` and ``R^k`` for ``k > 1`` chains ``k-1``
     existentially bound intermediate worlds, each World-guarded like every
@@ -346,12 +354,94 @@ def _geach_axiom(spec, W, R):
     w, u, v, s = mint(), mint(), mint(), mint()
     antecedent = And(And(W(w), And(W(u), W(v))),
                      And(path(w, u, spec.m), path(w, v, spec.r)))
+    if agent is not None:
+        antecedent = And(Atom(_OBJECT, (agent,)), antecedent)
     consequent = Quantifier(_EXISTS, s, And(
         W(s), And(path(u, s, spec.n), path(v, s, spec.s))))
     body = Implies(antecedent, consequent)
-    for var in (v, u, w):
+    for var in (v, u, w) if agent is None else (v, u, w, agent):
         body = Quantifier(_FORALL, var, body)
     return body
+
+
+#: Condition name → its clause: how many of the worlds ``w, v, u`` it speaks about, the
+#: step it presupposes between them (``None``: none) and what it claims. A claim that needs
+#: one more world binds ``t`` (or ``u``) itself. The relation and the guard come from the
+#: caller, so the alethic relation and the agent-indexed ones have the same conditions, and
+#: a condition that has no clause here is refused (:func:`_frame_condition_axioms`).
+_FRAME_CLAUSES = {
+    "refl": (1, None, lambda R, W, w, v, u, t: R(w, w)),
+    "trans": (3, lambda R, w, v, u: And(R(w, v), R(v, u)),
+              lambda R, W, w, v, u, t: R(w, u)),
+    "sym": (2, lambda R, w, v, u: R(w, v), lambda R, W, w, v, u, t: R(v, w)),
+    "eucl": (3, lambda R, w, v, u: And(R(w, v), R(w, u)),
+             lambda R, W, w, v, u, t: R(v, u)),
+    "serial": (1, None, lambda R, W, w, v, u, t: Quantifier(
+        _EXISTS, v, And(W(v), R(w, v)))),
+    # .2 convergence: ∀w,v,u (Rwv ∧ Rwu → ∃t (Rvt ∧ Rut)).
+    "directed": (3, lambda R, w, v, u: And(R(w, v), R(w, u)),
+                 lambda R, W, w, v, u, t: Quantifier(
+                     _EXISTS, t, And(W(t), And(R(v, t), R(u, t))))),
+    # .3 no-branching: ∀w,v,u (Rwv ∧ Rwu → Rvu ∨ Ruv). With reflexivity the
+    # v=u case is covered (Rvv), so no world-equality is needed.
+    "connected": (3, lambda R, w, v, u: And(R(w, v), R(w, u)),
+                  lambda R, W, w, v, u, t: Or(R(v, u), R(u, v))),
+    # CD: at most one successor. ∀w,v,u (Rwv ∧ Rwu → v = u).
+    "functional": (3, lambda R, w, v, u: And(R(w, v), R(w, u)),
+                   lambda R, W, w, v, u, t: Atom("=", (v, u))),
+    # C4: ∀w,v (Rwv → ∃u (Rwu ∧ Ruv)).
+    "dense": (2, lambda R, w, v, u: R(w, v), lambda R, W, w, v, u, t: Quantifier(
+        _EXISTS, u, And(W(u), And(R(w, u), R(u, v))))),
+    # Ṁ: ∀w,v (Rwv → Rvv) — every accessible world is reflexive.
+    "shift_refl": (2, lambda R, w, v, u: R(w, v), lambda R, W, w, v, u, t: R(v, v)),
+    # Ver: no accessible worlds at all, so □φ holds vacuously everywhere.
+    "empty": (2, None, lambda R, W, w, v, u, t: Not(R(w, v))),
+}
+
+
+def _paired(parts: List[Node]) -> Node:
+    """The conjunction of ``parts``, two at a time: ``(a ∧ b) ∧ ((c ∧ d) ∧ e)``."""
+    if len(parts) == 1:
+        return parts[0]
+    head = And(parts[0], parts[1])
+    return head if len(parts) == 2 else And(head, _paired(parts[2:]))
+
+
+def _frame_condition_axioms(conds, relation: str, route: str, agent=None) -> List[Node]:
+    """The frame conditions ``conds`` as World-guarded axioms about ``relation``.
+
+    ``agent`` is the variable of the agent when the relation is agent-indexed
+    (``Rel(a, w, v)``); every axiom then holds for every object in its place.
+
+    Raises:
+        UnsupportedFrameCondition: a condition this function has no axiom for. A
+            condition added to the registry can so never be left out without a word.
+    """
+    specs = {cond: parse_geach(cond) for cond in conds}
+    require_supported(route, conds, {*_FRAME_CLAUSES, "geach"})
+    W = lambda z: Atom(_WORLD, (z,))
+    lead = () if agent is None else (agent,)
+    R = lambda a, b: Atom(relation, (*lead, a, b))
+    w, v, u, t = _v("w", "v", "u", "t")
+    out: List[Node] = []
+    for cond, (count, step, claim) in _FRAME_CLAUSES.items():
+        if cond not in conds:
+            continue
+        worlds = (w, v, u)[:count]
+        body = claim(R, W, w, v, u, t)
+        if cond != "empty":
+            # "empty" is a bare negation: the relation holds of worlds only (its typing
+            # axiom), so a guard would say nothing.
+            guards: List[Node] = [Atom(_OBJECT, (a,)) for a in lead] + [W(z) for z in worlds]
+            if step is not None:
+                guards.append(step(R, w, v, u))
+            body = Implies(_paired(guards), body)
+        for var in reversed((*lead, *worlds)):
+            body = Quantifier(_FORALL, var, body)
+        out.append(body)
+    out += [_geach_axiom(spec, W, R, agent)
+            for spec in (specs[cond] for cond in conds) if spec is not None]
+    return out
 
 
 #: The letter every world variable this module mints is built from (plus
@@ -668,53 +758,27 @@ _AGENT_FAMILIES = {"epistemic": _R_KNOWS, "doxastic": _R_BELIEVES,
 def _agent_frame_axioms(rel_name: str, conds) -> List[Node]:
     """Frame axioms for an AGENT-INDEXED relation ``Rel(a, w, v)`` (per agent ``a``).
 
-    Mirrors the alethic frame conditions but quantifies the agent too, so a chosen
+    The alethic frame conditions with the agent quantified too, so a chosen
     epistemic/doxastic system (e.g. S5 for knowledge, KD45 for belief) constrains every
     agent's accessibility — making e.g. factivity ``K_a φ → φ`` valid under a reflexive
     (T/S4/S5) epistemic system.
     """
-    a, w, v, u = _v("a", "w", "v", "u")
-    W = lambda z: Atom(_WORLD, (z,))
-    O = lambda z: Atom(_OBJECT, (z,))
-    Rel = lambda *args: Atom(rel_name, tuple(args))
-    fa = lambda var, body: Quantifier(_FORALL, var, body)
-    fa4 = lambda body: fa(a, fa(w, fa(v, fa(u, body))))
-    out: List[Node] = [
-        # typing: Rel(a, w, v) → Object(a) ∧ World(w) ∧ World(v).
-        fa(a, fa(w, fa(v, Implies(Rel(a, w, v), And(O(a), And(W(w), W(v))))))),
-    ]
-    if "refl" in conds:
-        out.append(fa(a, fa(w, Implies(And(O(a), W(w)), Rel(a, w, w)))))
-    if "trans" in conds:
-        out.append(fa4(Implies(
-            And(And(O(a), W(w)), And(And(W(v), W(u)), And(Rel(a, w, v), Rel(a, v, u)))),
-            Rel(a, w, u))))
-    if "sym" in conds:
-        out.append(fa(a, fa(w, fa(v, Implies(
-            And(And(O(a), W(w)), And(W(v), Rel(a, w, v))), Rel(a, v, w))))))
-    if "eucl" in conds:
-        out.append(fa4(Implies(
-            And(And(O(a), W(w)), And(And(W(v), W(u)), And(Rel(a, w, v), Rel(a, w, u)))),
-            Rel(a, v, u))))
-    if "serial" in conds:
-        out.append(fa(a, fa(w, Implies(And(O(a), W(w)),
-                   Quantifier(_EXISTS, v, And(W(v), Rel(a, w, v)))))))
-    if "directed" in conds:
-        out.append(fa(a, fa(w, fa(v, fa(u, Implies(
-            And(And(O(a), W(w)), And(And(W(v), W(u)), And(Rel(a, w, v), Rel(a, w, u)))),
-            Quantifier(_EXISTS, Variable("z"), And(W(Variable("z")),
-                       And(Rel(a, v, Variable("z")), Rel(a, u, Variable("z")))))))))))
-    if "connected" in conds:
-        out.append(fa(a, fa(w, fa(v, fa(u, Implies(
-            And(And(O(a), W(w)), And(And(W(v), W(u)), And(Rel(a, w, v), Rel(a, w, u)))),
-            Or(Rel(a, v, u), Rel(a, u, v))))))))
-    return out
+    a, w, v = _v("a", "w", "v")
+    typing: Node = Implies(
+        Atom(rel_name, (a, w, v)),
+        And(Atom(_OBJECT, (a,)), And(Atom(_WORLD, (w,)), Atom(_WORLD, (v,)))))
+    for var in (v, w, a):
+        typing = Quantifier(_FORALL, var, typing)
+    return [typing] + _frame_condition_axioms(conds, rel_name, "qml", agent=a)
 
 
 # Every accessibility relation this embedding can introduce. ``qml_axioms`` called
 # WITHOUT a formula ("give me the background theory") emits axioms for all of them.
 QML_RELATIONS = (_R_ALETHIC, _R_TEMPORAL, _R_NEXT, _R_DEONTIC,
                  _R_KNOWS, _R_BELIEVES, _R_SAYS, _R_WANTS)
+
+#: The operators whose relation is indexed by an agent term.
+_AGENT_NODES = (Knows, Believes, Says, Wants)
 
 # Which relation each modal node reads. ``Until`` / ``Since`` are deliberately ABSENT:
 # ``_st`` rejects them outright (not first-order definable), so they can never reach a
@@ -1029,12 +1093,21 @@ def qml_axioms(mode: str = "constant", frame: str = "K", systems=None,
     """Return the background axioms (sort typing, frame conditions, domain regime).
 
     The conjunction of these is the hypothesis under which a translated formula's
-    validity is checked. ``frame`` ∈ {K, T, S4, S5, KD, KD45} sets the ALETHIC system;
-    ``mode`` selects the domain regime (see the module docstring for the existence-axiom
+    validity is checked, together with one thing they do not hold: that the free world
+    of the image is a ``World`` and that its constants, functions and free variables are
+    ``Object`` s. That belongs to the one formula and its world, not to the background
+    theory, and :func:`qml_validity_formula` puts it in front of the image. Use that
+    function (or the ``qml`` → ``fol`` edge of :mod:`unicode_logic_kit.comorphism`) for a
+    validity question instead of joining these axioms to an image by hand. ``frame`` sets the ALETHIC system: a name of
+    :data:`unicode_logic_kit.fol.frames.FRAMES` or a Scott–Lemmon spec like
+    ``"G(1,1,1,1)"``; a system with a condition no first-order sentence expresses (GL,
+    S4.1, Grz) raises
+    :class:`~unicode_logic_kit.fol.frames.UnsupportedFrameCondition`. ``mode`` selects the domain regime (see the module docstring for the existence-axiom
     correspondence). ``systems`` optionally sets the frame system for the AGENT-INDEXED
     epistemic / doxastic relations, e.g. ``systems={"epistemic": "S5", "doxastic": "KD45"}``
     — so knowledge can be made factive (T/S4/S5) and belief consistent (KD45), symmetric
-    to the THF exporter.
+    to the THF exporter. Every system ``frame`` accepts is accepted there, with the same
+    conditions per agent and the same refusals.
 
     The temporal (``T`` reflexive + transitive, ``N ⊆ T``) and deontic (``D`` serial)
     conditions are **on by default**, which is what brings this route into agreement with
@@ -1097,50 +1170,7 @@ def qml_axioms(mode: str = "constant", frame: str = "K", systems=None,
     axioms += [_relation_typing(rel)
                for rel in (_R_TEMPORAL, _R_NEXT, _R_DEONTIC) if rel in used]
 
-    if "refl" in conds:
-        axioms.append(fa(w, Implies(W(w), R(w, w))))
-    if "trans" in conds:
-        axioms.append(fa(w, fa(v, fa(u, Implies(
-            And(And(W(w), W(v)), And(W(u), And(R(w, v), R(v, u)))), R(w, u))))))
-    if "sym" in conds:
-        axioms.append(fa(w, fa(v, Implies(And(And(W(w), W(v)), R(w, v)), R(v, w)))))
-    if "eucl" in conds:
-        axioms.append(fa(w, fa(v, fa(u, Implies(
-            And(And(W(w), W(v)), And(W(u), And(R(w, v), R(w, u)))), R(v, u))))))
-    if "serial" in conds:
-        axioms.append(fa(w, Implies(W(w), Quantifier(_EXISTS, v, And(W(v), R(w, v))))))
-    if "directed" in conds:
-        # .2 convergence: ∀w,v,u (Rwv ∧ Rwu → ∃z (Rvz ∧ Ruz)).
-        axioms.append(fa(w, fa(v, fa(u, Implies(
-            And(And(W(w), W(v)), And(W(u), And(R(w, v), R(w, u)))),
-            Quantifier(_EXISTS, t, And(W(t), And(R(v, t), R(u, t)))))))))
-    if "connected" in conds:
-        # .3 no-branching: ∀w,v,u (Rwv ∧ Rwu → Rvu ∨ Ruv). With reflexivity the
-        # v=u case is covered (Rvv), so no world-equality is needed.
-        axioms.append(fa(w, fa(v, fa(u, Implies(
-            And(And(W(w), W(v)), And(W(u), And(R(w, v), R(w, u)))),
-            Or(R(v, u), R(u, v)))))))
-    if "functional" in conds:
-        # CD: at most one successor. ∀w,v,u (Rwv ∧ Rwu → v = u).
-        axioms.append(fa(w, fa(v, fa(u, Implies(
-            And(And(W(w), W(v)), And(W(u), And(R(w, v), R(w, u)))),
-            Atom("=", (v, u)))))))
-    if "dense" in conds:
-        # C4: ∀w,v (Rwv → ∃u (Rwu ∧ Ruv)).
-        axioms.append(fa(w, fa(v, Implies(
-            And(And(W(w), W(v)), R(w, v)),
-            Quantifier(_EXISTS, u, And(W(u), And(R(w, u), R(u, v))))))))
-    if "shift_refl" in conds:
-        # Ṁ: ∀w,v (Rwv → Rvv) — every accessible world is reflexive.
-        axioms.append(fa(w, fa(v, Implies(
-            And(And(W(w), W(v)), R(w, v)), R(v, v)))))
-    if "empty" in conds:
-        # Ver: no accessible worlds at all, so □φ holds vacuously everywhere.
-        axioms.append(fa(w, fa(v, Not(R(w, v)))))
-    for cond in conds:
-        spec = parse_geach(cond)
-        if spec is not None:
-            axioms.append(_geach_axiom(spec, W, R))
+    axioms += _frame_condition_axioms(conds, _R_ALETHIC, "qml")
 
     # inter-modality frame conditions (default-on; see the module docstring). Each block
     # fires only when its relation occurs, so a formula in the alethic fragment gets the
@@ -1210,13 +1240,12 @@ def qml_axioms(mode: str = "constant", frame: str = "K", systems=None,
                 raise ValueError(
                     f"qml: unknown modal family {fam!r} for systems= "
                     f"(use one of {sorted(_AGENT_FAMILIES)}).")
-            if sys not in _FRAMES:
-                raise ValueError(
-                    f"qml: unknown system {sys!r} for {fam} (use one of {sorted(_FRAMES)}).")
             # both validators stay UNCONDITIONAL — a typo in systems= must be reported
-            # even when the configured family does not occur in the formula.
+            # even when the configured family does not occur in the formula, and so must a
+            # system that has no first-order axioms.
+            agent_conds = _resolve_frame(sys, route=f"qml: systems[{fam!r}]")
             if _AGENT_FAMILIES[fam] in used:
-                axioms += _agent_frame_axioms(_AGENT_FAMILIES[fam], _FRAMES[sys])
+                axioms += _agent_frame_axioms(_AGENT_FAMILIES[fam], agent_conds)
 
     # explicitly requested bridges are never gated away, but they also do not pull their
     # relations' default frame blocks into scope (see the qml_axioms docstring).
@@ -1241,7 +1270,7 @@ def _sort_names_used(formula: Node) -> List[str]:
 
 
 def _signature_typing_facts(formula: Node) -> List[Node]:
-    """Object-typing facts for the constants and functions of ``formula``.
+    """Object-typing facts for the terms of ``formula``.
 
     The guarded embedding sorts the universe into Worlds and Objects. A bare
     constant is otherwise UNTYPED: no model is forced to put it in Object, so
@@ -1249,27 +1278,60 @@ def _signature_typing_facts(formula: Node) -> List[Node]:
     P(c)`` came out spuriously invalid, and an Object-guarded agent frame
     axiom (``systems=``) never fired for a NAMED agent. Constants (including
     numbers and agent names) denote objects rigidly, matching
-    ``satisfies_modal``; a function maps objects to objects.
+    ``satisfies_modal``; a function maps objects to objects, and so does a measure
+    ``μ(e, d)``; a function of no arguments is one object, as a constant is.
+
+    Raises:
+        NotImplementedError: a term that denotes no object (a predicate name in argument
+            position, a cardinality, a lambda variable), named with its place.
     """
-    from .nodes import Constant as _C, Number as _N, Function as _F
-    consts, funcs = {}, {}
+    consts: Dict[str, Node] = {}
+    funcs: Dict[tuple, Node] = {}
+    measures = False
     for n in formula.walk():
-        if isinstance(n, (_C, _N)):
-            # keyed (and so ordered) by the bare name, as ever: the key is not shown anywhere
-            consts[key_text(n)] = n
-        elif isinstance(n, _F):
-            funcs[(n.name, len(n.args))] = n
+        for term in _terms_of(n):
+            if isinstance(term, (Constant, Number)):
+                # keyed (and so ordered) by the bare name, as ever: the key is not shown anywhere
+                consts[key_text(term)] = term
+            elif isinstance(term, Function):
+                funcs[(term.name, len(term.args))] = term
+            elif isinstance(term, Measure):
+                measures = True
+            elif not isinstance(term, Variable):
+                raise NotImplementedError(
+                    f"qml: the {type(term).__name__} {term.to_unicode_str()!r} stands where "
+                    f"this first-order embedding needs an individual (in "
+                    f"{n.to_unicode_str()!r}), and it denotes none.")
     facts: List[Node] = [Atom(_OBJECT, (t,))
                          for _, t in sorted(consts.items())]
-    for (name, arity), fn in sorted(funcs.items()):
-        xs = [Variable(f"_a{i}") for i in range(arity)]
-        guards: List[Node] = [Atom(_OBJECT, (x,)) for x in xs]
-        guard = reduce(And, guards)
-        body: Node = Implies(guard, Atom(_OBJECT, (type(fn)(name, tuple(xs)),)))
-        for x in reversed(xs):
-            body = Quantifier(_FORALL, x, body)
-        facts.append(body)
+    facts += [_maps_objects_to_objects(arity, lambda xs, name=name: Function(name, xs))
+              for name, arity in sorted(funcs)]
+    if measures:
+        facts.append(_maps_objects_to_objects(2, lambda xs: Measure(*xs)))
     return facts
+
+
+def _terms_of(node: Node) -> tuple:
+    """The terms ``node`` holds immediately: the arguments of an atom or a function, the
+    two places of a measure, the agent of an agent-indexed operator."""
+    if isinstance(node, (Atom, Function)):
+        return node.args
+    if isinstance(node, Measure):
+        return (node.entity, node.dimension)
+    if isinstance(node, _AGENT_NODES):
+        return (node.agent,)
+    return ()
+
+
+def _maps_objects_to_objects(arity: int, term) -> Node:
+    """``∀x0 … (Object(x0) ∧ … → Object(term(x0, …)))``; ``Object(term())`` at arity 0."""
+    xs = tuple(Variable(name) for name in fresh_variables(arity))
+    fact: Node = Atom(_OBJECT, (term(xs),))
+    if xs:
+        fact = Implies(reduce(And, [Atom(_OBJECT, (x,)) for x in xs]), fact)
+    for x in reversed(xs):
+        fact = Quantifier(_FORALL, x, fact)
+    return fact
 
 
 def _validity_formula(formula: Node, mode: str, frame: str, systems=None,
@@ -1478,6 +1540,50 @@ _THF_FRAME = {
     "grz": "thf(grz, axiom, ( ! [Phi: mu > $o, W: mu] : ( ( mbox @ ( mimplies @ ( mbox @ ( mimplies @ Phi @ ( mbox @ Phi ) ) ) @ Phi ) @ W ) => ( Phi @ W ) ) )).",
 }
 
+
+def _thf_geach(spec) -> str:
+    """The Scott–Lemmon condition of ``G(m,n,r,s)`` on ``r`` as a THF axiom::
+
+        ∀W,U,V (r^m(W,U) ∧ r^r(W,V) → ∃T (r^n(U,T) ∧ r^s(V,T)))
+    """
+    mids = 0
+
+    def path(a: str, b: str, k: int) -> str:
+        nonlocal mids
+        if k == 0:
+            return f"( {a} = {b} )"
+        chain = [a]
+        for _ in range(k - 1):
+            chain.append(f"Z{mids}")
+            mids += 1
+        chain.append(b)
+        steps = " & ".join(f"( r @ {x} @ {y} )" for x, y in zip(chain, chain[1:]))
+        if k == 1:
+            return steps
+        bound = ", ".join(f"{z}: mu" for z in chain[1:-1])
+        return f"( ? [{bound}] : ( {steps} ) )"
+
+    return (f"thf(geach_{'_'.join(map(str, spec))}, axiom, ( ! [W: mu, U: mu, V: mu] : "
+            f"( ( {path('W', 'U', spec.m)} & {path('W', 'V', spec.r)} ) => "
+            f"? [T: mu] : ( {path('U', 'T', spec.n)} & {path('V', 'T', spec.s)} ) ) )).")
+
+
+def thf_alethic_frame(frame: str, route: str) -> List[str]:
+    """The THF axioms of ``frame`` — a system name or a ``G(m,n,r,s)`` spec — on ``r``.
+
+    Raises:
+        ValueError: ``frame`` is neither (``route`` heads the message).
+        UnsupportedFrameCondition: a condition of the registry without a THF axiom here.
+    """
+    try:
+        conds = resolve_frame(frame)
+    except ValueError as exc:
+        raise ValueError(f"{route}: {exc}") from None
+    require_supported(route, conds, {*_THF_FRAME, "geach"})
+    return [_THF_FRAME[cond] if cond in _THF_FRAME else _thf_geach(parse_geach(cond))
+            for cond in conds]
+
+
 _THF_DOMAIN = {
     "constant": "thf(const_dom, axiom, ( ! [X: $i, W: mu] : ( existsAt @ X @ W ) )).",
     "increasing": "thf(cumulative_dom, axiom, ( ! [X: $i, W: mu, V: mu] : ( ( ( existsAt @ X @ W ) & ( r @ W @ V ) ) => ( existsAt @ X @ V ) ) )).",
@@ -1675,8 +1781,8 @@ def to_thf_modal(formula: Node, mode: str = "constant", frame: str = "K") -> str
     """Emit a Benzmüller-style TPTP **THF** shallow embedding of ``formula``.
 
     Produces a complete, self-contained THF problem — type declarations, the lifted
-    modal operators, the frame axioms for ``frame`` (K/T/S4/S5/KD/KD45), the
-    ``existsAt`` domain axioms for ``mode`` (constant / increasing / decreasing /
+    modal operators, the frame axioms for ``frame`` (any system of
+    :data:`unicode_logic_kit.fol.frames.FRAMES` or a Scott–Lemmon spec), the ``existsAt`` domain axioms for ``mode`` (constant / increasing / decreasing /
     varying), and the conjecture ``mvalid @ ⟨formula⟩`` — ready for a higher-order
     ATP (Leo-III, Satallax). Covers the alethic □/◇ fragment.
 
@@ -1705,8 +1811,7 @@ def to_thf_modal(formula: Node, mode: str = "constant", frame: str = "K") -> str
     from ..hol.thf_modal import (
         _RigidNames, _THF_RIGID_EQ_DEF, _has_identity, _lower_identity,
     )
-    if frame not in _FRAMES:
-        raise ValueError(f"to_thf_modal: unknown frame {frame!r}.")
+    frame_axioms = thf_alethic_frame(frame, "to_thf_modal")
     # A numeral is a constant identified by its value (1 and 1.0 are one), named ``n1``:
     # a user constant spelled like it is refused, not merged with it.
     [formula], _ = numerals_as_constants([formula], where="to_thf_modal",
@@ -1726,8 +1831,7 @@ def to_thf_modal(formula: Node, mode: str = "constant", frame: str = "K") -> str
     if _has_identity(formula):
         lines.append(_THF_RIGID_EQ_DEF)
     lines.append("thf(nonempty_dom, axiom, ( ! [W: mu] : ? [X: $i] : ( existsAt @ X @ W ) )).")
-    for cond in _FRAMES[frame]:
-        lines.append(_THF_FRAME[cond])
+    lines += frame_axioms
     if mode in _THF_DOMAIN:
         lines.append(_THF_DOMAIN[mode])
     elif mode not in ("varying",) and mode not in _CONSTANT_MODES:

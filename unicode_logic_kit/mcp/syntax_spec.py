@@ -10,11 +10,14 @@ by topic when a parse fails.
 
 **The spec cannot drift from the parser.** Every ``EXAMPLES`` entry names the
 dialect it is written in and what it must render back as, and
-``tests/test_syntax_spec.py`` parses every single one and compares. A rule
-here that the parser does not actually implement is therefore a failing test,
-not a lie an agent discovers at 3am. Wherever a fact is already derivable
-from live kit objects (the dialect signal table, the parser mode ladder), it
-is READ from them rather than restated.
+``tests/test_syntax_spec.py`` parses every single one and compares. The rules
+that are stated as data are held to the parser the same way: the operator
+levels by parsing every pair of operators of every dialect, the TBox and ABox
+row forms by building each of them. A rule here that the parser does not
+actually implement is therefore a failing test, not a lie an agent discovers
+at 3am. Wherever a fact is already derivable from live kit objects (the
+dialect signal table, the parser mode ladder, the chemical vocabulary), it is
+READ from them rather than restated.
 
 The intended loop is: generate → parse fails → the error names a topic →
 ``syntax_spec(topic=...)`` → regenerate. That closes the correction loop
@@ -227,9 +230,9 @@ def _naming() -> dict:
                      "the LaTeX reader refuses a quote."},
             {"kind": "predicate",
              "shape": "one uppercase-signalling letter (str.isupper() true), "
-                      "then letters/digits — never an underscore, never a "
-                      "digit first",
-             "matches": ["P", "Dog", "PRED", "HasBond", "Ś"],
+                      "then letters, digits and underscores — never an "
+                      "underscore or a digit first",
+             "matches": ["P", "Dog", "PRED", "HasBond", "Has_bond", "Ś"],
              "note": "'p(x)' does NOT parse as a predicate application in "
                      "the unicode dialect, and neither does a caseless-"
                      "script identifier standing alone ('中文(x)' is a "
@@ -282,11 +285,15 @@ def _dialects() -> dict:
                   "conjunction.",
         "tptp": "Annotated TPTP (fof/cnf/tff/thf). parse_formula handles ONE "
                 "formula; use a problem loader for whole files.",
-        "latex": "LaTeX math macros (\\forall, \\land, \\rightarrow, ...).",
-        "tptp_bare": "A bare TPTP formula without the fof(...) wrapper. "
-                     "Nominated only for pure-ASCII input.",
-        "prover9": "Prover9/LADR syntax (all/exists, ->, <->, &, |). "
-                   "Nominated only for pure-ASCII input.",
+        "latex": "LaTeX math macros: every command the LaTeX reader knows "
+                 "(\\forall, \\land, \\wedge, \\implies, \\neq, \\top, ...).",
+        "tptp_bare": "A bare TPTP formula without the fof(...) wrapper: a "
+                     "quantifier block ![X] / ?[X], one of =>, <=>, ~, or a "
+                     "defined word ($true, $less). Nominated only for "
+                     "pure-ASCII input.",
+        "prover9": "Prover9/LADR syntax: all/exists, ->, <-, <->, &, |, !=, "
+                   ">=, $T, $F, or a minus sign that is a negation. Nominated "
+                   "only for pure-ASCII input.",
         "unicode": "The kit's own surface syntax — the fallback, and the only "
                    "one covering every logic family the kit supports.",
     }
@@ -310,35 +317,69 @@ def _dialects() -> dict:
     }
 
 
+#: dialect -> the operator levels, tightest first: ``(operators of the level, what a chain
+#: without brackets does)``. ``"left"`` / ``"right"``: a chain of ONE operator groups that way;
+#: ``None``: it is a syntax error. Two DIFFERENT operators of one level are a syntax error next
+#: to each other in every dialect. ``tests/test_syntax_spec.py`` parses every pair.
+OPERATOR_LEVELS = {
+    "unicode": ((("¬",), "right"), (("∧", "∨", "⊕"), "left"), (("→",), "right"),
+                (("↔",), "right")),
+    "latex": ((("\\lnot",), "right"), (("\\land", "\\lor", "\\oplus"), "left"),
+              (("\\rightarrow",), "right"), (("\\leftrightarrow",), "right")),
+    "tptp": ((("~",), "right"), (("&",), "left"), (("|",), "left"), (("=>",), "right"),
+             (("<=>", "<~>"), None)),
+    "prover9": ((("-",), "right"), (("&",), "left"), (("|",), "left"), (("->",), "right"),
+                (("<->",), None)),
+}
+
+
 def _operators() -> dict:
     return {
         "summary": (
             "Precedence, loosest binding LAST. Unary negation binds tightest; "
-            "the biconditional loosest. Implication is right-associative. "
-            "READ 'unicode_grammar_is_stricter' BELOW before relying on the "
-            "numeric levels: they describe the ASCII dialects (TPTP, LaTeX, "
-            "Prover9); the kit's own unicode syntax refuses some of these "
-            "combinations outright instead of resolving them."),
+            "the biconditional loosest. Implication is right-associative. The "
+            "dialects differ in the middle and at the loose end: 'levels' "
+            "lists them per dialect, and 'unicode_grammar_is_stricter' says "
+            "what the kit's own syntax and LaTeX refuse where TPTP and "
+            "Prover9 resolve."),
+        "levels": {
+            "note": "Per dialect, tightest level first. 'chain' is what "
+                    "'x op y op z' with ONE operator does: 'left' reads "
+                    "(x op y) op z, 'right' reads x op (y op z), null is a "
+                    "syntax error. Two different operators of one level next "
+                    "to each other are always a syntax error: bracket them.",
+            **{dialect: [{"operators": list(operators), "chain": chain}
+                         for operators, chain in levels]
+               for dialect, levels in OPERATOR_LEVELS.items()},
+        },
         "unicode_grammar_is_stricter": (
-            "In the kit's OWN unicode syntax, ∧, ∨ and ⊕ sit at ONE level and "
-            "may not be mixed without brackets: 'A ∧ B ∨ C' is a SYNTAX "
-            "ERROR, not a formula with a default precedence. A chain of the same "
+            "In the kit's OWN unicode syntax, and in LaTeX, ∧, ∨ and ⊕ sit at "
+            "ONE level and may not be mixed without brackets: 'A ∧ B ∨ C' is a "
+            "SYNTAX ERROR, not a formula with a default precedence. A chain of the same "
             "connective is fine ('A ∧ B ∧ C'), and the levels relative to → "
             "and ↔ do apply ('A ∧ B → C' parses as '(A ∧ B) → C'). In TPTP "
-            "the same input resolves by precedence ('a & b | c' is "
-            "'(a & b) | c'). Bracket explicitly and the two agree."),
+            "and Prover9 the same input resolves by precedence ('a & b | c' is "
+            "'(a & b) | c'). Bracket explicitly and all agree."),
+        "exclusive_or_in_tptp": (
+            "TPTP puts <~> on the level of <=>, LOOSER than => and |, where the "
+            "kit's ⊕ stands next to ∧ and ∨: 'a <~> b | c' is 'a <~> (b | c)' "
+            "and 'p => q <~> r' is '(p => q) <~> r'. A chain of <~> or <=> "
+            "needs brackets. Prover9 has no exclusive or."),
         "table": [
             {"operator": "negation", "unicode": "¬", "tptp": "~",
              "latex": "\\lnot", "prover9": "-", "binds": "tightest"},
             {"operator": "conjunction", "unicode": "∧", "tptp": "&",
              "latex": "\\land", "prover9": "&",
-             "binds": "2 (ASCII dialects); one level with ∨/⊕ in unicode"},
+             "binds": "2 in TPTP and Prover9; one level with ∨/⊕ in unicode "
+                      "and LaTeX"},
             {"operator": "disjunction", "unicode": "∨", "tptp": "|",
              "latex": "\\lor", "prover9": "|",
-             "binds": "3 (ASCII dialects); one level with ∧/⊕ in unicode"},
+             "binds": "3 in TPTP and Prover9; one level with ∧/⊕ in unicode "
+                      "and LaTeX"},
             {"operator": "exclusive or", "unicode": "⊕", "tptp": "<~>",
              "latex": "\\oplus", "prover9": None,
-             "binds": "3 (ASCII dialects); one level with ∧/∨ in unicode"},
+             "binds": "loosest in TPTP, one level with <=>; one level with "
+                      "∧/∨ in unicode and LaTeX"},
             {"operator": "implication", "unicode": "→", "tptp": "=>",
              "latex": "\\rightarrow", "prover9": "->",
              "binds": "4, right-associative"},
@@ -409,6 +450,9 @@ def _counting() -> dict:
 
 
 def _chemistry() -> dict:
+    from ..chem import CHEMLOG_GROUPS
+
+    vocabulary = {name: list(names) for name, names in CHEMLOG_GROUPS.items()}
     return {
         "summary": (
             "A molecule is a finite first-order structure: the non-hydrogen "
@@ -423,25 +467,31 @@ def _chemistry() -> dict:
             "a predicate. Pin it with dialect='tptp_bare' rather than relying "
             "on detection."),
         "signature": {
-            "atom_types": ["c", "o", "n", "s", "p", "h"],
-            "hydrogen_count": ["has_0_hs", "has_1_hs", "has_2_hs", "has_3_hs"],
-            "charge": ["charge0", "charge_m1", "charge_p1"],
-            "bonds_binary": ["bSINGLE", "bDOUBLE", "bTRIPLE", "bAROMATIC",
-                             "bond", "has_bond_to"],
-            "molecule_global_nullary": ["net_charge_neutral",
-                                        "NetChargePositive",
-                                        "NetChargeNegative"],
+            "atom_types": vocabulary["atom_types"],
+            "any_atom": vocabulary["any_atom"],
+            "hydrogen_count": vocabulary["hydrogen_count"],
+            "charge": vocabulary["charge"],
+            "chirality": vocabulary["chirality"],
+            "bonds_binary": vocabulary["bonds"],
+            "molecule_global_nullary": vocabulary["molecule_global"],
+            "computed": vocabulary["computed"],
+            "open_families": "has_<n>_hs, charge_p<n> and charge_m<n> exist for "
+                             "every n a molecule needs (has_4_hs holds of the "
+                             "carbon of methane); the lists show the usual ones.",
             "note": "Bond relations are stored SYMMETRICALLY (both "
                     "directions), so bSINGLE(a,b) implies bSINGLE(b,a) is "
                     "present as a separate pair — do not add symmetry axioms.",
         },
         "computed_predicates": (
-            "Ring membership, aromaticity and connectivity need transitive "
-            "closure and are therefore NOT first-order definable over this "
-            "signature. They are supplied as COMPUTED predicates on the "
-            "structure (in_ring, aromatic, same_fragment) and may be used "
-            "freely in a definition — the structure decides them "
-            "algorithmically."),
+            "Ring membership, aromaticity and connectivity are supplied as "
+            "COMPUTED predicates on the structure, which decides them "
+            "algorithmically, and may be used freely in a definition. "
+            "in_ring_of_size_6(X) says that X belongs to a six-membered RING, "
+            "one of the smallest rings of the molecule; it does not say that X "
+            "lies on some cycle of six bonds, which in a bridged or fused "
+            "system can run around two smaller rings. same_fragment(X,Y) and "
+            "carbon_connected(X,Y) are connectedness over any path length, "
+            "which no first-order formula over the bonds can state."),
         "class_definition_shape": (
             "A class is defined as a 0-ary predicate equivalence: "
             "'className <=> (superClass & ?[A1,A2]: (...))'. Do NOT give the "
@@ -519,15 +569,73 @@ def _description_logic() -> dict:
                 "Every dl_* MCP tool takes concept/axiom TEXT under `syntax` "
                 "(as above) plus, where a TBox/ABox is needed, plain JSON "
                 "rows — never Python TBox/ABox objects directly."),
+            "row_rules": (
+                "One row states one axiom; a key beyond those of its form is "
+                "refused, never dropped. A <role> is a role NAME, read as "
+                "`syntax` reads the role of a restriction (an inverse role is "
+                "refused); a <property>, a <datatype> and a <data range> are "
+                "Manchester text in both syntaxes. The tableau refuses by name "
+                "the rows it does not decide (the data rows among them)."),
             "tbox_rows": [
                 {"shape": "{\"sub\": <text>, \"sup\": <text>}",
-                 "meaning": "general concept inclusion sub ⊑ sup"},
+                 "meaning": "general concept inclusion sub ⊑ sup",
+                 "example": {"sub": "A", "sup": "B"}},
                 {"shape": "{\"equiv\": [<text>, <text>]}",
-                 "meaning": "equivalence (added as the two inclusions)"},
+                 "meaning": "equivalence (added as the two inclusions)",
+                 "example": {"equiv": ["A", "B"]}},
                 {"shape": "{\"subrole\": <role>, \"suprole\": <role>}",
-                 "meaning": "role inclusion subrole ⊑ suprole (RBox 'H')"},
-                {"shape": "{\"transitive\": <role>}",
-                 "meaning": "Trans(role) declaration (RBox 'S')"},
+                 "meaning": "role inclusion subrole ⊑ suprole (RBox 'H')",
+                 "example": {"subrole": "r", "suprole": "s"}},
+                {"shape": "{\"chain\": [<role>, <role>, ...], \"suprole\": <role>}",
+                 "meaning": "property chain r1 ∘ r2 ∘ ... ⊑ suprole",
+                 "example": {"chain": ["r", "s"], "suprole": "t"}},
+                {"shape": "{\"domainrole\": <role>, \"domain\": <text>}",
+                 "meaning": "whatever has the role is in the concept",
+                 "example": {"domainrole": "r", "domain": "A"}},
+                {"shape": "{\"rangerole\": <role>, \"range\": <text>}",
+                 "meaning": "whatever the role leads to is in the concept",
+                 "example": {"rangerole": "r", "range": "A"}},
+                *({"shape": f"{{\"{key}\": <role>}}", "meaning": meaning,
+                   "example": {key: "r"}}
+                  for key, meaning in (
+                      ("transitive", "Trans(role) declaration (RBox 'S')"),
+                      ("symmetric", "r(a, b) implies r(b, a)"),
+                      ("asymmetric", "r(a, b) excludes r(b, a)"),
+                      ("reflexive", "r(a, a) for every a"),
+                      ("irreflexive", "r(a, a) for no a"),
+                      ("functional", "at most one r-successor"),
+                      ("inversefunctional", "at most one r-predecessor"))),
+                {"shape": "{\"inverseroles\": [<role>, <role>]}",
+                 "meaning": "p(a, b) iff q(b, a)",
+                 "example": {"inverseroles": ["p", "q"]}},
+                {"shape": "{\"disjointroles\": [<role>, <role>, ...]}",
+                 "meaning": "no pair is in two of the roles",
+                 "example": {"disjointroles": ["p", "q"]}},
+                {"shape": "{\"equivroles\": [<role>, <role>, ...]}",
+                 "meaning": "the roles have the same pairs",
+                 "example": {"equivroles": ["p", "q"]}},
+                {"shape": "{\"subdata\": <property>, \"supdata\": <property>}",
+                 "meaning": "data property inclusion",
+                 "example": {"subdata": "d", "supdata": "e"}},
+                {"shape": "{\"domaindata\": <property>, \"domain\": <text>}",
+                 "meaning": "whatever has the data property is in the concept",
+                 "example": {"domaindata": "d", "domain": "A"}},
+                {"shape": "{\"rangedata\": <property>, \"range\": <data range>}",
+                 "meaning": "the values of the data property are in the range",
+                 "example": {"rangedata": "d", "range": "xsd:integer"}},
+                {"shape": "{\"datatype\": <datatype>, \"definition\": <data range>}",
+                 "meaning": "datatype definition; the name is a datatype in "
+                            "every other row",
+                 "example": {"datatype": "Digit", "definition": "xsd:integer"}},
+                {"shape": "{\"functionaldata\": <property>}",
+                 "meaning": "at most one value of the data property",
+                 "example": {"functionaldata": "d"}},
+                {"shape": "{\"equivdata\": [<property>, <property>, ...]}",
+                 "meaning": "the data properties have the same values",
+                 "example": {"equivdata": ["d", "e"]}},
+                {"shape": "{\"disjointdata\": [<property>, <property>, ...]}",
+                 "meaning": "no value is shared by two of the data properties",
+                 "example": {"disjointdata": ["d", "e"]}},
             ],
             "abox_shape": {
                 "concepts": "[[individual, concept_text], ...] "
@@ -537,6 +645,12 @@ def _description_logic() -> dict:
                             "forces two individuals apart; without a unique "
                             "name assumption, two names may otherwise denote "
                             "the same individual)",
+                "same": "[[a, b], ...] (a = b)",
+                "negative_roles": "[[a, b, role], ...] (not (a, b) : role)",
+                "data": "[[individual, property, literal], ...] (the literal in "
+                        "Manchester text: \"400\"^^xsd:integer, \"abc\"@en)",
+                "negative_data": "[[individual, property, literal], ...] (the "
+                                 "individual does not have that value)",
             },
         },
         "number_restrictions_need_simple_roles": (
@@ -585,8 +699,8 @@ def _errors() -> dict:
                     "'A ∧ (B ∨ C)'. The kit's unicode grammar puts ∧, ∨ and "
                     "⊕ on ONE level and refuses to guess between the two "
                     "readings; renaming anything will fail in the same place. "
-                    "The ASCII/TPTP dialects do apply a precedence, which is "
-                    "why the same input is accepted there.",
+                    "TPTP and Prover9 do apply a precedence, which is why the "
+                    "same input is accepted there; LaTeX refuses it as well.",
              "topic": "operators"},
             {"kind": "invalid_predicate_name",
              "symptom": "A chemical name used as a predicate starts with a "

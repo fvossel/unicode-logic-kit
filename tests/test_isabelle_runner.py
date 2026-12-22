@@ -234,6 +234,7 @@ def test_isabelle_backend_decides_fol_with_native_equality(monkeypatch):
     backend = get_backend("isabelle")
     verdict = backend.decide(Quantifier("∀", x, Atom("=", [x, x])), card="1-2")
     assert verdict.status == REFUTED               # the fake's verdict, mapped through
-    assert calls == [{"native_equality": True, "card": "1-2"}]
+    # The two limits are the default timeout of the call, 10000 ms, in seconds.
+    assert calls == [{"native_equality": True, "card": "1-2", "prove_timeout": 10, "refute_timeout": 10}]
     with pytest.raises(ValueError, match="native_equality=False"):
         backend.decide(Quantifier("∀", x, Atom("=", [x, x])), native_equality=False)

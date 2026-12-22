@@ -57,7 +57,7 @@ kit already knows how to check formulas against.
 from .mol import mol_to_structure
 from .cache import StructureCache, StructureBuildError
 from .signature import (
-    CHEMLOG_SIGNATURE, CHEMLOG_TO_PAPER, PAPER_TO_CHEMLOG,
+    CHEMLOG_SIGNATURE, CHEMLOG_GROUPS, CHEMLOG_TO_PAPER, PAPER_TO_CHEMLOG,
     to_paper_naming, to_chemlog_naming,
 )
 
@@ -71,7 +71,7 @@ from .interop import (
 __all__ = [
     "mol_to_structure",
     "StructureCache", "StructureBuildError",
-    "CHEMLOG_SIGNATURE", "CHEMLOG_TO_PAPER", "PAPER_TO_CHEMLOG",
+    "CHEMLOG_SIGNATURE", "CHEMLOG_GROUPS", "CHEMLOG_TO_PAPER", "PAPER_TO_CHEMLOG",
     "to_paper_naming", "to_chemlog_naming",
     # TPTP interop: the kit's importer inverts TPTP's case convention, so a
     # formula read from ChemLog TPTP needs its chemical vocabulary renamed

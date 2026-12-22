@@ -1,11 +1,9 @@
 """The labelled modal tableau reads its clock inside the frame closure and the box rule, not only between steps.
 
 A step of the search is cheap, and the deadline is read at every step. But a frame condition is closed over
-the whole edge set of a branch in one step: transitivity is a loop over every pair of edges, repeated until
-nothing is added, so for a chain of ``n`` worlds it is a number of operations of the order of ``n ** 5``
-(measured: 0.03 s for 40 worlds, 0.7 s for 80, 4 s for 120, and 40 s for 200). A search that
-read its clock only between two steps could therefore run past its deadline by that long. The closure and
-the box rule now read it themselves (``_Ctx.poll``), and the search answers ``unknown`` at the deadline.
+the whole edge set of a branch in one step, and the closure of a large edge set is many times the work of any
+other step. A search that read its clock only between two steps could run past its deadline by that long. The
+closure and the box rule read it themselves (``_Ctx.poll``), and the search answers ``unknown`` at the deadline.
 
 The workload is the branch of a chain ``0 → 1 → … → 199`` under K4: its transitive closure is the 19900
 pairs ``i < j``.
@@ -33,12 +31,19 @@ def _chain_branch(worlds, relation="alethic"):
 
 def test_the_transitive_closure_of_a_long_chain_is_cut_off_at_the_deadline():
     branch = _chain_branch(200)
-    ctx = mt._Ctx("K4", None, 400, 10 ** 9, timeout=300)
-    start = time.perf_counter()
+    ctx = mt._Ctx("K4", None, 400, 10 ** 9, timeout=-1)       # the deadline is already past
     with pytest.raises(DeadlineReached):
         mt._frame_close(branch, ctx)
-    assert time.perf_counter() - start < 0.3 + SLACK
     assert ctx.exhausted is True and ctx.steps == 0           # the search is over: no step is left
+
+
+def test_the_transitive_closure_walks_each_path_once():
+    # it used to compare every pair of edges until nothing was added, 40 s for this chain
+    branch = _chain_branch(200)
+    start = time.perf_counter()
+    assert mt._frame_close(branch, mt._Ctx("K4", None, 400, 10 ** 9)) is True
+    assert time.perf_counter() - start < SLACK
+    assert branch.rels["alethic"] == {(i, j) for i in range(200) for j in range(i + 1, 200)}
 
 
 def test_the_transitive_closure_of_a_short_chain_is_the_set_of_pairs_in_order():

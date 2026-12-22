@@ -78,6 +78,21 @@ def tptp_name_token(name: str) -> str:
     return "'" + name.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def statement_name_token(name: str, *, where: str, argument: str) -> str:
+    """:func:`tptp_name_token` of a name a caller gives one statement, checked first.
+
+    Raises:
+        TypeError: ``name`` is not a string.
+        ValueError: no TPTP name spells it (see the module docstring).
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"{where}: {argument} must be a string, got {type(name).__name__} {name!r}")
+    why = _unspellable(name)
+    if why is not None:
+        raise ValueError(f"{where}: {argument} = {name!r} is not a TPTP name: {why}")
+    return tptp_name_token(name)
+
+
 def decode_tptp_name(token: str) -> str:
     """The text a TPTP name token stands for: a single-quoted word without its quotes and
     with ``\\\\`` read as ``\\`` and ``\\'`` as ``'``; any other token (a lower word, an
@@ -239,11 +254,13 @@ def axiom_leaf_label(name_token: str, source_text: Optional[str]) -> str:
     name in the second argument of the ``file(path, name)`` source of a leaf whose own
     name is its running number. A ``file(...)`` source that names nothing (Vampire without
     the option prints the word ``unknown``) leaves the statement's own name."""
-    if source_text is not None and source_text.startswith("file(") and source_text.endswith(")"):
-        from .tstp import _split_top_level
-        fields = _split_top_level(source_text[len("file("):-1])
-        if len(fields) >= 2 and fields[1].strip() not in ("", "unknown"):
-            return decode_tptp_name(fields[1])
+    if source_text is not None:
+        from .tstp import _read_general_term, _split_top_level
+        source = _read_general_term(source_text)
+        if source is not None and source[0] == "file" and source[1] is not None:
+            fields = _split_top_level(source[1])
+            if len(fields) >= 2 and fields[1] not in ("", "unknown"):
+                return decode_tptp_name(fields[1])
     return decode_tptp_name(name_token)
 
 

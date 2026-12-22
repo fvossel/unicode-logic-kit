@@ -74,11 +74,40 @@ tools answer `unknown` instead).
 
 A constant whose name is one letter, starts upper-case or holds a space or
 punctuation is written in single quotes: `P('k2') ∧ Q('John Doe')`. Every tool
-reads that text and writes it back the same way, so the `unicode` and
-`axioms_unicode` of a result go into the next call as they are. A predicate or
-function name has no quoted form. The LaTeX reader refuses a quote, and
-`render` with `to="latex"` writes a constant by its name (`P(k2)`, which reads
-back as a variable): pass the `unicode` text on, not the LaTeX.
+reads that text and writes it back the same way. The LaTeX reader refuses a
+quote, and `render` with `to="latex"` writes a constant by its name (`P(k2)`,
+which reads back as a variable): pass the `unicode` text on, not the LaTeX.
+
+The `unicode` and `axioms_unicode` of a result go into the next call and are read
+there as the formula of the result. A predicate or function name has no quoted
+form, so a symbol the grammar would read as something else (the role `hasChild`, a
+lower-case concept name) has another name in these texts, the same one in all of
+them, and `renamed` says which. Two more notes are rare: `read_with` is the
+`dialect` to pass with the texts, and `reads_back: false` marks a text that is for
+display only (use the AST instead).
+
+```python
+from unicode_logic_kit.mcp.server import check_formula, translate
+
+r = translate("Human ⊓ ∃hasChild.Doctor", "alc", "fol")
+print(r["unicode"], r["renamed"])
+# → Human(x) ∧ ∃x0 (HasChild(x, x0) ∧ Doctor(x0)) {'HasChild': 'hasChild'}
+print(check_formula(r["unicode"])["predicates"])
+# → ['Doctor/1', 'HasChild/2', 'Human/1']
+```
+
+A call is read completely or refused. An argument the tool does not have, a key
+that no form of a JSON row has, an unknown `dialect` or `logic` and a `timeout_ms`
+that is not positive all come back as `{"error": ...}` naming what would not have
+been read:
+
+```python
+from unicode_logic_kit.mcp.server import probability_bounds
+
+r = probability_bounds("A", [{"formula": "A", "prob": "7/10"}])
+print(r["error"]["message"][:53])
+# → constraints[0]: the key(s) ['prob'] would not be read
+```
 
 `get_signature` answers `{"ok": True, "signature": {...}}`; `check_formula` and
 `diagnose` take that whole result, or just its `signature` value, as their
@@ -307,7 +336,9 @@ argument that bridges a declared argument-permutation relationship — e.g.
 guess (guessing converses from lexical similarity alone would just as
 happily "forgive" a genuine subject/object-swap translation error; see
 {mod}`unicode_logic_kit.eval.converses`'s module docstring for the full
-reasoning). Only the SOLVER level of `equivalence` ever honours it, and the
+reasoning). The two declared predicates are not matched with each other by
+name either: with this declaration `Loves(alice, bob)` and `LovedBy(alice, bob)`
+come out not equivalent. Only the SOLVER level of `equivalence` ever honours it, and the
 result is tagged with its own `method_used` value,
 `"solver_modulo_converses"`, so it never gets silently merged into a plain
 `"solver"` verdict. Each declaration is
@@ -443,8 +474,10 @@ not a full FOL formula: the ALC glyph syntax (`syntax="alc"`, the default —
 `⊤ ⊥ ¬ ⊓ ⊔ ∃ ∀ ≥ ≤`) or the W3C OWL 2 Manchester Syntax (`syntax="manchester"`
 — `and`/`or`/`not`/`some`/`only`/`min`/`max`/`exactly`). A TBox is passed as a
 list of JSON rows — `{"sub": ..., "sup": ...}` (a GCI), `{"equiv": [...]}`, or
-the RBox's `{"subrole": ..., "suprole": ...}` / `{"transitive": ...}` — never a
-Python `TBox` object; an ABox is `concepts` (`[individual, concept_text]`
+the RBox's `{"subrole": ..., "suprole": ...}` / `{"transitive": ...}`, one axiom
+to a row — never a Python `TBox` object. A role in a row is read as `syntax` reads
+the role of a restriction: `<http://e/r>` is the same role in both places, and an
+inverse role (`inverse r`, `r⁻`) is refused in both. An ABox is `concepts` (`[individual, concept_text]`
 pairs), `roles` (`[a, b, role]` triples) and `distinct` (`[a, b]` pairs, for
 `ABox.assert_distinct`).
 
@@ -511,7 +544,7 @@ print(list(r), r["error"]["type"], "reads back as" in r["error"]["message"])
 
 `get_syntax_spec("description-logic")` serves the concept-constructor table
 (glyph and Manchester keyword side by side), the RBox/GCI axiom shapes, and
-the exact TBox/ABox JSON row shapes above.
+every TBox/ABox JSON row shape the tools read.
 
 ## Where to go next
 

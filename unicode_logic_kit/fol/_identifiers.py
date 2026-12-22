@@ -388,6 +388,12 @@ def _compiled(which: str):
     return re.compile(builder())
 
 
+def is_predicate_name(text) -> bool:
+    """Whether the PREDICATE terminal accepts ``text`` as one whole token (``Human``, ``Café``,
+    ``Has_part``)."""
+    return isinstance(text, str) and bool(_compiled("predicate").fullmatch(text))
+
+
 def is_variable_name(text) -> bool:
     """Whether the VARIABLE terminal accepts ``text`` as one whole token.
 
@@ -983,6 +989,23 @@ def variable_pattern() -> str:
     return f"{_lowerish_atom()}[0-9]*"
 
 
+#: What stands for :func:`bare_name_pattern` in the terminal definition of a token that has a name
+#: fused into it (``KNOWS.5: /K_%%BARE_NAME%%/``). The definitions are registered at import time,
+#: when the character classes must not be computed yet; ``build_grammar`` puts the pattern in.
+BARE_NAME_MARKER = "%%BARE_NAME%%"
+
+
+def bare_name_pattern() -> str:
+    """A NAME or a VARIABLE: what an agent (``K_alice``, ``K_a``) and a nominal (``@world_1``,
+    ``@i``) may be called.
+
+    The agent operators and ``@`` fuse the name into one token, and this is the name in it. It is
+    built from the patterns of the two terminals a group agent (``E_{alice, a}``) and a bare
+    nominal are read with, so one name is legal in every place that takes one.
+    """
+    return f"(?:{name_pattern()}|{variable_pattern()})"
+
+
 def constant_pattern() -> str:
     """CONSTANT: the ``c_`` form (accepting Unicode letters/digits/combining
     marks after the literal ``c_``, e.g. ``c_świątek``) or the plain lowercase
@@ -1065,7 +1088,7 @@ def terminal_block(*, include_sort: bool) -> str:
 HUMAN_READABLE_PATTERNS = {
     "PREDICATE": (
         "an uppercase letter (in any script that has letter case) followed "
-        "by letters, digits, or combining marks"
+        "by letters, digits, underscores, or combining marks"
     ),
     "NAME": (
         "a lowercase or caseless letter, then letters/digits/underscores/"
@@ -1085,7 +1108,7 @@ HUMAN_READABLE_PATTERNS = {
         "digits"
     ),
     "SORT": (
-        "':' followed by an uppercase letter and then letters, digits, or "
-        "combining marks"
+        "':' followed by an uppercase letter and then letters, digits, "
+        "underscores, or combining marks"
     ),
 }

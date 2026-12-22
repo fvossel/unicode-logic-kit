@@ -211,7 +211,7 @@ class _Unknown:
         """The unknown weight of an edge."""
         found = self.weights.get((relation, world, target))
         if found is None:
-            found = Real(f"fuzzy!edge!{relation}!{world}!{target}")
+            found = _minted(f"edge!{relation}!{world}!{target}")
             self.weights[(relation, world, target)] = found
         return found
 
@@ -219,7 +219,7 @@ class _Unknown:
         """The unknown degree of a free atom at ``world``."""
         found = self.degrees.get((world, key))
         if found is None:
-            found = Real(f"fuzzy!atom!{world}!{key}")
+            found = _minted(f"atom!{world}!{key}")
             self.degrees[(world, key)] = found
         return found
 
@@ -227,6 +227,15 @@ class _Unknown:
 # =========================
 # The encoder
 # =========================
+
+def _minted(name: str) -> ArithRef:
+    """An unknown of the encoding itself.
+
+    The letter ``key`` of a formula is the real ``fuzzy!<key>``, and a letter may be named anything,
+    ``sup!0`` too. What the encoder mints starts with another prefix, so it is never a letter.
+    """
+    return Real(f"fuzzy?{name}")
+
 
 class _Binder:
     """One predicate quantifier under encoding, and the reals of its bound atoms.
@@ -246,7 +255,7 @@ class _Binder:
         """The unknown that stands for the bound atom ``key`` at ``world``."""
         found = self.reals.get((world, key))
         if found is None:
-            found = Real(f"fuzzy!bound!{self.token}!{place}!{key}")
+            found = _minted(f"bound!{self.token}!{len(self.reals)}!{place}!{key}")
             self.reals[(world, key)] = found
         return found
 
@@ -501,8 +510,8 @@ class _Encoder:
             side = candidate <= body if universal else body <= candidate
             return ForAll(bound, Z3Implies(cube, side))
 
-        value = Real(f"fuzzy!{'inf' if universal else 'sup'}!{binder.token}")
-        other = Real(f"fuzzy!other!{binder.token}")
+        value = _minted(f"{'inf' if universal else 'sup'}!{binder.token}")
+        other = _minted(f"other!{binder.token}")
         closest = ForAll([other], Z3Implies(
             is_bound(other), other <= value if universal else value <= other))
         return value, (_Definition(value, Z3And(is_bound(value), closest)),)
@@ -565,7 +574,7 @@ def _solve_for(expr: ArithRef, constraints: Sequence[BoolRef], caller: str,
                timeout: int) -> Fraction:
     """The one value ``expr`` has under ``constraints``, which determine it."""
     solver = _solver(constraints, timeout)
-    result = Real("fuzzy!result")
+    result = _minted("result")
     solver.add(result == expr)
     outcome = solver.check()
     if outcome != sat:

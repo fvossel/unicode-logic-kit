@@ -53,7 +53,7 @@ from ..fol._truth_constants import (
 from ..semantics._modal_reject import reject_equality_in
 from .sequent import (
     Sequent, Derivation, SequentResult, sequent, derive, axiom,
-    _ms_eq, _seq_eq, _candidates, _two_match, _canon_derivation, _eigenvar_not_free,
+    _ms, _ms_eq, _seq_eq, _candidates, _two_match, _checked, _eigenvar_not_free,
 )
 from .fitch import _subst_var, _q_kind, _is_term
 from .._deadline import time_limited
@@ -81,7 +81,7 @@ def _r_axiom(concl, prems, extra):
         return "an LJ axiom has exactly one succedent formula"
     if is_true_constant(concl.succedent[0]):
         return None                                     # Γ ⊢ $true
-    if concl.succedent[0] not in concl.antecedent:
+    if not set(_ms(concl.succedent)) & set(_ms(concl.antecedent)):
         return "Ax: the succedent formula must occur in the antecedent"
     return None
 
@@ -353,8 +353,6 @@ def _multi_succedent(deriv: "Derivation") -> Optional["Sequent"]:
 
 def _verify(deriv: "Derivation"):
     """Recursive worker: return ``(rule, error)`` or ``(None, None)`` on success."""
-    if not isinstance(deriv, Derivation):
-        return ("?", f"expected a Derivation, got {type(deriv).__name__}")
     for child in deriv.premises:
         rule, err = _verify(child)
         if err is not None:
@@ -376,26 +374,23 @@ def verify_lj_proof(derivation: "Derivation") -> SequentResult:
     failure, the first offending rule and reason.
 
     Malformed input (``None``, a bare :class:`~unicode_logic_kit.fol.nodes.Node`, a bare
-    :class:`Sequent` not wrapped in a :class:`Derivation`, …) is reported the same clean
-    way as :func:`~unicode_logic_kit.atp.sequent.verify_sequent_proof` does: ``ok=False``
+    :class:`Sequent` not wrapped in a :class:`Derivation`, …), at the root or in the place
+    of a premise, is reported the same clean way as
+    :func:`~unicode_logic_kit.atp.sequent.verify_sequent_proof` does: ``ok=False``
     with ``error_rule="?"`` and an ``error`` saying what type was expected — never a raw
     ``AttributeError`` from probing a ``.conclusion`` that is not there.
     """
-    if isinstance(derivation, Derivation):
-        derivation = _canon_derivation(derivation)
-        bad = _multi_succedent(derivation)
+    def check(tree: "Derivation") -> SequentResult:
+        bad = _multi_succedent(tree)
         if bad is not None:
             return SequentResult(
-                False, derivation.conclusion,
+                False, tree.conclusion,
                 "LJ", "intuitionistic (LJ) sequents have at most one succedent formula; "
                       f"found {len(bad.succedent)} in '{bad}'")
-    # Non-Derivation input (None, a bare Node, a bare Sequent, ...) skips the
-    # multi-succedent probe above (it needs a real Derivation tree) and falls through
-    # to _verify, whose own isinstance check reports the same clean "expected a
-    # Derivation" shape that atp.sequent._verify uses -- never an AttributeError.
-    err_rule, err = _verify(derivation)
-    end = derivation.conclusion if isinstance(derivation, Derivation) else None
-    return SequentResult(err is None, end, err_rule, err)
+        err_rule, err = _verify(tree)
+        return SequentResult(err is None, tree.conclusion, err_rule, err)
+
+    return _checked(derivation, check)
 
 
 def check_lj_proof(derivation: "Derivation") -> bool:
@@ -596,7 +591,7 @@ def _prove_uncached(ctx: FrozenSet, goal, cache: Dict, steps: List[int]) -> bool
 
     # --- cheap left rules: each is an unconditional equivalence (holds regardless of
     # the rest of ctx), so firing the FIRST one found and recursing is complete; the
-    # other hypotheses remain in ctx for later rounds (or the L⊃4 pass below). ---
+    # other hypotheses remain in ctx for later rounds (or the choices below). ---
     for h in ctx:
         if h[0] == 'and':
             # ∧L: Γ,A∧B⊢C  iff  Γ,A,B⊢C.
@@ -622,28 +617,27 @@ def _prove_uncached(ctx: FrozenSet, goal, cache: Dict, steps: List[int]) -> bool
             # a[0] == 'imp' (an L⊃4 candidate) or an atom not (yet) present: no cheap
             # move on this h; leave it in ctx and keep scanning.
 
-    # ctx is now saturated w.r.t. the cheap rules. Two backtracking choice points remain.
-    if kind == 'or':
-        # ∨R: try each disjunct (not invertible -- the only genuine "which one" choice
-        # besides L⊃4). Both sub-calls reuse the same saturated ctx.
-        return (_prove(ctx, goal[1], cache, steps)
-                or _prove(ctx, goal[2], cache, steps))
+    # ctx is now saturated w.r.t. the invertible rules. What is left are the rules that are
+    # NOT invertible: ∨R1 and ∨R2 (for a disjunctive goal) and →→L (L⊃4), once for every
+    # hypothesis (A→B)→C. A premise of one of them can fail although the sequent is
+    # provable, so none of them may answer for the others: the sequent is unprovable only
+    # after every one of them has failed. A disjunctive goal is no exception -- in
+    # (A→A)→(P∨Q) ⊢ P∨Q neither disjunct is provable, and →→L closes it.
+    if kind == 'or' and (_prove(ctx, goal[1], cache, steps)
+                         or _prove(ctx, goal[2], cache, steps)):
+        return True
 
-    # →→L (L⊃4), the one genuinely two-premise rule: for a hypothesis (A→B)→C, decide
-    #   Γ,(A→B)→C⊢D  iff  (Γ,B→C⊢A→B)  and  (Γ,C⊢D).
-    # This is an EQUIVALENCE over the full (h-including) Γ (Dyckhoff 1992), so trying
-    # each L⊃4-shaped hypothesis in turn -- and, for a given one, requiring BOTH
-    # premises -- is complete; a failed candidate is simply skipped in favour of the
-    # next (the rest of ctx, including any other hypothesis, is retained in "rest" and
-    # tried by both premises, so nothing here is lost by moving on).
+    # →→L:  Γ,(A→B)→C ⊢ D  from  Γ,B→C ⊢ A→B  and  Γ,C ⊢ D.
+    # Only the FIRST premise is a choice. The second one is invertible (C entails (A→B)→C,
+    # so a provable conclusion makes Γ,C ⊢ D provable): once the first premise of some
+    # hypothesis holds, the second one decides the sequent and no other rule has to be tried.
     for h in ctx:
         if h[0] == 'imp' and h[1][0] == 'imp':
             x, y = h[1][1], h[1][2]
             b = h[2]
             rest = ctx - {h}
             if _prove(rest | {('imp', y, b)}, ('imp', x, y), cache, steps):
-                if _prove(rest | {b}, goal, cache, steps):
-                    return True
+                return _prove(rest | {b}, goal, cache, steps)
     return False
 
 

@@ -187,6 +187,7 @@ from ..semantics.model_eval import (
     evaluate_detailed, EvalResult, UninterpretedSymbol, UnsupportedNode,
 )
 from ..semantics.structures import FiniteStructure
+from .server import _answers_deep_input
 
 __all__ = [
     "molecule_to_structure", "check_molecule", "check_molecules",
@@ -225,13 +226,11 @@ def _smiles_error(message: str, argument: str = "smiles") -> dict:
 
 
 # Lowercased substring of a parse-error message -> the syntax_spec topic that
-# explains it. A small, honest heuristic (mirrors
-# unicode_logic_kit.mcp.server's own, kept independent rather than imported —
-# this module owns no dependency on the general-purpose server's private
-# helpers): it names where to LOOK, not a diagnosis, which is why the
-# fallback is "chemistry" (the topic covering the TPTP-only, 0-ary-
-# definition, lowercase-predicate conventions every chemical formula must
-# follow) rather than a guess.
+# explains it. A small, honest heuristic with a table of its own beside
+# unicode_logic_kit.mcp.server's: it names where to LOOK, not a diagnosis,
+# which is why the fallback here is "chemistry" (the topic covering the
+# TPTP-only, 0-ary-definition, lowercase-predicate conventions every chemical
+# formula must follow) rather than a guess.
 _SPEC_HINTS: Tuple[Tuple[str, str], ...] = (
     ("invalid name", "naming"),
     ("invalid variable", "naming"),
@@ -270,6 +269,8 @@ def _parse_chem(text: str, dialect: str, argument: str = "formula"
     if dialect == "tptp_bare":
         try:
             node = chem.parse_chemlog_tptp(text)
+        except RecursionError:
+            raise           # no failure of the text: the tool is run again on a deep stack
         except Exception as exc:  # noqa: BLE001 — every TPTP parser raises
             # its own exception type (TptpParsingError et al.), none of them
             # a ValueError; catching broadly and reporting the message is
@@ -348,6 +349,8 @@ def _parse_chem_with_spans(text: str, dialect: str, argument: str = "formula"
         try:
             spanned = MSFLParser(**kwargs).parse_with_spans(text)
             break
+        except RecursionError:
+            raise                 # no failure of the text, as in api._try
         except Exception as exc:  # noqa: BLE001 — mirrors api._try's own catch-all
             message = str(exc)
     if spanned is None:
@@ -378,22 +381,15 @@ def _span_dict(span) -> Optional[dict]:
 # explain_molecule_failure)
 # ---------------------------------------------------------------------------
 
-#: The atom-type letters: ChemLog's own six, then the halogens the kit adds
-#: (see chem._naming.ELEMENT_LETTERS — not imported: that module is
-#: documented PRIVATE, and this literal tuple is the exact list
-#: unicode_logic_kit.mcp.syntax_spec's own "chemistry" topic already
-#: publishes, so duplicating it here does not risk drifting from an
-#: undocumented internal any more than that existing publication already
-#: does). Kept in sync by tests/test_chem.py's vocabulary test.
-_ATOM_LETTERS: Tuple[str, ...] = (
-    "c", "n", "o", "s", "p", "h", "f", "cl", "br", "i", "at")
+#: The letters of the atom types, from the one table of the vocabulary.
+_ATOM_LETTERS: Tuple[str, ...] = chem.CHEMLOG_GROUPS["atom_types"]
 
 _BOND_KINDS: Tuple[str, ...] = ("bSINGLE", "bDOUBLE", "bTRIPLE", "bAROMATIC")
 
 
 def _atoms_by_type(structure: FiniteStructure) -> Dict[str, List[str]]:
     """Domain individuals grouped by ChemLog atom-type letter — only the
-    letters this structure actually interprets (always all six for a
+    letters this structure actually interprets (always all of them for a
     structure ``mol_to_structure`` built, per its own "always-populated
     predicates" contract; guarded here anyway so this helper stays correct
     for a hand-built or ``naming="paper"`` structure too, where it silently
@@ -531,6 +527,7 @@ def _build_structure(smiles: str, include_computed: bool
 # 1. molecule_to_structure
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def molecule_to_structure(smiles: str, *, naming: str = "chemlog",
                           include_computed: bool = True) -> dict:
     """Translate a SMILES string into the finite structure a definition is
@@ -604,6 +601,7 @@ def molecule_to_structure(smiles: str, *, naming: str = "chemlog",
 # 2. check_molecule
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def check_molecule(formula: str, smiles: str, *, all_different: bool = True,
                    dialect: str = "tptp_bare", include_computed: bool = True,
                    budget: Optional[int] = None,
@@ -683,6 +681,7 @@ def check_molecule(formula: str, smiles: str, *, all_different: bool = True,
 # 3. check_molecules
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def check_molecules(formula: str, smiles_list: List[str], *,
                     all_different: bool = True, dialect: str = "tptp_bare",
                     include_computed: bool = True,
@@ -766,6 +765,7 @@ def check_molecules(formula: str, smiles_list: List[str], *,
 # 4. explain_molecule_failure
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def explain_molecule_failure(formula: str, smiles: str, *,
                              all_different: bool = True,
                              dialect: str = "tptp_bare",
@@ -829,6 +829,7 @@ def explain_molecule_failure(formula: str, smiles: str, *,
 # 5. simplify_definition
 # ---------------------------------------------------------------------------
 
+@_answers_deep_input
 def simplify_definition(formula: str, *, all_different: bool = True,
                         dialect: str = "tptp_bare") -> dict:
     """Shrink a class definition for model checking, and report exactly what
@@ -949,33 +950,7 @@ def simplify_definition(formula: str, *, all_different: bool = True,
 # 6. chemical_signature
 # ---------------------------------------------------------------------------
 
-# Grouping of chem.CHEMLOG_SIGNATURE's 35 declared predicates, for a caller
-# that wants "which predicates cover charge" rather than a flat 35-entry
-# list. Mirrors unicode_logic_kit.mcp.syntax_spec's own "chemistry" topic
-# grouping exactly (both are hand-written against the SAME published
-# vocabulary, chem.CHEMLOG_SIGNATURE — the assertion in
-# chemical_signature() below is what keeps this list from silently drifting
-# out of sync with it, rather than a shared import of chem's own PRIVATE
-# _naming module).
-_COMPUTED_PREDICATES: Tuple[str, ...] = (
-    "in_ring", "in_ring_of_size_3", "in_ring_of_size_4", "in_ring_of_size_5",
-    "in_ring_of_size_6", "in_ring_of_size_7", "in_ring_of_size_8",
-    "aromatic", "same_fragment", "carbon_connected",
-)
-
-_SIGNATURE_GROUPS: Dict[str, Tuple[str, ...]] = {
-    "atom_types": _ATOM_LETTERS,
-    "hydrogen_count": ("has_0_hs", "has_1_hs", "has_2_hs", "has_3_hs"),
-    "charge": ("charge0", "charge_m1", "charge_p1"),
-    "chirality": ("ChiralR", "ChiralS"),
-    "bonds": ("bSINGLE", "bDOUBLE", "bTRIPLE", "bAROMATIC", "bond",
-             "has_bond_to"),
-    "molecule_global": ("net_charge_neutral", "NetChargePositive",
-                        "NetChargeNegative"),
-    "computed": _COMPUTED_PREDICATES,
-}
-
-
+@_answers_deep_input
 def chemical_signature() -> dict:
     """The full ChemLog vocabulary a chemical class definition may use
     (https://github.com/sfluegel05/chemlog-peptides) — so a generator never
@@ -988,9 +963,10 @@ def chemical_signature() -> dict:
     Returns:
         ``{"ok": True, "signature": <chem.CHEMLOG_SIGNATURE.to_dict()>,
         "stored_predicates": [...], "computed_predicates": [...],
-        "groups": {"atom_types": [...], "hydrogen_count": [...], "charge":
-        [...], "chirality": [...], "bonds": [...], "molecule_global": [...],
-        "computed": [...]}, "dialect_note": str}``. ``signature`` is the
+        "groups": {"atom_types": [...], "any_atom": [...],
+        "hydrogen_count": [...], "charge": [...], "chirality": [...],
+        "bonds": [...], "molecule_global": [...], "computed": [...]},
+        "dialect_note": str}``. ``signature`` is the
         raw, declared ``(name, arity)`` table (40 predicates — see
         :data:`unicode_logic_kit.chem.CHEMLOG_SIGNATURE`'s own docstring for
         exactly what is and is not covered, e.g. only the CANONICAL
@@ -1000,27 +976,21 @@ def chemical_signature() -> dict:
         extension up front or decides it algorithmically on demand (see that
         function's own "Why five predicates are COMPUTED" section);
         ``groups`` is the same 40 predicates organised by chemical
-        role, for a caller that wants "what covers charge" rather than a
-        flat list.
+        role (:data:`unicode_logic_kit.chem.CHEMLOG_GROUPS`), for a caller
+        that wants "what covers charge" rather than a flat list. A molecule
+        can need a hydrogen count or a charge beyond the declared ones
+        (``has_4_hs`` for methane, ``charge_m2``): its structure then has that
+        predicate, and a formula may name it.
     """
     sig_dict = chem.CHEMLOG_SIGNATURE.to_dict()
-    declared = set(sig_dict["predicates"])
-    groups = {name: list(names) for name, names in _SIGNATURE_GROUPS.items()}
-    grouped_names = {n for names in groups.values() for n in names}
-    # Sanity, not a caller-facing failure mode: these groups are hand-
-    # written against chem.CHEMLOG_SIGNATURE (see this section's own
-    # docstring) rather than derived from it, precisely so this module never
-    # imports chem's PRIVATE _naming — an assertion is what keeps that
-    # duplication from silently drifting if the declared vocabulary ever
-    # changes, per this kit's own "never approximate silently" convention.
-    assert grouped_names <= declared, sorted(grouped_names - declared)
-    stored = sorted(declared - set(_COMPUTED_PREDICATES))
+    computed = chem.CHEMLOG_GROUPS["computed"]
+    stored = sorted(set(sig_dict["predicates"]) - set(computed))
     return {
         "ok": True,
         "signature": sig_dict,
         "stored_predicates": stored,
-        "computed_predicates": list(_COMPUTED_PREDICATES),
-        "groups": groups,
+        "computed_predicates": list(computed),
+        "groups": {name: list(names) for name, names in chem.CHEMLOG_GROUPS.items()},
         "dialect_note": (
             "This vocabulary uses lowercase predicate names (c, o, n, "
             "bSINGLE, ...); in the kit's own unicode syntax those parse as "

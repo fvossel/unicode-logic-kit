@@ -22,7 +22,7 @@ One rule governs all of them, and it is worth stating before the details:
 | Prover9 / LADR | {func}`~unicode_logic_kit.parse_prover9`, {func}`~unicode_logic_kit.load_prover9` | statement scanner, not a lenient grammar — a missing `end_of_list` is an error, not a silent degradation; a genuinely new `op(...)` operator declaration is applied to later formulas; a name that no quantifier binds is read by the file's own `set(prolog_style_variables)` (or Prover9's default); a double-quoted symbol is a name that is never a variable, and a free variable stays free — see below |
 | SMT-LIB 2 | {func}`~unicode_logic_kit.parse_smtlib`, {func}`~unicode_logic_kit.load_smtlib` | one `Node` per assertion (`parse_any` folds several into their conjunction); **writing** is new — see below |
 | Z3 expressions | {func}`~unicode_logic_kit.from_z3` | in memory, no text round trip; a free `Variable` that `to_z3` wrote (the symbol `x!v`) reads back as that `Variable` |
-| LaTeX | {func}`~unicode_logic_kit.parse_latex` | |
+| LaTeX | {func}`~unicode_logic_kit.parse_latex` | a command the reader does not know (`\frac`, `\hat`, `\mathbf`, …) is refused by name; `\text`, `\mathrm`, `\mathit` and their like are unwrapped |
 | CASL | {func}`~unicode_logic_kit.parse_casl_spec` | sorted; see below |
 | **Prolog / Datalog** | {func}`~unicode_logic_kit.parse_prolog_clause`, {func}`~unicode_logic_kit.parse_prolog_program`, {func}`~unicode_logic_kit.load_prolog` | **new**; see below |
 | **ACE (controlled English)** | {func}`~unicode_logic_kit.ace.ace_to_fol` | **new**; needs the external APE binary; see below |
@@ -87,6 +87,13 @@ sits at/above the quantifier tier) is accepted but left inert — recorded
 against future redeclaration, but never applied, so a formula that tries to
 use it as an operator still fails to parse, just at that later point rather
 than at the declaration.
+
+A command outside the lists says how Prover9 searches, not what the problem is.
+`set`, `clear`, `assign`, `op` and the term orderings (`lex`, `function_order`,
+`predicate_order`) are read or skipped; `if(Prover9). ... end_if.` and
+`if(Mace4). ... end_if.`, which the Prover9 GUI writes, are conditional input: the
+first block belongs to the file, the second does not. Every other command
+(`redeclare`, `skolem`, `list(weights)`, …) is refused by name.
 
 A quantifier binds the symbol it names, whatever its case (`all x P(x)` and
 `all X P(X)` are one formula). A name that no quantifier binds is a variable or a
@@ -203,11 +210,30 @@ print(opted_in.to_unicode_str())
 ```
 
 Passing `negation_as_failure="classical"` is you asserting that the assumption
-holds for your program.
+holds for your program. `not(G)` is read like `\+ G`.
+
+`\+ G` fails as soon as *any* instance of `G` is provable, so a variable that only
+the negated goal uses is quantified inside the negation:
+
+```python
+childless = parse_prolog_clause(
+    "childless(X) :- person(X), \\+ parent(X, Y).", mode="body",
+    negation_as_failure="classical")
+print(childless.to_unicode_str())
+# → Person(x) ∧ ¬∃y Parent(x, y)
+```
+
+A variable that gets its value only from a goal *after* the negation, or in one
+branch of a `;` before it, has no reading that Prolog's left-to-right order and the
+formula share; the clause is refused, naming the variable.
 
 ### What it refuses, and why
 
-The cut, if-then, `is`, `=..` and list terms are refused **by name**:
+`true` is read as `⊤` and `fail` / `false` as `⊥`. Every other predicate Prolog
+defines itself (`atom/1`, `call/N`, `forall/2`, `write/1`, …) is refused by name, as a
+goal and as a head: in a program it is never the user's own. The name and the number
+of arguments decide, so `atom(X, Y)` is an ordinary predicate. The cut, if-then, `is`,
+`=..` and list terms are refused **by name** as well:
 
 ```python
 from unicode_logic_kit import parse_prolog_clause
@@ -318,6 +344,12 @@ print(formula_to_prolog_clause(node, negation_as_failure="classical"))
 # → p(V0) :- q(V0), \+ r(V0).
 ```
 
+A negated atom is written behind the goals that give its variables a value, and
+`¬∃y A` is `\+ A` with a variable of its own. A negated atom with a variable that no
+positive goal gives a value (`Person(x) ∧ ¬Parent(x, y) → Childless(x)`) is refused:
+its `\+` goal would say `¬∃y`. So is a predicate whose Prolog name is a built-in's,
+such as `Atom(x)`, which would be written `atom(X)`: rename it before exporting.
+
 `formula_to_prolog_program` renders several clauses at once, splitting a
 top-level `∧` the way `parse_prolog_program` reads several clauses back
 separately rather than disjoined.
@@ -398,7 +430,14 @@ over a corpus — on the kit's own corpus, 38 of 50 ACE sentences map
 completely, and every refusal names its reason and, where one exists, its
 carrier (modality, questions, the `exactly`/`at most` maximality and
 arithmetic → `ace_to_formula`; commands and negation as failure → honestly
-undecided).
+undecided). A measurement unit is refused as well: "3 kg of apples" is not a
+group of 3 apples.
+
+The indefinite pronouns are quantifiers and no predicate: "Everybody waits."
+is `[ | [x1 | ] -> [e1 | Wait(e1, x1)]]` and says it of John. A word that a
+text uses in two parts of speech is two predicates, as it is for APE: in
+"There is a human X. X is not human." the noun is `Human` and the adjective
+`Human_adjective`. `DrsMapping.predicates` returns the table.
 
 The mapping is pinned by a differential: for every corpus sentence both
 routes cover, `drs_to_fol` over the mapped DRS is Z3-equivalent to APE's own
@@ -497,7 +536,18 @@ fragment cannot carry back refuses by name
 ({class}`~unicode_logic_kit.ace.AceVerbalizationError`): upper-bound
 cardinalities (`Card(g, <=, n)` — APE reads "at most" as the maximality
 list), values outside equalities, binary predicates over individuals
-(an ACE verb always carries an event), non-invertible names.
+(an ACE verb always carries an event), non-invertible names (a verb `Be`
+would come back as the copula, a constant `nobody` as a quantifier), and a
+condition that has no place in the text.
+
+Scope is written with ACE's own words: `and` binds more strongly than `or`,
+that more strongly than `, and`, that more strongly than `, or`, and "it is
+false that" reaches every clause that repeats the `that`. So `¬(A ∨ B)` is "It
+is false that A or that B." and `A ∧ (B ∨ C) → D` is "If A, and B or C then
+D." A nesting that these words cannot tell apart is refused.
+{func}`~unicode_logic_kit.ace.ace_round_trip` compares the two formulas over
+the symbols as they are, so a predicate that came back under another name is a
+difference.
 
 Since 0.25.0 the reverse direction also takes FORMULAS.
 {func}`~unicode_logic_kit.drt.fol_to_drs` runs the standard translation
@@ -505,7 +555,8 @@ backwards — it recognizes exactly the shape `drs_to_fol` emits and
 rebuilds the box structure, refusing everything outside that image by
 name ({class}`~unicode_logic_kit.drt.FolToDrsError`: modality,
 biconditionals, bare universals, formula-level counting, function terms,
-free variables). {func}`~unicode_logic_kit.ace.formula_to_ace` chains the
+free variables, a constant spelled like a referent, such as the `a` of a TPTP
+file). {func}`~unicode_logic_kit.ace.formula_to_ace` chains the
 two: "is this formula expressible as ACE?" becomes two refusal-checked
 steps, and a positive answer is a sentence:
 
@@ -667,6 +718,15 @@ the Prover9 section above; a numeral with more digits, or with no decimal text
 `ValueError` that names the numeral. `(/ 1 3)` in a text is an application of `/`,
 not a numeral.
 
+Only a declared symbol is read as a symbol. An operator that Z3 interprets is
+translated by its meaning (`ite`, `abs`, n-ary `+` and `*`, `distinct`, a
+quantifier over `Bool`) or refused with a `TypeError` that names it: `div` and
+`mod`, bit-vectors, arrays, strings, datatypes, recursive definitions, a Boolean
+argument of a function, and integer symbols next to real terms. A text over
+several declared sorts comes back with sorted quantifiers and sorted constants
+(`∀x:A`, `b1:B`), so that `A` with one element and `B` with two stay possible;
+a symbol declared over two sorts is two names (`q` and `q_2`).
+
 This page's read table has entry points for every format the kit imports;
 several formats besides SMT-LIB2 also have an export function without a
 matching entry here (TPTP, Prover9 and LaTeX are `Node` methods, documented at
@@ -729,6 +789,15 @@ of the position it is used in. That is stronger than the kit's own reading of a
 sort (see the TF0 section below), so a decision about the exported text can differ
 from the kit's; {class}`~unicode_logic_kit.atp.HetsBackend` refuses the problems on
 which it does (see HETS below).
+
+`parse_casl_spec` reads `forall x : Thing` as an unsorted `∀x` when every other sort
+of the spec is declared below `Thing`, so that nothing the spec speaks about lies
+outside it. With `sort Thing < Entity`, or a second sort beside `Thing`, the quantifier
+keeps its sort (`∀x:Thing`); `default_sort=` names another top sort.
+
+A name is written only if it is one CASL word: groups of letters, digits and primes
+joined by single underscores. `a__b` (`__` marks the place of an argument) and `Part_`
+are refused by name, like a keyword.
 
 CASL writes a bound variable, a constant and a predicate as one identifier, and
 inside its quantifier a name is the variable. So a bound variable that is spelled
@@ -1014,7 +1083,8 @@ appeared. Resolution tries, in order: the including file's own directory,
 then each root in `search_paths` (`load_tptp(path, search_paths=(...))`),
 then `os.environ["TPTP"]` if set — the convention external TPTP tooling
 itself uses for the library root. `include('path', [name1, name2])`
-imports only those formulas, by their own TPTP statement name. A missing
+imports only those formulas, by their own TPTP statement name (every formula
+that carries it, when several do). A missing
 file, an unresolvable name, or a circular include chain (`A` includes `B`
 includes `A`) each raise `TptpParsingError` naming the path or chain, never
 silently drop or loop; {func}`~unicode_logic_kit.fol.tptp_input.parse_tff_problem`
@@ -1027,6 +1097,27 @@ combination is refused by name rather than guessed at. The optional 4th
 `fof(name, role, formula, file(...), [...])` — parse and are silently
 discarded, in every reader (`fof`/`cnf`/`tff` alike): this reader models a
 statement's FORMULA, never its provenance metadata.
+
+The variables of a `cnf(...)` statement are universal in TPTP, and a free
+variable is one unknown element for the kit, so a clause is read as its universal
+closure. A bare formula given to `parse_tptp_formula` keeps its free variables:
+
+```python
+from unicode_logic_kit import parse_tptp, parse_tptp_formula
+
+print(parse_tptp("cnf(c, axiom, ~p(X) | q(X,Y)).")[0].formula.to_unicode_str())
+# → ∀x ∀y (¬P(x) ∨ Q(x, y))
+print(parse_tptp_formula("~p(X) | q(X,Y)").to_unicode_str())
+# → ¬P(x) ∨ Q(x, y)
+```
+
+A reader may change how a symbol is spelled, never which symbols there are. The
+TPTP, QMLTP and Prolog readers capitalise the first letter of a predicate or sort,
+so a text (a formula, or a problem with all its includes) that uses both `foo` and
+`'Foo'` is refused by name instead of being read with one symbol. A quoted name has
+no meaning in these languages, so one that the kit would read as a comparison, an
+arithmetic function or a truth constant (`'='(a,b)`, `'+'(a,b)`, `'$true'`) is
+refused too.
 
 ## HETS
 
@@ -1608,7 +1699,11 @@ than written down as advice:
 A third guard falls out of the same reasoning: a **0-ary** predicate cannot be
 attached to one example, so it would hold globally. It is excluded from an
 inferred vocabulary (visibly, and noted in the emitted file) and refused if
-named explicitly.
+named explicitly. The same happens to a predicate whose Prolog name is taken in
+the program the learner loads: by the target, by `pos/1` or `neg/1` of the
+examples file, or by Prolog itself (`Atom/1` would be written `atom/1`, a
+built-in for which a program can state no facts). The number of arguments counts,
+so `Atom/2` is fine.
 
 ### Aleph: the other file layout
 
@@ -1683,25 +1778,29 @@ with the task's own vocabulary, so the predicate names come back **exactly as
 they were emitted** rather than in the importer's capitalised spelling — which
 is what makes the result checkable against the structures it came from.
 
-The way back is where the encoding is checked a second time. Three shapes are
+The way back is where the encoding is checked a second time. These shapes are
 refused instead of translated, each because no formula about a single structure
 means the same thing:
 
 ```python
-from unicode_logic_kit.ilp import clause_to_formula, IlpEncodingError
+from unicode_logic_kit.ilp import clause_to_formula
 
 for clause, why in [
     ("amide(A) :- n(C), atom_in(B, C).",          "names a second example"),
     ("amide(A) :- n(A), atom_in(A, B).",          "example variable survives"),
     ("amide(A) :- n(C), atom_in(A, B), o(B).",    "goal not linked to the example"),
+    ("amide(A) :- atom_in(A, m1_c1), atom_in(A, B), o(B).", "names an individual"),
+    (r"amide(A) :- \+ o(B), atom_in(A, B).",      "negation before its variable has a value"),
 ]:
     try:
-        clause_to_formula(clause)
-    except IlpEncodingError:
+        clause_to_formula(clause, negation_as_failure="classical")
+    except ValueError:      # an IlpEncodingError, or the Prolog reader's own refusal
         print("refused:", why)
 # → refused: names a second example
 # → refused: example variable survives
 # → refused: goal not linked to the example
+# → refused: names an individual
+# → refused: negation before its variable has a value
 ```
 
 The third is the subtle one. In `amide(A) :- n(C), atom_in(A, B), o(B).` nothing
@@ -1711,7 +1810,9 @@ example at once. Reading it as `∃c N(c)` over one structure would turn that
 global claim into a local one, and a clause that covers a negative example would
 come back scoring perfectly — the very outcome the module exists to prevent.
 Linkage propagates through positive goals only, because `\+` binds nothing in
-SLDNF.
+SLDNF. For the same reason a variable under `\+` needs a positive goal to its LEFT that
+binds it (the membership atom will do): Prolog calls the goals in that order, and
+`\+ o(B)` with `B` open asks whether no example at all has an oxygen.
 
 ### Is the task even sound?
 

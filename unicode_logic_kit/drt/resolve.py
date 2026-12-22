@@ -33,11 +33,18 @@ i.e. most recently written, referent in that box's own list). This is a total or
 ties possible (two distinct referents can never share both coordinates), so "most recent"
 always has a single well-defined answer whenever there is at least one candidate — see
 "Ambiguity policy" below for what "ambiguous" means instead. Note that within a single box,
-EVERY other referent in that box counts as a same-layer candidate regardless of whether it
+EVERY other referent in that box that is no pronoun counts as a same-layer candidate regardless of whether it
 was written before or after the pronoun in that box's referent tuple — DRT's own theory
 treats a box's referents as an unordered set, so intra-box "before/after" is not a
 structural distinction; only the WRITTEN tuple position (used purely as a tie-break, not as
 an accessibility criterion) makes recency well-defined at that granularity.
+
+What is no candidate
+---------------------
+A resolution ends at an individual the discourse has introduced. Another referent that is
+itself marked as a pronoun introduces nobody, so it is never a candidate, whether this call
+resolves it or not: two pronouns that pointed at each other (``u = v, v = u``) would be
+bound to nothing. Two pronouns with one antecedent come out as ``u = x`` and ``v = x``.
 
 Ambiguity policy
 -------------------
@@ -97,13 +104,13 @@ class ResolutionReport:
                 "resolutions": [r.to_dict() for r in self.resolutions]}
 
 
-def _recency_sorted_candidates(layers, pronoun: str):
-    """Every OTHER referent visible in ``layers``, most-recent-first (see the module
-    docstring's recency ranking)."""
+def _recency_sorted_candidates(layers, pronouns):
+    """Every referent visible in ``layers`` that is none of the ``pronouns``,
+    most-recent-first (see the module docstring's recency ranking)."""
     ranked = []
     for i, layer in enumerate(layers):
         for j, name in enumerate(layer):
-            if name != pronoun:
+            if name not in pronouns:
                 ranked.append((i, j, name))
     ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
     return tuple(name for _, _, name in ranked)
@@ -177,10 +184,11 @@ def resolve_anaphora(drs: DRS, pronouns: Optional[Sequence[str]] = None, *,
     replacements: Dict[str, Eq] = {}
     for p in targets:
         box, layers = marker_boxes[p]
-        candidates = _recency_sorted_candidates(layers, p)
+        candidates = _recency_sorted_candidates(layers, marker_boxes)
         if not candidates:
             raise ValueError(
-                f"resolve_anaphora: pronoun {p!r} has no accessible referent to bind to.")
+                f"resolve_anaphora: pronoun {p!r} has no accessible referent to bind to "
+                f"(another pronoun is none).")
         ambiguous = len(candidates) > 1
         if ambiguous and strict:
             raise ValueError(

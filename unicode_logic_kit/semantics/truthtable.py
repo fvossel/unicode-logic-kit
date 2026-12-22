@@ -16,7 +16,10 @@ Each distinct atom (by surface form — ``P`` and ``P(a)`` are different columns
 propositional variable, except the nullary atoms ``$true`` and ``$false`` (``⊤`` and
 ``⊥``): those are the constants truth and falsity, they get no column, and their
 value is ``1`` and ``0`` in every row. Quantified formulas have no finite truth table
-and are rejected. A column is named by the text the atom prints as, so two different
+and are rejected, and so are a counting quantifier, a cardinality term
+(``|{x : φ}| ≥ 2``) and an identity (``a = b``, ``a ≠ b``): a column is a letter that is
+true in some rows and false in others, and the truth of these is fixed by the individuals
+they speak of (``a = a`` would be no tautology). A column is named by the text the atom prints as, so two different
 atoms that print alike (the numeral ``1`` and a constant named ``1``, a free variable
 ``x`` and a constant named ``x``) would be one column: such a formula is refused by name,
 and so is a sorted constant (``alice:Human``), whose sort is a fact that a truth table
@@ -31,10 +34,11 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Dict, List, Tuple
 
-from ..fol.nodes import Node, Atom, Quantifier, SortedQuantifier
+from ..fol.nodes import Node, Atom, Count, Quantifier, SortedCount, SortedQuantifier
 from ..fol._atom_keys import AtomKeys, atom_key
 from ..fol._so_nodes import SecondOrderQuantifier
 from ..fol._truth_constants import truth_value as _truth_value
+from ._modal_reject import reject_cardinality, reject_equality
 from .manyvalued import _kleene_value, DESIGNATED
 from .._deadline import time_limited
 
@@ -52,12 +56,17 @@ _GLYPH_BOOL = {1.0: "T", 0.0: "F"}
 _GLYPH_MANY = {1.0: "1", 0.5: "½", 0.0: "0"}
 
 
+#: The nodes whose truth depends on a domain, so that no table of letters gives it.
+_RANGING = (Quantifier, SortedQuantifier, Count, SortedCount, SecondOrderQuantifier)
+
+
 def _collect_atoms(formula: Node) -> List[str]:
     """Return the distinct atom surface-forms in ``formula``, in first-occurrence order.
 
-    Raises ValueError on a quantified formula (no finite truth table exists).
+    Raises ValueError on a quantified formula (no finite truth table exists), and on an
+    identity or a cardinality term (no letter, so no column).
     """
-    if isinstance(formula, (Quantifier, SortedQuantifier, SecondOrderQuantifier)):
+    if isinstance(formula, _RANGING):
         raise ValueError(
             "truth_table: quantified formulas have no finite truth table; "
             "use the finite model finder or an evaluator instead."
@@ -66,10 +75,18 @@ def _collect_atoms(formula: Node) -> List[str]:
     seen = set()
 
     def walk(node: Node) -> None:
-        if isinstance(node, (Quantifier, SortedQuantifier, SecondOrderQuantifier)):
+        if isinstance(node, _RANGING):
             raise ValueError(
                 "truth_table: quantified formulas have no finite truth table."
             )
+        reject_cardinality(node, "truth_table", "a truth table", error=ValueError)
+        reject_equality(
+            node, "truth_table", "a truth table",
+            atom_reading="an atom is a column of the table, true in some rows and false in "
+                         "others",
+            consequence="so 'a = a' would be no tautology and 'a = b ∧ a ≠ b' satisfiable",
+            instead="Decide a formula with equations with api.prove / api.countermodel.",
+            error=ValueError)
         if isinstance(node, Atom):
             if _truth_value(node) is not None:
                 return              # `$true` / `$false` are constants, not columns
@@ -160,6 +177,7 @@ class TruthTable:
                 f"<tbody>{''.join(body_rows)}</tbody></table>")
 
 
+@time_limited
 def truth_table(formula: Node, logic: str = "classical") -> TruthTable:
     """Compute the :class:`TruthTable` of a propositional ``formula`` under ``logic``.
 
@@ -193,6 +211,7 @@ def is_tautology(formula: Node, logic: str = "classical") -> bool:
     return truth_table(formula, logic).is_tautology
 
 
+@time_limited
 def is_contradiction(formula: Node, logic: str = "classical") -> bool:
     """True iff ``formula`` is designated under no assignment."""
     return truth_table(formula, logic).is_contradiction

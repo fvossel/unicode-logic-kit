@@ -36,7 +36,8 @@ of one spelling). :func:`atom_key` is the key alone, for a route that already kn
 problem has no such pair.
 
 A sorted constant ``c:S`` is the constant ``c`` (it denotes an element of ``S``): its key is
-the key of the plain constant, so ``Mortal(c:S)`` and ``Mortal(c)`` are ONE letter. A route
+the key of the plain constant, so ``Mortal(c:S)`` and ``Mortal(c)`` are ONE letter. A function of
+no arguments is the constant of its name too (``Mortal(c())``). A route
 that cannot state what membership of the sort means for its truth values refuses the sorted
 constant by name instead (``sorted_constants="refuse"``).
 
@@ -51,7 +52,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Container, Dict, Iterable, List, Optional, Tuple, Type
 
-from ._fol_nodes import Atom, Constant, Function, Node, Number, Variable
+from ._fol_nodes import Atom, Constant, Function, Node, Number, Variable, constant_symbol_name
 from ._identifiers import (
     _UNSPELLABLE, _unquote_constant, is_bare_constant, quoted_name_pattern)
 from ._modal_nodes import (
@@ -115,15 +116,15 @@ def _refuse_key_that_reads_as_text(key: str, route: str, error: Type[Exception])
 
 
 def _survey(atom: Node) -> Tuple[bool, bool, bool]:
-    """One walk over ``atom``: ``(has a sorted constant, its formula text writes a quote, a name
-    of it may hold an apostrophe)``.
+    """One walk over ``atom``: ``(has a constant that is written otherwise, sorted or as a function
+    of no arguments; its formula text writes a quote; a name of it may hold an apostrophe)``.
 
     The third is what :func:`_refuse_key_that_reads_as_text` is asked about: a key holds a quote
     only where a name does, so an atom whose names hold none is never scanned.
     """
     if type(atom) is Atom and not atom.args:
         return False, False, "'" in atom.predicate      # a proposition holds no constant
-    has_sorted = False
+    has_other = False
     has_quoted = False
     has_no_text = False
     apostrophe = False
@@ -146,20 +147,20 @@ def _survey(atom: Node) -> Tuple[bool, bool, bool]:
             apostrophe = apostrophe or "'" in node.predicate
             stack.extend(node.args)
             continue
-        if kind is Function:
+        if kind is Function and node.args:
             apostrophe = apostrophe or "'" in node.name
             stack.extend(node.args)
             continue
-        if kind is SortedConstant:
-            has_sorted = True
+        if kind is SortedConstant or kind is Function:
+            has_other = True
         elif kind is not Constant:
             stack.extend(node._child_nodes())
-            if not isinstance(node, (Constant, SortedConstant)):
+            if constant_symbol_name(node) is None:
                 # a node of a kind not listed here: its own name is not looked at, so the key
                 # is scanned to be sure
                 apostrophe = True
                 continue
-            has_sorted = has_sorted or isinstance(node, SortedConstant)
+            has_other = has_other or not isinstance(node, Constant)
         name = node.name
         if not isinstance(name, str):
             has_no_text = True
@@ -172,7 +173,7 @@ def _survey(atom: Node) -> Tuple[bool, bool, bool]:
             else:
                 has_no_text = True
     # an atom that holds a constant without a text has no formula text at all
-    return has_sorted, has_quoted and not has_no_text, apostrophe
+    return has_other, has_quoted and not has_no_text, apostrophe
 
 
 def _key(atom: Node, route: str, error: Type[Exception]) -> Tuple[str, Node, bool]:
@@ -181,30 +182,32 @@ def _key(atom: Node, route: str, error: Type[Exception]) -> Tuple[str, Node, boo
     The one place a key is rendered. A key that reads as the formula text of another atom is
     refused here (:func:`_refuse_key_that_reads_as_text`).
     """
-    has_sorted, quoted, apostrophe = _survey(atom)
-    plain = _plain(atom) if has_sorted else atom
+    has_other, quoted, apostrophe = _survey(atom)
+    plain = _plain(atom) if has_other else atom
     key = key_text(plain)
     if apostrophe:
         _refuse_key_that_reads_as_text(key, route, error)
     return key, plain, quoted
 
 
-def _has_sorted_constant(node: Node) -> bool:
-    """Whether a sorted constant occurs anywhere inside ``node``."""
-    return any(isinstance(n, SortedConstant) for n in node.walk())
+def _is_plain(node: Node) -> bool:
+    """Whether every constant inside ``node`` is a plain :class:`Constant` already."""
+    return all(isinstance(n, Constant) or constant_symbol_name(n) is None for n in node.walk())
 
 
 def _plain(node: Node) -> Node:
-    """``node`` with every sorted constant ``c:S`` replaced by the plain constant ``c``."""
-    if isinstance(node, SortedConstant):
-        return Constant(node.name)
+    """``node`` with every sorted constant ``c:S`` and every function of no arguments ``c()``
+    replaced by the plain constant ``c``, which each of them is."""
+    name = constant_symbol_name(node)
+    if name is not None:
+        return node if isinstance(node, Constant) else Constant(name)
     return node.map_children(_plain)
 
 
 def plain_atom(atom: Node) -> Node:
-    """The atom with each sorted constant ``c:S`` read as the constant ``c`` (the atom itself
-    when it has none)."""
-    return _plain(atom) if _has_sorted_constant(atom) else atom
+    """The atom with each sorted constant ``c:S`` and each function of no arguments ``c()`` read
+    as the constant ``c`` (the atom itself when it has none)."""
+    return atom if _is_plain(atom) else _plain(atom)
 
 
 def atom_key(atom: Node) -> str:
@@ -215,7 +218,8 @@ def atom_key(atom: Node) -> str:
     intuitionistic and counterfactual evaluators, ``ltl_trace_satisfies``, the probabilistic
     programs) are keyed by it, and so is every table the kit RETURNS (the countermodels of the
     modal, intuitionistic and counterfactual deciders, the models of a tableau, the columns of a
-    truth table). A sorted constant ``c:S`` is written ``c``, as the constant it is.
+    truth table). A sorted constant ``c:S`` is written ``c``, as the constant it is, and so is a
+    function of no arguments.
 
     The key is NOT the text of the formula. ``Constant("k2")`` is written ``'k2'`` in the formula
     text, so that the text reads back as that constant, and ``k2`` in the key: for the atom
@@ -251,8 +255,8 @@ def other_key(atom: Node) -> Optional[str]:
     Raises:
         NotImplementedError: as :func:`atom_key`.
     """
-    has_sorted, quoted, apostrophe = _survey(atom)
-    plain = _plain(atom) if has_sorted else atom
+    has_other, quoted, apostrophe = _survey(atom)
+    plain = _plain(atom) if has_other else atom
     if apostrophe:
         _refuse_key_that_reads_as_text(key_text(plain), "other_key", NotImplementedError)
     return plain.to_unicode_str() if quoted else None
@@ -375,8 +379,9 @@ class AtomKeys:
 
     Create one per problem and pass every atom of it through :meth:`key`; the first atom
     that has the key of a different atom ends in a ``NotImplementedError`` that names both.
-    Two atoms are the same atom when their nodes are equal after each sorted constant has
-    been read as the plain constant (``Number(1)`` and ``Number(1.0)`` are one node). A route
+    Two atoms are the same atom when their nodes are equal after each sorted constant and each
+    function of no arguments has been read as the plain constant (``Number(1)`` and
+    ``Number(1.0)`` are one node). A route
     that reads a valuation from its caller passes each atom through :meth:`find` instead, which
     does the same and then looks the atom up in the caller's table under either spelling.
 

@@ -130,7 +130,7 @@ for a recency ordering); :meth:`DRS.validate` is the accessibility checker built
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterator, Tuple
+from typing import Iterator, Tuple
 
 _REF_RE = re.compile(r"^[a-z][0-9]*$")
 _PRED_RE = re.compile(r"^[A-Z][a-zA-Z0-9_]*$")
@@ -445,16 +445,18 @@ class DRS:
         """
         boxes = list(walk_boxes(self))
 
-        declared: Dict[str, "DRS"] = {}
+        # Counted by position in the tree: a box that stands in two places declares its
+        # referents twice, whether the two are one object or two equal ones.
+        declared = set()
         for box, _ in boxes:
             for r in box.referents:
-                if r in declared and declared[r] is not box:
+                if r in declared:
                     raise ValueError(
                         f"DRS.validate: referent {r!r} is declared in more than one "
                         f"box in this tree. This DRT implementation requires globally "
                         f"distinct referent names (no shadowing/alpha-renaming, see "
                         f"the module docstring) — rename one of the occurrences.")
-                declared[r] = box
+                declared.add(r)
 
         for box, layers in boxes:
             acc = frozenset(n for layer in layers for n in layer)

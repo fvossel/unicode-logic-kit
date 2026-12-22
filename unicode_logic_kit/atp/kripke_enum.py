@@ -129,6 +129,7 @@ from ..fol.nodes import (
 from ..fol._atom_keys import AtomKeys, refuse_alike_agents
 from ..fol._msfl_nodes import key_text
 from ..fol._truth_constants import truth_value as _truth_value
+from ..semantics._modal_reject import reject_equality_in
 from ..semantics.kripke import KripkeModel, satisfies_modal
 from ..fol.frames import (
     FRAMES as _FRAMES, resolve_frame, holds_on_finite_frame,
@@ -613,6 +614,20 @@ def modal_enum_search(formula: Node, *, frame: str = "K",
             unsupported=f"{type(exc).__name__}: {exc}",
             detail=("a many-sorted formula could not be relativized — it is "
                     "outside the propositional/ground modal fragment this "
+                    "enumerator supports"),
+        )
+    try:
+        # A letter of the valuation is an atom nothing but the valuation decides. Identity
+        # and the size of a set are decided by something else, so a candidate that gives them
+        # a value of its own is no model of the formula, and no search is made with it.
+        reject_equality_in(scanned, "modal_enum_search", "the finite Kripke model search",
+                           atom_reading="a candidate model gives every atom a value of its own")
+    except NotImplementedError as exc:
+        return EnumSearchResult(
+            model=None, exhausted=False, checked=0,
+            unsupported=f"{type(exc).__name__}: {exc}",
+            detail=("an atom of the formula is not a letter a valuation could decide — the "
+                    "formula is outside the propositional/ground modal fragment this "
                     "enumerator supports"),
         )
     try:

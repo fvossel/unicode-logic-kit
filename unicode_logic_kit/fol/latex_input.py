@@ -25,7 +25,16 @@ the parser needs.
 The control-sequence map also accepts the common hand-written synonyms a person
 would type by hand (``\\neg`` for ``¬``, ``\\to`` for ``→``, ``\\iff`` for
 ``↔``, ``\\le`` for ``≤``, ``\\times`` for ``*``, …) so that pasted LaTeX need
-not have come from ``to_latex``.
+not have come from ``to_latex``. A command that only says how its argument is set in
+upright, slanted or typewriter letters (``\\text``, ``\\mathrm``, ``\\mathit``,
+``\\operatorname``, …) is unwrapped, and a size command (``\\left``, ``\\bigl``, …) is
+dropped.
+
+Every other command is REFUSED by name. Dropping its backslash and braces would leave a
+legal name (``\\frac{x}{y}`` a constant ``fracxy``, ``\\hat{x}`` a constant ``hatx``), and
+the parser would have nothing to complain about. The commands that make another symbol
+of a letter (``\\mathbf``, ``\\mathcal``, ``\\hat``, …) are among them: ``\\mathbf{x}`` and
+``x`` are two symbols, and the Unicode syntax has one spelling for both.
 
 A single quote is the one character this reader refuses. The Unicode syntax
 writes a constant whose name is not a bare word in single quotes (``'k2'``,
@@ -165,14 +174,23 @@ _CONTROL_SEQUENCES = {
     "backslash": "\\",
 }
 
-# LaTeX spacing macros built from a backslash plus a NON-letter (``\,`` ``\;``
-# ``\!`` and a literal backslash-space). These are deleted outright. The
+# LaTeX spacing macros built from a backslash plus a NON-letter (``\,`` ``\:``
+# ``\;`` ``\!`` ``\>`` and a literal backslash-space). These are deleted outright. The
 # letter-run spacing macros ``\quad`` / ``\qquad`` are handled by the
 # control-sequence pass (they map to nothing) so they never reach here.
-_SPACING_NONLETTER = re.compile(r"\\[,;!\s]")
+_SPACING_NONLETTER = re.compile(r"[,:;!>\s]")
 
-# ``\mathrm{Sort}`` -> ``Sort``: an unwrapping of the upright-roman sort marker.
-_MATHRM = re.compile(r"\\mathrm\{([^{}]*)\}")
+# A backslash that no letter follows, with the character it belongs to: one of the spacing
+# macros above, or a command this reader does not know.
+_CONTROL_SYMBOL = re.compile(r"\\([^a-zA-Z]|\Z)")
+
+# ``\mathrm{Sort}`` -> ``Sort``: the commands that set the letters of their argument
+# upright, slanted or in typewriter type and leave the word what it is. A command that
+# makes a different symbol of a letter (bold, calligraphic, blackboard, an accent) is not
+# one of them.
+_FONT = re.compile(
+    r"\\(?:mathrm|mathit|mathtt|mathnormal|text|textrm|textit|texttt|textsf|textnormal|mbox"
+    r"|operatorname)\s*\{([^{}]*)\}")
 
 # A bare ``\mathsf{name}`` left after the specific _MULTI_TOKEN entries above
 # have consumed every KNOWN operator markup (Say/Want/G/F/X/O/P and the
@@ -212,10 +230,17 @@ _COUNT_EXPONENT = re.compile(r"∃\^\{\s*([≥≤=])\s*(\d+)\s*\}")
 # A backslash control sequence: backslash then the LONGEST run of letters.
 _CONTROL_SEQ = re.compile(r"\\([a-zA-Z]+)")
 
-# The letter-run spacing macros, mapped to empty so the control-sequence pass
-# deletes them. Kept separate from _CONTROL_SEQUENCES (which holds real glyphs)
-# purely for readability.
-_SPACING_LETTER = {"quad": "", "qquad": ""}
+# The letter-run macros that say nothing about the formula, mapped to empty so the
+# control-sequence pass deletes them: spacing, and the size of a delimiter. Kept separate
+# from _CONTROL_SEQUENCES (which holds real glyphs) purely for readability.
+_SPACING_LETTER = dict.fromkeys(
+    ["quad", "qquad", "left", "right", "middle"]
+    + [size + side for size in ("big", "Big", "bigg", "Bigg") for side in ("", "l", "r", "m")],
+    "")
+
+# A run of grouping braces between two name characters. Removing the braces alone would
+# make one name of two (``{x}{y}`` a constant ``xy``), so a space takes their place.
+_BRACES_BETWEEN_NAMES = re.compile(r"(?<=[^\W_])[{}]+(?=[^\W_])")
 
 # Placeholders protecting escaped literal braces (``\{`` ``\}``) — used by the
 # cardinality term ``\lvert\{v : φ\}\rvert`` and the slashed existential
@@ -236,15 +261,39 @@ def _replace_control_seq(match: "re.Match") -> str:
     The full letter run is looked up so that, e.g., ``\\leftrightarrow`` resolves
     as a whole and is never mis-split into ``\\le`` + ``ftrightarrow``. A spacing
     macro (``\\quad`` / ``\\qquad``) maps to the empty string. An unknown control
-    sequence is left verbatim (minus the backslash) so the downstream parser can
-    surface a precise error rather than this translator swallowing it.
+    sequence is refused by name: without its backslash it would be a word like any
+    other, glued to what follows it.
     """
     name = match.group(1)
     if name in _CONTROL_SEQUENCES:
         return _CONTROL_SEQUENCES[name]
     if name in _SPACING_LETTER:
         return _SPACING_LETTER[name]
-    return name
+    raise _unknown_command(match.group())
+
+
+def _replace_control_symbol(match: "re.Match") -> str:
+    """A space for a spacing macro (``\\,``); any other control symbol is refused."""
+    if _SPACING_NONLETTER.fullmatch(match.group(1)):
+        return " "
+    raise _unknown_command(match.group())
+
+
+def _unknown_command(command: str) -> LatexParsingError:
+    return LatexParsingError(
+        f"SYNTAX_ERROR: the LaTeX command {command} is not one this reader knows, and it "
+        "does not guess what it does to the symbols around it. Write the formula without "
+        "it (a name in upright or slanted letters may stand in \\mathrm, \\mathit or \\text).")
+
+
+def _unwrap(match: "re.Match") -> str:
+    """The argument of a font command without the command and its braces, kept apart from a
+    name that touches it on either side (``\\mathit{a}\\mathit{b}`` is ``a b``, and
+    ``\\forall\\mathit{x}`` is ``\\forall x``)."""
+    before = match.string[:match.start()][-1:]
+    after = match.string[match.end():match.end() + 1]
+    return ((" " if before.isalnum() or before == "}" else "") + match.group(1)
+            + (" " if after.isalnum() or after == "{" else ""))
 
 
 def _refuse_quote(text: str) -> None:
@@ -282,12 +331,14 @@ def latex_to_unicode(text: str) -> str:
        slashed existentials) behind placeholders so step 9 does not erase them.
     4. Unescape ``\\_`` to a literal underscore (the ``c_``-constant escape that
        ``to_latex`` emits) so it is not later read as a subscript operator.
-    5. Unwrap ``\\mathrm{Sort}`` to ``Sort``.
+    5. Unwrap ``\\mathrm{Sort}`` to ``Sort``, and the other font commands that leave a
+       word what it is (``\\text``, ``\\mathit``, ``\\operatorname``, …).
     6. Collapse generic subscript braces ``X_{...}`` to ``X_...``, then tighten
        the hybrid satisfaction operator's ``@_i`` to ``@i`` (its underscore is a
        renderer artefact, unlike the agent operators' K_a/B_a/Say_a/Want_a).
-    7. Delete the non-letter spacing macros (``\\,`` ``\\;`` ``\\!`` and a
-       backslash-space) BEFORE mapping control sequences: the ``backslash``
+    7. Delete the non-letter spacing macros (``\\,`` ``\\:`` ``\\;`` ``\\!`` ``\\>`` and a
+       backslash-space) and refuse any other backslash without a letter, BEFORE mapping
+       control sequences: the ``backslash``
        control sequence (Lambek's *under* connective) maps to a literal
        backslash character, and if spacing deletion ran afterwards it would
        mistake that freshly-produced backslash — now followed by a plain
@@ -295,10 +346,12 @@ def latex_to_unicode(text: str) -> str:
        it, silently dropping the connective.
     8. Map every remaining backslash control sequence by its full letter run
        (longest-match), covering both the ``to_latex`` glyphs and common
-       hand-written synonyms; the letter-run spacing macros map to nothing.
+       hand-written synonyms; the letter-run spacing and size macros map to nothing, and
+       a command that is in neither table is refused by name.
     9. Collapse the counting quantifier's exponent (``\\exists^{\\geq 3}`` ->
        ``∃≥3``), then strip leftover grouping braces ``{`` ``}`` (LaTeX
-       grouping carries no information the parser needs) and restore the
+       grouping carries no information the parser needs; braces between two names become a
+       space, so that they stay two) and restore the
        placeholders from step 3 to real literal braces.
     10. Collapse redundant whitespace.
 
@@ -316,9 +369,10 @@ def latex_to_unicode(text: str) -> str:
         The same formula in the Unicode surface syntax.
 
     Raises:
-        LatexParsingError: ``text`` holds a single quote. The message says that
+        LatexParsingError: ``text`` holds a single quote (the message says that
             the LaTeX reader does not read a quoted constant and that the
-            formula is to be written in the Unicode syntax.
+            formula is to be written in the Unicode syntax), or a command this reader does
+            not know, which the message names.
     """
     _refuse_quote(text)
     s = text
@@ -329,7 +383,7 @@ def latex_to_unicode(text: str) -> str:
 
     # 2. Any \mathsf{...} surviving step 1 is a nominal (or an unrecognised
     #    hand-written \mathsf wrapping) — unwrap it to its bare name.
-    s = _MATHSF.sub(r"\1", s)
+    s = _MATHSF.sub(_unwrap, s)
 
     # 3. Protect escaped literal braces from the brace-strip in step 9.
     s = s.replace("\\{", _LBRACE_PLACEHOLDER).replace("\\}", _RBRACE_PLACEHOLDER)
@@ -339,8 +393,8 @@ def latex_to_unicode(text: str) -> str:
     #    name like c_zero survives intact.
     s = s.replace("\\_", "_")
 
-    # 5. Unwrap \mathrm{Sort}.
-    s = _MATHRM.sub(r"\1", s)
+    # 5. Unwrap \mathrm{Sort} and its like.
+    s = _FONT.sub(_unwrap, s)
 
     # 6. Generic subscript braces  X_{...} -> X_...  then @_i -> @i.
     s = _SUBSCRIPT_BRACES.sub(r"_\1", s)
@@ -349,13 +403,14 @@ def latex_to_unicode(text: str) -> str:
     # 7. Non-letter LaTeX spacing macros — deliberately BEFORE control
     #    sequences (see the docstring above: a literal backslash produced by
     #    step 8's "backslash" mapping must not be mistaken for a spacing macro).
-    s = _SPACING_NONLETTER.sub(" ", s)
+    s = _CONTROL_SYMBOL.sub(_replace_control_symbol, s)
 
     # 8. Backslash control sequences (longest letter run wins).
     s = _CONTROL_SEQ.sub(_replace_control_seq, s)
 
     # 9. Counting-quantifier exponent, then leftover-brace stripping / restore.
     s = _COUNT_EXPONENT.sub(lambda m: f"∃{m.group(1)}{m.group(2)}", s)
+    s = _BRACES_BETWEEN_NAMES.sub(" ", s)
     s = s.replace("{", "").replace("}", "")
     s = s.replace(_LBRACE_PLACEHOLDER, "{").replace(_RBRACE_PLACEHOLDER, "}")
 
@@ -405,7 +460,8 @@ def parse_latex(text: str, many_sorted: bool = False, fuzzy: bool = False,
         The parsed AST :class:`~unicode_logic_kit.fol.nodes.Node`.
 
     Raises:
-        LatexParsingError: ``text`` holds a single quote (a quoted constant such
+        LatexParsingError: ``text`` holds a LaTeX command this reader does not know, or
+            a single quote (a quoted constant such
             as ``'k2'``, or a prime ``x'``): this reader does not read quotes,
             see :func:`latex_to_unicode`. ``to_latex`` writes a constant by its
             name and never in quotes, so the LaTeX text of a formula that holds

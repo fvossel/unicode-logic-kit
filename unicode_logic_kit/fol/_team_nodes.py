@@ -95,6 +95,8 @@ class SlashedExists(Node):
     fragment).
     """
 
+    _BINDS = ("individual", "variable", "formula")
+
     variable: Variable
     slashed: Tuple[str, ...]
     formula: Node

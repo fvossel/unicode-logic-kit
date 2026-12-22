@@ -215,7 +215,10 @@ from ..fol.nodes import (
     Number, Or, Quantifier, SortedConstant, SortedQuantifier, Variable,
 )
 from ..fol._fol_nodes import tptp_fold_first_letter
-from ..fol._tptp_symbols import is_tptp_boolean_atom
+from ..fol._tptp_symbols import (
+    check_symbols, check_variable_names, is_tptp_boolean_atom, legalise_variables,
+)
+from ._writer_support import statement_name_token
 from .tptp_tff import unsorted_equality_refusal
 
 __all__ = ["to_tptp_ncl"]
@@ -368,8 +371,11 @@ def _sort_token(sort_name: str) -> str:
     """The NXF identifier for a kit sort NAME (``SortedQuantifier.sort`` /
     ``SortedConstant.sort``) -- the same first-letter fold every other NXF
     identifier in this module goes through (see :func:`_term_sort` /
-    :meth:`_NxfSymbols.note_predicate`), so a sort name follows the exact
-    same TPTP lower_word convention as everything else this exporter emits.
+    :meth:`_NxfSymbols.note_predicate`), and the same legality check that
+    ``Node.to_tptp`` runs on a predicate or a constant
+    (:func:`~unicode_logic_kit.fol._tptp_symbols.check_symbols`), so a sort name
+    follows the exact same TPTP lower_word convention as everything else this
+    exporter emits.
 
     Raises:
         NotImplementedError: ``sort_name`` starts with ``$``. Every such word is one of
@@ -379,7 +385,8 @@ def _sort_token(sort_name: str) -> str:
             with that word, or redeclare it as ``tff($i_type,type, $i: $tType )``. ``$i``
             matters most: it is the sort this writer gives every UNSORTED quantifier and
             constant, so a user sort of that name would be one with everything that has no
-            sort.
+            sort. Also when the name is written as a word that is not TPTP (``Größe``,
+            ``has-part``): this writer has no name map to record a rename in.
     """
     if sort_name.startswith("$"):
         raise NotImplementedError(
@@ -388,7 +395,10 @@ def _sort_token(sort_name: str) -> str:
             "writer gives every unsorted quantifier and constant, $o the booleans, $tType the "
             "type of types, $int/$rat/$real the numbers), so the sort would be merged with "
             "that word or redeclare it. Rename the sort.")
-    return tptp_fold_first_letter(sort_name)
+    token = tptp_fold_first_letter(sort_name)
+    check_symbols([("predicate", token, sort_name, "predicate")], where="to_tptp_ncl",
+                  subject="formula", sorts=(sort_name,))
+    return token
 
 
 class _NxfSymbols:
@@ -732,7 +742,8 @@ def to_tptp_ncl(formula: Node, *, frame: str = "K", domains: str = "constant",
             silent no-op.
         conjecture_name: the TPTP statement name used for the ``conjecture``
             role formula; the ``logic`` role statement is named
-            ``<conjecture_name>_logic``.
+            ``<conjecture_name>_logic``. Both are written as TPTP names: a lower word or
+            an integer as it is, anything else single-quoted.
 
     Returns:
         The complete NXF problem text, newline-terminated, ready to write to
@@ -741,10 +752,15 @@ def to_tptp_ncl(formula: Node, *, frame: str = "K", domains: str = "constant",
 
     Raises:
         ValueError: ``frame`` or ``domains`` is not one of the recognised
-            values, or a Quantifier/SortedQuantifier has an unrecognised
-            ``type``.
+            values, a Quantifier/SortedQuantifier has an unrecognised
+            ``type``, or no TPTP name spells ``conjecture_name`` (an empty name, a
+            control character).
+        TypeError: ``conjecture_name`` is not a string.
         NotImplementedError: ``formula`` (or a descendant) is outside the
-            supported fragment, or two distinct kit symbols would collide
+            supported fragment, a sort is no TPTP word, two variables are written
+            as one (``x`` and ``X``: decided over the whole formula, so an inner
+            binder never captures the occurrences of an outer variable), or two
+            distinct kit symbols would collide
             under NXF's identifier folding — see :func:`_render` /
             :class:`_NxfSymbols`, or an equality over a variable bound by an
             unsorted quantifier while a user sort occurs (a
@@ -763,6 +779,12 @@ def to_tptp_ncl(formula: Node, *, frame: str = "K", domains: str = "constant",
         raise ValueError(
             f"to_tptp_ncl: unknown domains {domains!r} (use one of {sorted(_DOMAIN_WORDS)})")
 
+    conjecture = statement_name_token(conjecture_name, where="to_tptp_ncl", argument="conjecture_name")
+    logic_name = statement_name_token(f"{conjecture_name}_logic", where="to_tptp_ncl",
+                                      argument="conjecture_name")
+    formula = legalise_variables(formula)
+    check_variable_names(formula, where="to_tptp_ncl", subject="formula")
+
     # _render walks the WHOLE tree, collecting every sort/constant/predicate
     # into `symbols` and raising before anything is emitted if any node (or
     # term) is outside the supported fragment.
@@ -778,7 +800,7 @@ def to_tptp_ncl(formula: Node, *, frame: str = "K", domains: str = "constant",
             [symbols.sort_sig[token] for token in symbols.sort_order], _DEFAULT_SORT)
 
     lines = [
-        f"tff({conjecture_name}_logic,logic,",
+        f"tff({logic_name},logic,",
         "    $modal ==",
         f"      [ $domains == {_DOMAIN_WORDS[domains]},",
         "        $designation == $rigid,",
@@ -806,6 +828,6 @@ def to_tptp_ncl(formula: Node, *, frame: str = "K", domains: str = "constant",
             domain = " * ".join(arg_sorts)
             lines.append(f"    {token}: ({domain}) > $o ).")
         lines.append("")
-    lines.append(f"tff({conjecture_name},conjecture,")
+    lines.append(f"tff({conjecture},conjecture,")
     lines.append(f"    {body} ).")
     return "\n".join(lines) + "\n"

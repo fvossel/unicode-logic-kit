@@ -71,7 +71,7 @@ and the routes named above still refuse them exactly as before.
 import re
 from typing import Callable, Dict, FrozenSet, Iterable, Optional, Tuple
 
-from ._identifiers import variable_pattern
+from ._identifiers import fresh_variables, variable_pattern
 from .nodes import (
     And, Atom, Box, Diamond, Implies, Node, Not, Or, Quantifier, Variable,
 )
@@ -206,12 +206,14 @@ MODAL_AXIOMS: Dict[str, Callable[..., Node]] = {
                                          Box(_p(p))),
     "Grz": lambda p="P", q="Q": Implies(
         Box(Implies(Box(Implies(_p(p), Box(_p(p)))), _p(p))), _p(p)),
+    # ¬□⊥, the letter-free form of D: at a world without a successor □ of anything is
+    # true, so it is valid on exactly the serial frames and is no theorem of K.
+    "P": lambda p="P", q="Q": Not(Box(And(_p(p), Not(_p(p))))),
     # Theorems of every normal modal logic — no frame condition, listed so a
     # caller can ask for the formula and check that the kit validates it.
     "K": lambda p="P", q="Q": Implies(Box(Implies(_p(p), _p(q))),
                                       Implies(Box(_p(p)), Box(_p(q)))),
     "N": lambda p="P", q="Q": Box(Or(_p(p), Not(_p(p)))),
-    "P": lambda p="P", q="Q": Not(Box(And(_p(p), Not(_p(p))))),
 }
 
 #: The alternative names the literature uses, mapped onto this module's.
@@ -567,8 +569,7 @@ def unguarded_frame_axiom(condition: str, relation: str = "R", *,
             f"unguarded_frame_axiom: prefix {prefix!r} is not a legal variable "
             f"name, so {prefix!r} + digits is not one either — the axiom would "
             f"print as text this kit's own parser rejects")
-    w, u, v, s = (Variable(f"{prefix}0"), Variable(f"{prefix}1"),
-                  Variable(f"{prefix}2"), Variable(f"{prefix}3"))
+    w, u, v, s = (Variable(name) for name in fresh_variables(4, letter=prefix))
     R = lambda a, b: Atom(relation, (a, b))
     fa = lambda var, body: Quantifier(_FORALL, var, body)
     ex = lambda var, body: Quantifier(_EXISTS, var, body)
@@ -610,15 +611,16 @@ def unguarded_frame_axiom(condition: str, relation: str = "R", *,
         raise ValueError(               # pragma: no cover - registry drift
             f"frames: {condition!r} is registered but has no axiom builder")
 
-    counter = [0]
+    # one path of k steps passes k - 1 worlds of its own
+    between = (Variable(name) for name in fresh_variables(
+        sum(spec), letter=prefix, avoid={x.name for x in (w, u, v, s)}))
 
     def path(a, b, k):
         if k == 0:
             return Atom("=", (a, b))
         previous, mids, conj = a, [], None
         for _ in range(k - 1):
-            z = Variable(f"{prefix}z{counter[0]}")
-            counter[0] += 1
+            z = next(between)
             mids.append(z)
             step = R(previous, z)
             conj = step if conj is None else And(conj, step)

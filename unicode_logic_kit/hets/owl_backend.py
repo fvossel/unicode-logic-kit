@@ -220,9 +220,10 @@ from ..dl.datatypes import (
 )
 from ..dl.tableau import (
     TBox, ABox, _abox_individual_names, _reject_abox_roles,
-    _reject_concept_roles_deep, _tbox_class_expressions, _validate_data_box,
+    _reject_concept_names_deep, _tbox_class_expressions, _validate_data_box,
     _validate_role_box,
 )
+from ..dl.owl_reasoner import _probe_individual
 from ..dl.translate import _check_name_punning, _collect_vocabulary
 from .client import HetsClient
 from .docker import discover_hets_url, hets_available
@@ -466,7 +467,7 @@ def _guard_document(tbox: TBox, abox: ABox, concepts=()) -> None:
     DATA property domain filler (a class expression this route renders; the
     HermiT route refuses the whole data box instead), in an ABox concept
     assertion (which is where every QUERY concept ends up) — uses one as a role,
-    at any depth. A NAME used as both an object property and a data property, or
+    or ``owl:Thing`` / ``owl:Nothing`` as an ordinary class, at any depth. A NAME used as both an object property and a data property, or
     as both a class and a datatype, is refused too
     (:func:`~unicode_logic_kit.dl.translate._check_name_punning`, the one the FOL
     image runs): this renderer would write the two kinds under separate tokens
@@ -485,13 +486,13 @@ def _guard_document(tbox: TBox, abox: ABox, concepts=()) -> None:
     _validate_data_box(tbox, where=where)
     _reject_abox_roles(abox, where=where)
     for concept in _tbox_class_expressions(tbox):
-        _reject_concept_roles_deep(concept, where=where)
+        _reject_concept_names_deep(concept, where=where)
     for _prop, filler in tbox.data_property_domains:
-        _reject_concept_roles_deep(filler, where=where)
+        _reject_concept_names_deep(filler, where=where)
     for _individual, concept in abox.concept_assertions:
-        _reject_concept_roles_deep(concept, where=where)
+        _reject_concept_names_deep(concept, where=where)
     for concept in concepts:
-        _reject_concept_roles_deep(concept, where=where)
+        _reject_concept_names_deep(concept, where=where)
     # Over the whole knowledge base, which includes every query concept (they
     # reach this renderer as ABox assertions).
     _check_name_punning(_collect_vocabulary(tbox, abox), where)
@@ -670,10 +671,11 @@ def external_concept_satisfiable(concept: Concept, tbox: Optional[TBox] = None, 
     this module's twin of :func:`unicode_logic_kit.dl.tableau.concept_satisfiable`
     / :func:`unicode_logic_kit.dl.owl_reasoner.external_concept_satisfiable`,
     over the full ALCHQ + I + O fragment. Reduced to :func:`_kb_consistent`
-    via a single fresh probe individual, exactly the way
-    ``dl.owl_reasoner``'s own function does.
+    via a single probe individual whose name the question does not use, by the
+    function ``dl.owl_reasoner`` names its own with
+    (:func:`~unicode_logic_kit.dl.owl_reasoner._probe_individual`).
     """
-    probe_abox = ABox().assert_concept("_probe", concept)
+    probe_abox = ABox().assert_concept(_probe_individual(concept, tbox), concept)
     return _kb_consistent(tbox, probe_abox, time_limit=time_limit, url=url)
 
 

@@ -107,7 +107,7 @@ entailment_bounds([absurd], p.parse("Rain"))
 # raises ValueError: entailment_bounds: probabilistically inconsistent — ...
 ```
 
-An atom is a world bit named by its key, the text it prints as with every constant written by its bare name, so two different ground atoms that have one key (the numeral `1` and a constant named `1`, both keyed `P(1)`, though their formula texts `P(1)` and `P('1')` tell them apart) would be one bit and the bounds another problem's. `entailment_bounds` refuses them with a `ValueError` that names the pair, and refuses in the same way an atom with a sorted constant (`P(alice:Human)`), since the probabilities have no statement of whether `alice` lies in `Human`:
+An atom is a world bit named by its key, the text it prints as with every constant written by its bare name, so two different ground atoms that have one key (the numeral `1` and a constant named `1`, both keyed `P(1)`, though their formula texts `P(1)` and `P('1')` tell them apart) would be one bit and the bounds another problem's. `entailment_bounds` refuses them with a `ValueError` that names the pair, and refuses in the same way an atom with a sorted constant (`P(alice:Human)`), since the probabilities have no statement of whether `alice` lies in `Human`. An identity (`alice = bob`) and an atom with a cardinality term (`|{x : P(x)}| ≥ 1`) are refused by name for the same reason: a world here is a truth value for each letter, so nothing would tie `alice ≠ bob` to `alice = bob`:
 
 ```python
 from fractions import Fraction
@@ -268,6 +268,28 @@ switching to sampling.
 As in `entailment_bounds`, `query` refuses with a `ValueError` two different ground atoms of the
 program and goal that have one key (the numeral `1` and a constant named `1`), and an atom with a
 sorted constant.
+
+Rules and quantified goals range over the finite universe of the program: every constant and every
+numeral that occurs in it or in the goal. Each of them is an individual of its own, so an identity
+is decided rather than looked up, and `x ≠ y` in a rule body keeps the instances with two different
+individuals. A term of another kind (`f(alice)`, a cardinality) and a goal with a free variable are
+refused with a `ValueError`:
+
+```python
+from fractions import Fraction
+from unicode_logic_kit import MSFLParser
+from unicode_logic_kit.prob import ProbFact, ProbProgram, query
+
+p = MSFLParser()
+program = ProbProgram(
+    facts=[ProbFact(p.parse("Edge(1, 2)"), Fraction(1, 2)),
+           ProbFact(p.parse("Edge(1, 3)"), Fraction(1, 3))],
+    rules=[p.parse("∀x ∀y ∀z ((Edge(z, x) ∧ Edge(z, y) ∧ x ≠ y) → Siblings(x, y))")],
+)
+print(query(program, p.parse("Siblings(2, 3)")))      # → 1/6
+print(query(program, p.parse("∃x Siblings(x, x)")))   # → 0
+query(program, p.parse("Edge(1, x)"))                 # raises ValueError: query: the goal has the free variable(s) ['x'] ...
+```
 
 ### A second, compiled route: `method="compile"`
 

@@ -116,10 +116,11 @@ Honest limitations
   translation's discipline in pinning every abnormality predicate with an
   explicit ground fact for every named individual; a translation that
   skips one gets a confident-looking "yes"/"no" out of this route with no
-  signal that the question was underspecified. The ONE case this route
-  does detect and refuse is the *empty* minimal-model set (see
+  signal that the question was underspecified. The cases this route
+  does detect and refuse are the *empty* minimal-model set (see
   :func:`solve_example`'s own docstring) — genuinely unsatisfiable
-  premises, or a search bound that is simply too small.
+  premises, or a search bound that is simply too small — and a "yes" for
+  which not every domain size up to ``max_size`` was searched.
 
 License
 -------
@@ -134,9 +135,9 @@ spec's CC BY 4.0.
 
 import json
 from pathlib import Path
-from typing import Callable, FrozenSet, Iterator, Optional, Set, Union
+from typing import Callable, FrozenSet, Iterator, List, Optional, Set, Union
 
-from ._base import DatasetExample, _register_dataset_info
+from ._base import DatasetExample, _register_dataset_info, not_first_order
 from ...semantics.modelfinder import MAX_CANDIDATES
 
 __all__ = ["load_logicbench", "solve_example", "LOGIC_TYPES", "NM_LOGIC_TYPE"]
@@ -314,6 +315,21 @@ def load_logicbench(path: Union[str, Path], *, split: str,
 # Deciding — with the translation injected by the caller
 # ---------------------------------------------------------------------------
 
+def _sizes_not_searched(formulas, max_size: int, max_candidates: int) -> List[int]:
+    """The domain sizes up to ``max_size`` that
+    :func:`~unicode_logic_kit.semantics.nonmonotonic.minimal_models` leaves out for ``formulas``
+    (premises and goal), because they have more than ``max_candidates`` interpretations."""
+    from ...fol._free_parameters import parameterize
+    from ...semantics.modelfinder import _candidate_count, _Signature
+
+    closed, _ = parameterize(list(formulas), after_variables=True)
+    signature = _Signature()
+    for formula in closed:
+        signature.scan(formula)
+    return [size for size in range(1, max_size + 1)
+            if _candidate_count(signature, size) > max_candidates]
+
+
 def solve_example(example: DatasetExample, *, translate: Callable[[str], object],
                   circumscribed: Optional[Set] = None,
                   max_size: int = 4, max_candidates: int = MAX_CANDIDATES,
@@ -342,8 +358,11 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
       list), which would silently misreport either genuinely unsatisfiable
       premises or a search bound that is simply too small as a confident
       "yes". Finding no minimal model raises instead, naming the reason,
-      rather than ever returning that vacuous "yes". This is the ONLY
-      case this route detects and refuses: a translation that leaves an
+      rather than ever returning that vacuous "yes". A domain size with more than
+      ``max_candidates`` interpretations is not searched, so a "yes" that
+      leaves a size out raises too (a "no" stands: the minimal model that
+      refutes the hypothesis was found). These are the ONLY
+      cases this route detects and refuses: a translation that leaves an
       abnormality predicate's value free for some individual (instead of
       pinning it, positive or negative, with an explicit ground fact) will
       typically produce several incomparable minimal models that DISAGREE
@@ -381,13 +400,17 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
     prediction can be traced back to the translation that caused it), and
     either ``verdict`` (the classical route's full
     :class:`~unicode_logic_kit.atp.protocol.Verdict` dict) or
-    ``minimal_model_count`` (the non-monotonic route's model count).
+    ``minimal_model_count`` (the non-monotonic route's model count) and
+    ``skipped_sizes`` (the domain sizes up to ``max_size`` that were not
+    searched, which only a "no" can have).
 
     Raises:
         ValueError: ``example`` is an MCQA row, its ``logic_type`` is
-            outside :data:`LOGIC_TYPES`, a translated string does not parse,
+            outside :data:`LOGIC_TYPES`, a translated string does not parse
+            or a translation is not first-order,
             or (non-monotonic route only) no minimal model of the
-            translated premises was found within ``max_size``.
+            translated premises was found within ``max_size``, or the answer
+            would be "yes" and a size up to ``max_size`` was not searched.
     """
     from ... import api
     from ...fol.nodes import Node
@@ -402,10 +425,18 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
             "translate one of example.meta['choices'] yourself and decide "
             "it directly instead.")
 
+    def _first_order(formula: "Node", sentence: str) -> "Node":
+        misread = not_first_order(formula)
+        if misread is not None:
+            raise ValueError(
+                f"logicbench: example {example.id}: the translation of {sentence!r} is no "
+                f"first-order formula: {misread}")
+        return formula
+
     def _formula(sentence: str) -> "Node":
         produced = translate(sentence)
         if isinstance(produced, Node):
-            return produced
+            return _first_order(produced, sentence)
         if not isinstance(produced, str):
             raise ValueError(
                 f"logicbench: example {example.id}: translate({sentence!r}) "
@@ -416,7 +447,7 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
             raise ValueError(
                 f"logicbench: example {example.id}: the translation "
                 f"{produced!r} of {sentence!r} does not parse")
-        return parsed.formula
+        return _first_order(parsed.formula, sentence)
 
     premises = [_formula(sentence) for sentence in example.nl_premises]
     hypothesis = _formula(example.nl_conclusion)
@@ -444,8 +475,19 @@ def solve_example(example: DatasetExample, *, translate: Callable[[str], object]
         entailed = minimal_entails(premises, hypothesis, circumscribed,
                                    max_size=max_size,
                                    max_candidates=max_candidates)
+        # A "no" is shown by one minimal model. A "yes" speaks of all of them up to max_size, so
+        # it needs every size to have been searched.
+        skipped = _sizes_not_searched([*premises, hypothesis], max_size, max_candidates)
+        if entailed and skipped:
+            raise ValueError(
+                f"logicbench: example {example.id}: the hypothesis holds in every minimal model "
+                f"that was found, but domain size(s) {skipped} were not searched: they have more "
+                f"than max_candidates={max_candidates} interpretations, so this is no answer up "
+                f"to max_size={max_size}. Raise max_candidates, lower max_size to "
+                f"{skipped[0] - 1}, or shorten the translation.")
         result.update(predicted=("yes" if entailed else "no"),
-                     route="nonmonotonic", minimal_model_count=len(found))
+                     route="nonmonotonic", minimal_model_count=len(found),
+                     skipped_sizes=skipped)
         return result
 
     if logic_type not in _CLASSICAL_LOGIC_TYPES:

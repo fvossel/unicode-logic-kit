@@ -66,11 +66,10 @@ and quantifier grounding — rather than :mod:`atp.tableau`'s own ``_subst_var``
 a DIFFERENT traversal of the same specification, which is exactly the
 independence a checker needs (the same principle behind ``atp.twee_check``
 reusing only the generic, direction-agnostic ``apply_subst`` while
-re-implementing the direction-SENSITIVE rewrite matching itself). The one thing the
-two share is the rule that names a binder renamed to avoid capture: the recorded
-instance is compared with the recomputed one formula for formula, not up to the
-spelling of bound variables, so the two have to spell a renamed binder alike. The rule
-itself is the capture-avoidance both need, and the substitution lemma
+re-implementing the direction-SENSITIVE rewrite matching itself). An instance is
+defined up to the names of bound variables, so the recorded one is compared with the
+recomputed one up to those names: how the search spells a binder it renamed to avoid
+capture is its own affair. The substitution lemma
 (``tests/test_substitution_lemma.py``) is checked against a Tarski evaluator that
 shares nothing with either.
 Complementarity (``_is_complement``) and falsum recognition (``_is_falsum``)
@@ -121,12 +120,34 @@ def _is_falsum(f: Node) -> bool:
 
 
 def _is_complement(a: Node, b: Node) -> bool:
-    """True iff ``a`` and ``b`` are ``φ`` / ``¬φ`` for some ``φ``, in either order."""
+    """True iff ``a`` and ``b`` are ``φ`` / ``¬φ`` for some ``φ``, in either order.
+
+    ``s ≠ t`` is ``¬(s = t)``, so it is the complement of ``s = t``, and ``¬(s ≠ t)`` is
+    that of ``¬(s = t)``."""
     if isinstance(a, Not) and a.formula == b:
         return True
     if isinstance(b, Not) and b.formula == a:
         return True
-    return False
+    (atom_a, sign_a), (atom_b, sign_b) = _signed(a), _signed(b)
+    return isinstance(atom_a, Atom) and atom_a == atom_b and sign_a != sign_b
+
+
+def _signed(f: Node) -> Tuple[Node, bool]:
+    """``(φ, sign)`` for ``φ`` / ``¬φ``, with the identity atom ``s ≠ t`` read as ``¬(s = t)``."""
+    sign = True
+    if isinstance(f, Not):
+        f, sign = f.formula, False
+    if isinstance(f, Atom) and f.predicate == "≠" and len(f.args) == 2:
+        f, sign = Atom("=", f.args), not sign
+    return f, sign
+
+
+def _same_instance(stated: Node, computed: Node) -> bool:
+    """True iff the two are one formula up to the names of bound variables."""
+    if stated == computed:
+        return True
+    from ..eval.canonical import _alpha_normalize
+    return _alpha_normalize(stated) == _alpha_normalize(computed)
 
 
 def _is_forall(f: Node) -> bool:
@@ -206,9 +227,7 @@ def _expected_instance(var: Variable, body: Node, neg: bool, term: Node) -> Node
 
     Uses :func:`unicode_logic_kit.fol.nodes.substitute` — capture-avoiding, and a
     DIFFERENT traversal from :mod:`atp.tableau`'s own ``_subst_var`` (see module
-    docstring, independence requirement 2), with which it shares only the name of a
-    renamed binder, so that an instance at a term whose free variable a binder of the
-    matrix would capture (``∀x1 P(x1)`` at ``x0 := x1``) is spelled the same way by both.
+    docstring, independence requirement 2).
     """
     inst = substitute(body, var, term)
     return Not(inst) if neg else inst
@@ -292,7 +311,7 @@ def _verify_alpha_gamma_delta(step: TableauStep, expected_kind: str, payload,
         if not step.terms or len(step.terms) != len(step.produced):
             return "'gamma' step must record exactly one term per produced formula"
         for p, t in zip(step.produced, step.terms):
-            if p != _expected_instance(var, body, neg, t):
+            if not _same_instance(p, _expected_instance(var, body, neg, t)):
                 return (f"'gamma' step's substitution does not check out: "
                         f"instantiating at {t.to_unicode_str()!r} does not "
                         f"produce {p.to_unicode_str()!r}")
@@ -304,7 +323,7 @@ def _verify_alpha_gamma_delta(step: TableauStep, expected_kind: str, payload,
         c = step.fresh_constant
         if not isinstance(c, Constant):
             return "'delta' step must record its witnessing constant"
-        if step.produced[0] != _expected_instance(var, body, neg, c):
+        if not _same_instance(step.produced[0], _expected_instance(var, body, neg, c)):
             return (f"'delta' step's substitution does not check out: witnessing "
                     f"with {c.to_unicode_str()!r} does not produce "
                     f"{step.produced[0].to_unicode_str()!r}")

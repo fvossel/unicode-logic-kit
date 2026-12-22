@@ -306,7 +306,9 @@ def test_the_preparation_runs_once_for_the_outermost_call_and_not_for_the_nodes_
     calls.clear()
     P(alpha).to_prover9()
     Not(P(alpha)).to_prover9()
-    assert calls == ["Not"]               # an atom is no entry; a formula with no binder is returned as it is
+    # An atom is an entry too: it can hold two constants or two variables of one spelling. A formula
+    # with no binder is returned as it is.
+    assert calls == ["Atom", "Not"]
 
 
 def test_the_method_is_still_a_function_of_the_node_on_the_class_and_keeps_its_documentation():

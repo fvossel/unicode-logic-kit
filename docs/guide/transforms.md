@@ -80,11 +80,15 @@ to_pnf(p.parse("∀x ∃y ∀z R(x, y, z) → ∃w S(w)")).to_unicode_str()
 
 ### CNF / DNF are idempotent
 
-Re-running the pass on its own output is a no-op (the result is already in the target shape).
+Re-running the pass on its own output is a no-op (the result is already in the target shape, and the bound variables are numbered in the order of the prefix whatever they were called before).
 
 ```python
 cnf = to_cnf(p.parse("P ∨ (Q ∧ R)"))
 to_cnf(cnf).to_unicode_str() == cnf.to_unicode_str()    # → True
+
+cnf = to_cnf(p.parse("∀x ∃y (P(x) ∨ (Q(y) ∧ R(x, y)))"))
+cnf.to_unicode_str()                                    # → '∀v0 ∃v1 ((P(v0) ∨ Q(v1)) ∧ (P(v0) ∨ R(v0, v1)))'
+to_cnf(cnf) == cnf                                      # → True
 ```
 
 ### Skolemization: constants vs. functions
@@ -135,7 +139,7 @@ to_tseitin_cnf(p.parse("∀x P(x)"))    # raises ValueError: only quantifier-fre
 
 ### Horn check
 
-`is_horn()` reports whether a formula's clausal form consists of Horn clauses — each clause has at most one positive literal. The formula is skolemised, its universal prefix dropped, and the matrix put into CNF before the clauses are checked.
+`is_horn()` reports whether a formula's clausal form consists of Horn clauses — each clause has at most one positive literal. The formula is skolemised, its universal prefix dropped, and the matrix put into CNF before the clauses are checked. A clause is a set of literals over the predicate letters, as for the resolution prover: a repeated literal counts once, `⊥` in a clause says nothing, and a clause with `⊤` is dropped.
 
 ```python
 from unicode_logic_kit import MSFLParser, is_horn
@@ -146,6 +150,7 @@ is_horn(p.parse("P → (Q ∧ R)"))              # → True   (splits into two H
 is_horn(p.parse("P → (Q ∨ R)"))              # → False  (clause has two positive literals)
 is_horn(p.parse("P(a)"))                     # → True   (a unit fact is a Horn clause)
 is_horn(p.parse("¬P ∨ ¬Q"))                  # → True   (a goal clause: zero positive literals)
+is_horn(p.parse("P → Q ∨ ⊥"))                # → True   (the clause {¬P, Q})
 
 is_horn(p.parse("(P → Q) ∧ (Q → R)"))           # → True
 is_horn(p.parse("¬Bird(x) ∨ Flies(x)"))        # → True
@@ -385,7 +390,7 @@ did2                             # → False   (already in beta-normal form)
 
 ### Lambda elimination and reduction trace
 
-`eliminate_lambdas()` beta-eta-normalises a term **and** verifies the result is lambda-free, so it can be fed to the exporters or the normal-form functions (which otherwise reject lambda nodes). A term that is stuck or only partially applied (no further redex but lambdas remain) raises `ValueError`. `reduce_trace()` returns the step-by-step reduction sequence, and `has_lambdas()` tests for residual lambda nodes.
+`eliminate_lambdas()` beta-eta-normalises a term **and** verifies the result is lambda-free, so it can be fed to the exporters or the normal-form functions (which otherwise reject lambda nodes). A term that is stuck or only partially applied (no further redex but lambdas remain) raises `ValueError`, and so does one that puts an individual where a formula belongs: `(λP. ¬P(x))(human)` applies the constant `human` as if it were the predicate `Human`. `reduce_trace()` returns the step-by-step reduction sequence, and `has_lambdas()` tests for residual lambda nodes.
 
 ```python
 from unicode_logic_kit import MSFLParser, eliminate_lambdas, reduce_trace, has_lambdas
@@ -507,9 +512,9 @@ comp_formula.to_prover9()
 
 ```
 
-`to_tptp()` of one formula writes the arithmetic spelling: `$less`, `$sum` and a bare numeral are TPTP's own arithmetic, which a prover reads as arithmetic. `to_prover9()` writes no arithmetic, because Prover9 has none: `<` and `+` are uninterpreted symbols there, and a numeral is a quoted constant (`"5"`, see below). The TPTP problem writers (see "Building a TPTP problem for a prover" in {doc}`classical-reasoning`) write a comparison, an arithmetic operator and a numeral as an ordinary renamed predicate, function and constant of the problem, and record the renaming; only the typed arithmetic writer (the TFA writer, `sort="int"` / `sort="real"`) keeps the dollar-words.
+`to_tptp()` of one formula writes the arithmetic spelling: `$less`, `$sum` and a bare numeral are TPTP's own arithmetic, which a prover reads as arithmetic. Each of these words has one number of arguments: the minus of one argument is `$uminus`, and a symbol at a number of arguments TPTP has no word for is refused. `to_prover9()` writes no arithmetic, because Prover9 has none: `<` and `+` are uninterpreted symbols there, and a numeral is a quoted constant (`"5"`, see below). The TPTP problem writers (see "Building a TPTP problem for a prover" in {doc}`classical-reasoning`) write a comparison, an arithmetic operator and a numeral as an ordinary renamed predicate, function and constant of the problem, and record the renaming; only the typed arithmetic writer (the TFA writer, `sort="int"` / `sort="real"`) keeps the dollar-words.
 
-`to_latex()` renders sorts as `\forall x{:}\mathrm{Human}\,` and the strong Łukasiewicz operators as `\otimes` / `\oplus`; symbol and predicate names are emitted verbatim. TPTP lowercases predicates and uppercases variables per its convention. Second-order formulas reject `to_z3` / `to_prover9` / `to_tptp` — round-trip those (and modal / fuzzy) through LaTeX or JSON instead.
+`to_latex()` renders sorts as `\forall x{:}\mathrm{Human}\,` and the strong Łukasiewicz operators as `\otimes` / `\oplus`; names are emitted as they are, with the characters LaTeX reads as commands escaped (`Has\_part`). TPTP lowercases predicates and uppercases variables per its convention. Second-order formulas reject `to_z3` / `to_prover9` / `to_tptp` — round-trip those (and modal / fuzzy) through LaTeX or JSON instead.
 
 ```python
 # Sorts, modal operators, and strong Łukasiewicz connectives in LaTeX:
@@ -681,7 +686,7 @@ end_of_list.
 
 - **TPTP** — `parse_tptp_formula(s)` reads one FOF/CNF formula; `parse_tptp(text)` reads a whole problem into a list of `TptpFormula(name, role, formula)` records; `load_tptp(path)` reads a `.p`/`.tptp` file. `%` and `/* */` comments are ignored. TPTP lowercases predicates, so a predicate is capitalised on import (`man` → `Man`); **single-quoted atoms** (`'http___example_org_Thing'`, the form OWL→FOL dumps use for IRIs) are read with the quotes stripped and `\'` / `\\` unescaped; `$true`/`$false` import as the nullary atoms `Atom('$true')` / `Atom('$false')`, which are TPTP's own propositions and no symbol of yours: the TPTP writers and `to_tptp()` write them back verbatim, `to_z3()` reads them as true and false (so z3 and a TPTP prover answer the same question), and `to_prover9()` writes `$T` / `$F`; `tff` formulas of the monomorphic dialect (TF0) and `include` directives (`parse_tptp` resolves them against `base_dir=`) are read too, and `parse_tff_problem` also reads the type declarations (see {doc}`interoperability`), while `thf`, TF1 polymorphism and TPTP's arithmetic sorts (`$int`, `$rat`, `$real`) are refused by name.
 - **Prover9** — `parse_prover9(s)` reads a single Prover9/LADR formula (a trailing `.` is accepted); `parse_prover9_problem(text)` / `load_prover9(path)` read a whole input file — `set`/`clear`/`assign` directives (recognised and skipped, except `set` / `clear` of `prolog_style_variables`, which decides how a bare name is read), `formulas(LIST). … end_of_list.` blocks, and bare top-level formulas — into a list of `Prover9Formula(role, formula)` records (the list name is the role; `""` for a bare formula; a genuinely new `op(...)` operator declaration is applied to formulas parsed after it, refused by name if it would redeclare a built-in or is otherwise malformed). `parse_prover9(s)` reads a name that no quantifier binds under `set(prolog_style_variables)`, which is what `to_prover9()` writes: a variable if and only if it begins with `A` to `Z` (an underscore does not make one, as in Prover9 itself), unless it is called with `prolog_style_variables=False`, Prover9's default, where a name that begins with `u` to `z` is a variable. `parse_prover9_problem` / `load_prover9` read the convention of the file: the last `set(prolog_style_variables)` or `clear(prolog_style_variables)` decides for every formula of it, and a file with neither reads Prover9's default. A quantifier binds the symbol it names whatever its case, up to the end of its operand (the scope ends before a connective); `Xa` and `XA` are two variables, and so are `x` and `X`. `<-` is the reverse implication (`p <- q` is `q -> p`) and, as in Prover9, cannot be chained (`a <- b <- c` is refused). `all` and `exists` are keywords only as words of their own (`all(a)` and `allowed(a)` are atoms), `formulas(alpha, beta)` inside a list is an atom, and an unreadable numeral is a `Prover9ParsingError` that names its position. Constants, predicates and functions keep their case. A double-quoted symbol is read back as what `to_prover9()` wrote it for, never as a variable: a constant (`P("Gaseous")`), a proposition (`"Rain"`), or, when the quoted text is exactly the text `to_prover9()` writes for a numeral, the `Number` (`P("1")`, `P("2.5")`). A quoted text of any other shape (a second spelling of one number such as `"1.0"` or `"01"`, a name with a space, a name that begins with a digit and is no numeral) is refused by name; so is a decimal of more than 15 significant digits, quoted or bare (see {doc}`parsing`).
-- **Z3 / SMT-LIB** — `from_z3(expr)` turns a `z3.ExprRef` back into the AST; `parse_smtlib(text)` / `load_smtlib(path)` parse SMT-LIB2 and convert every assertion. The conversion is **meaning-preserving, not structure-preserving**: Z3 maps variables/constants/numbers onto one uninterpreted sort, so a *free* symbol comes back as a `Constant` and a bound variable as a `Variable`, with one exception: `x!v`, the symbol `to_z3` writes for a free variable `x`, is read as the variable `x`. A bound or free `x!v` is read as `x` unless `x` is itself a variable of the text, so a text that binds `a!v` and `a` binds two variables; a symbol `x!c` is the constant named `x!c` (only `x!v!c` and `x!c!c` are escapes, read as the constants `x!v` and `x!c`). A symbol is read as a `Number` only when it is of an uninterpreted sort (the kind `to_z3` writes) and its name is exactly the text a numeral is written as (`5`, `-3`, `2.5`, `1e-07`); `inf`, `nan`, `+5`, `1_000` and names in other digits are constants, and so is a symbol of sort `Int` or `Real` named like a numeral (a declared `|1|` next to the numeral `1` is the constant `1`, not the number). `A == B` reads as `Iff` on Booleans and `=` on individuals.
+- **Z3 / SMT-LIB** — `from_z3(expr)` turns a `z3.ExprRef` back into the AST; `parse_smtlib(text)` / `load_smtlib(path)` parse SMT-LIB2 and convert every assertion. The conversion is **meaning-preserving, not structure-preserving**: Z3 maps variables/constants/numbers onto one uninterpreted sort, so a *free* symbol comes back as a `Constant` and a bound variable as a `Variable`, with one exception: `x!v`, the symbol `to_z3` writes for a free variable `x`, is read as the variable `x`. A bound or free `x!v` is read as `x` unless `x` is itself a variable of the text, so a text that binds `a!v` and `a` binds two variables; a symbol `x!c` is the constant named `x!c` (only `x!v!c` and `x!c!c` are escapes, read as the constants `x!v` and `x!c`). A symbol is read as a `Number` only when it is of an uninterpreted sort (the kind `to_z3` writes) and its name is exactly the text a numeral is written as (`5`, `-3`, `2.5`, `1e-07`); `inf`, `nan`, `+5`, `1_000` and names in other digits are constants, and so is a symbol of sort `Int` or `Real` named like a numeral (a declared `|1|` next to the numeral `1` is the constant `1`, not the number). `A == B` reads as `Iff` on Booleans and `=` on individuals, `distinct` as the pairwise `≠` (`¬(A ↔ B)` on Booleans). Only a symbol the text declares becomes a symbol of the kit: `ite`, `abs`, n-ary `+` and `*` and a quantifier over `Bool` are translated by their meaning, and every other operator or sort that Z3 interprets (`div`, `mod`, bit-vectors, arrays, strings, datatypes, `define-fun-rec`, ...) is refused with a `TypeError` that names it, as is a text that mixes integer symbols with reals. In a text over several sorts a quantifier over a declared sort is read as a sorted one (`∀x:A`), its constants as `c:A`, and a symbol declared over two sorts as two names (`q`, `q_2`); a function whose value lies in a quantified sort of such a text is refused. A bound variable is renamed when its scope refers to an outer variable of the same name. An `Int` text is to be decided with `sort='int'` of the arithmetic functions: their default is the reals.
 
 The TPTP and Prover9 readers map the comparison and arithmetic operators back to their glyph atoms/functions, and TPTP's `=` / `!=` / dollar-words too:
 
@@ -756,14 +761,15 @@ names.reverse()[s.formula.predicate]           # → 'Http___ex_org_Thing'  (rec
 
 Pass the returned `NameMapping` back in (`sanitize_names(node, names)`) — or use
 `sanitize_all` — to keep the same IRI mapped to the same token across every formula of a
-problem. Predicates become `[A-Z]…`, functions multi-letter lowercase, constants keep a
+problem. Predicates (and sorts) become `[A-Z]…`, functions `[a-z]…`, constants keep a
 legal bare name or take the `c_…` form, and variables keep `[a-z][0-9]*` or map to
-`v0`/`v1`/….
+`v0`/`v1`/…. A legal name keeps its token whatever other names the problem has, and the truth
+constants `⊤` / `⊥` are not names and stay.
 
 Each symbol class is rewritten to its own legal shape. A single-letter constant takes the
 explicit `c_…` form, a bare word that is no variable (the printer's own spelling of that
-constant, `'a'`, keeps the name but is a quoted constant, not a bare word), and a function
-that is too short to be a `NAME` is padded:
+constant, `'a'`, keeps the name but is a quoted constant, not a bare word), while a function is
+told from a variable by its arguments, so `f1(x)` stays:
 
 ```python
 from unicode_logic_kit import Atom, Constant, Function, Variable
@@ -771,7 +777,7 @@ from unicode_logic_kit import Atom, Constant, Function, Variable
 g = Atom("Likes", [Constant("a"), Function("f1", [Variable("x")])])
 s, _ = sanitize_names(g)
 s.to_unicode_str()
-# → 'Likes(c_a, f1fn(x))'   (constant a → c_a; one-letter function f1 → f1fn)
+# → 'Likes(c_a, f1(x))'     (constant a → c_a; the function f1 is legal as it is)
 MSFLParser().parse(s.to_unicode_str()) == s     # → True
 ```
 

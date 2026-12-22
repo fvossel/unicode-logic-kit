@@ -10,12 +10,16 @@ structure interprets, and evaluation raises
 deciding anything.
 
 Dropping it is also where the encoding's soundness gets checked a second time,
-from the other side. Two shapes are refused rather than translated:
+from the other side. These shapes are refused rather than translated:
 
 * **A membership atom whose first argument is not the head's variable.** That
   is the learner naming a SECOND example — the clause is then a statement
   about a pair of examples, and there is no formula about one structure that
   means the same thing.
+* **A membership atom whose second argument is not a variable of its own.**
+  ``atom_in(A, B)`` says nothing about the structure only because every example has some
+  individual ``B``. ``atom_in(A, m1_c1)`` holds of the example ``m1`` alone, and
+  ``atom_in(A, A)`` of none, so dropping either would lose a condition.
 * **The head variable surviving the drop.** Same problem, found by its
   symptom rather than its shape.
 * **A body goal the membership atoms never reached.** In
@@ -27,12 +31,19 @@ from the other side. Two shapes are refused rather than translated:
   covers a negative example would come back scoring perfectly. Linkage is
   therefore required, and it propagates only through POSITIVE goals, because
   ``\\+`` binds nothing in SLDNF.
+* **A negated goal in front of the goal that binds its variable.** Prolog calls the goals
+  from left to right. In ``t(A) :- atom_in(A, B), \\+ n(B).`` the negation is asked about
+  one ``B`` at a time, but in ``t(A) :- \\+ n(B), atom_in(A, B).`` it is asked while ``B``
+  has no value, and then it succeeds only if NO example has a nitrogen: a claim about the
+  whole fact base again. A variable under ``\\+`` therefore needs a positive goal to the
+  left that binds it, a membership atom included (in every branch, when that goal is a
+  disjunction).
 
-The first two are the second trap from the package docstring, caught after the
-fact; the third is the third trap in disguise (an unlinked goal is effectively
-0-ary — it holds globally). A task built by
-:class:`~unicode_logic_kit.ilp.IlpTask` cannot produce the first two, and a
-learner searching a task built by it will not usually produce the third; these
+The shapes about the example are the second trap from the package docstring, caught after
+the fact; the last two are the third trap in disguise (a goal that ranges over the
+whole fact base is effectively 0-ary — it holds globally). A task built by
+:class:`~unicode_logic_kit.ilp.IlpTask` gives a learner no second example and no constant
+to write; these
 checks exist for clauses that came from somewhere else, and for the learner
 that surprises you.
 
@@ -41,8 +52,8 @@ including the ones the membership atom introduced. That is the right reading —
 ``atom_in(A, B)`` restricted ``B`` to the individuals of example ``A``, and
 once the example is the structure being checked, "some individual of the
 example" is exactly ``∃b`` over its domain. Top-level ``∃`` is also the right
-scope for a variable under ``\\+``: linkage guarantees such a variable also
-occurs in a positive goal, which is what binds it before the negation is
+scope for a variable under ``\\+``: the last check guarantees that a positive goal binds
+it before the negation is
 tested, so ``∃c (P(c) ∧ ¬Q(c))`` — and not the much weaker ``∃c ¬Q(c)`` — is
 what comes back.
 
@@ -59,7 +70,7 @@ name-exact for exactly the symbols the task offered.
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from ..fol.nodes import (
-    And, Atom, Implies, Node, Quantifier, Variable, free_variables,
+    And, Atom, Implies, Node, Not, Or, Quantifier, Variable, free_variables,
 )
 from ..fol.prolog_input import parse_prolog_clause
 from .task import IlpEncodingError
@@ -175,7 +186,9 @@ def clause_to_formula(clause: str, *, membership: str = "atom_in",
             task never offered.
         negation_as_failure: passed through to
             :func:`~unicode_logic_kit.fol.parse_prolog_clause`; ``"classical"``
-            asserts the closed world assumption for the learner's program.
+            asserts the closed world assumption for the learner's program. It says
+            nothing about the order of the goals: a ``\\+`` in front of the goal that binds
+            its variable is refused under it as well.
 
     Returns:
         The body, without membership atoms, existentially closed.
@@ -183,10 +196,12 @@ def clause_to_formula(clause: str, *, membership: str = "atom_in",
     Raises:
         ~unicode_logic_kit.ilp.IlpEncodingError: the clause is a fact (no
             body), its head is not
-            ``target(Variable)``, a membership atom names a different example
+            ``target(Variable)``, a membership atom names a different example,
+            has something else than a variable as its individual,
             or is buried inside a disjunction or negation, nothing but
             membership atoms was there to begin with, the example variable
-            survives the drop, or a goal is not linked to the example.
+            survives the drop, a goal is not linked to the example, or a negated goal
+            stands before the goal that binds its variable.
         ~unicode_logic_kit.fol.prolog_input.PrologParsingError: the text is
             outside the accepted Prolog fragment.
 
@@ -254,6 +269,7 @@ def clause_to_formula(clause: str, *, membership: str = "atom_in",
             "single structure. This is the encoding trap the ilp package "
             "exists to prevent: see unicode_logic_kit.ilp's docstring.")
     _check_linked(kept, seeds, membership)
+    _check_negations_come_later(body, {example})
     return _close_existentially(_rename(remaining, _rename_map(predicates)))
 
 
@@ -313,6 +329,33 @@ def _check_linked(kept: List[Node], seeds: set, membership: str) -> None:
                 "readback's docstring.")
 
 
+def _check_negations_come_later(goal: Node, bound: set) -> set:
+    """Refuse a negated goal that is called while a variable of it has no value.
+
+    ``bound`` holds the variables that have one when ``goal`` is called; returned are
+    those that have one after it. Prolog calls the goals of a conjunction from left to
+    right, a positive goal gives its variables a value, ``\\+`` gives none, and after a
+    disjunction only a variable has one that both branches gave one.
+    """
+    for conjunct in _conjuncts(goal):
+        if isinstance(conjunct, Or):
+            bound = (_check_negations_come_later(conjunct.left, bound)
+                     & _check_negations_come_later(conjunct.right, bound))
+        elif isinstance(conjunct, Not):
+            open_ones = conjunct.variables() - bound
+            if open_ones:
+                names = ", ".join(sorted(v.name for v in open_ones))
+                raise IlpEncodingError(
+                    f"clause_to_formula: the negated goal {conjunct.to_unicode_str()!r} is "
+                    f"called before {names} has a value. Prolog calls the goals from left to "
+                    "right, and then asks whether NO individual of any example will do, "
+                    "which is no statement about one structure. Put the goal that binds "
+                    "the variable (a membership atom will do) in front of the negation.")
+        else:
+            bound = bound | conjunct.variables()
+    return bound
+
+
 def _is_membership(node: Node, wanted: str) -> bool:
     return (isinstance(node, Atom) and node.predicate == wanted
             and len(node.args) == 2)
@@ -327,6 +370,15 @@ def _check_membership(atom: Atom, example: Variable, membership: str) -> None:
             "names a SECOND example and joins through it, so no formula about "
             "one structure means the same thing — see unicode_logic_kit.ilp's "
             "docstring for how this arises.")
+    individual = atom.args[1]
+    if not isinstance(individual, Variable) or individual == example:
+        what = ("is the example itself, which is no individual of any example"
+                if individual == example else
+                "is not a variable, so the atom holds only for the examples that have it")
+        raise IlpEncodingError(
+            f"clause_to_formula: the individual {individual.to_unicode_str()!r} of "
+            f"{atom.to_unicode_str()!r} {what}. Such an atom restricts which examples the "
+            "clause covers, and no formula about one structure says that.")
 
 
 def hypothesis_to_formulas(text: str, *, membership: str = "atom_in",

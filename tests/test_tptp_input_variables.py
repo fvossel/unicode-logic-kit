@@ -51,8 +51,7 @@ def _p(*names):
     # TPTP, but under ![XA] the kit reads it as XA's variable.
     ("![XA]: p(Xa, XA)", ("Xa", "XA")),
     ("![Xa]: p(XA)", ("Xa", "XA")),
-    # Two free variables (a bare formula or a cnf clause): two implicit
-    # universals in TPTP, one variable here.
+    # Two free variables of a bare formula: two variables in TPTP, one here.
     ("p(Xa, XA)", ("Xa", "XA")),
     ("(p(Xa) | q(XA))", ("Xa", "XA")),
     # A typed binder list, as TFF writes it.

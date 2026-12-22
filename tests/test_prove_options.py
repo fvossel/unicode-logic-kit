@@ -209,12 +209,12 @@ EXPECTED = {
     "vampire": {"vampire_path", "use_wsl", "tff", "sort", "premise_names", "axiom_names"},
     "eprover": {"tff", "sort", "premise_names"},
     "zipperposition": {"tff", "sort", "premise_names"},
-    "cvc5": {"logic", "random_seed", "proof"},
+    "cvc5": {"smt_logic", "random_seed", "proof"},
     "clingo": {"max_size", "all_different", "verify"},
     "minizinc": {"minizinc_path", "max_size", "solver", "all_different"},
     "hets": {"reasoner", "translation", "url"},
     "twee": {"use_wsl", "twee_cmd"},
-    "nanocop": {"logic", "domain"},
+    "nanocop": {"frame", "domain"},
     "leo3": {"frame", "domains"},
     "ltl-tableau": {"mode", "max_atoms"},
     "intuitionistic": {"max_worlds", "domain_elements", "max_steps"},         # int_countermodel
@@ -265,7 +265,9 @@ def test_a_declared_name_is_never_missing_for_an_option_the_decide_body_pops(nam
     source = inspect.getsource(type(backend).decide)
     read = set(re.findall(r"options\.(?:pop|get)\(\s*[\"'](\w+)[\"']", source))
     read |= set(re.findall(r"[\"'](\w+)[\"']\s+in\s+options", source))
-    read -= {"logic"} if name == "isabelle" else set()
+    # ``logic`` is an argument of api.prove and portfolio_prove themselves, so no option of theirs: a backend
+    # may read it from a direct call, or is handed it by the dispatcher (isabelle)
+    read -= {"logic"}
     assert read <= declared_options(backend, "fol"), (name, read - declared_options(backend, "fol"))
 
 

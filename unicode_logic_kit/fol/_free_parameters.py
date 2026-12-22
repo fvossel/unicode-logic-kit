@@ -18,8 +18,9 @@ closure of the conclusion.
 
 from typing import Dict, Iterable, List, Sequence, Tuple
 
+from ._fol_nodes import constant_symbol_name
 from ._identifiers import symbol_names
-from .nodes import Node, Constant, SortedConstant, Variable, free_variables, substitute
+from .nodes import Node, Constant, Variable, free_variables, substitute
 
 __all__ = ["free_parameter_names", "parameterize"]
 
@@ -69,7 +70,7 @@ def parameterize(formulas: Sequence[Node], *, avoid: Iterable[str] = (),
 
     Raises:
         NotImplementedError: ``after_variables`` is true and a free variable has the
-            name of a constant (plain or sorted) of ``formulas``.
+            name of a constant (plain or sorted, or a function of no arguments) of ``formulas``.
     """
     formulas = list(formulas)
     free_per_formula = [_free_names(formula) for formula in formulas]
@@ -78,8 +79,7 @@ def parameterize(formulas: Sequence[Node], *, avoid: Iterable[str] = (),
         return formulas, {}
     parameters: Dict[str, Constant] = {}
     if after_variables:
-        constants = {node.name for formula in formulas for node in formula.walk()
-                     if isinstance(node, (Constant, SortedConstant))}
+        constants = {constant_symbol_name(node) for formula in formulas for node in formula.walk()}
         for name in names:
             if name in constants:
                 raise NotImplementedError(

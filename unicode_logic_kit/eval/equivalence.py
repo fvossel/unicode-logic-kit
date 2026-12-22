@@ -22,16 +22,30 @@ can decide, from cheap structural checks to a solver call:
                            counterexample on refutation) and fall back to the
                            sound-but-bounded-incomplete ``qml_equivalent``
                            (``True`` / ``None``) for fragments the tableau
-                           rejects;
+                           rejects. A pair of another logic (hybrid,
+                           counterfactual, Lambek, linear) goes to the chain
+                           :func:`unicode_logic_kit.api.prove` has for it, so
+                           the logic is chosen in one place in the kit;
   * ``auto``             — the ladder above, cheapest first, stopping at the
                            first level that answers ``True``.
+
+``timeout`` is one budget for the whole call: every search it starts gets what is
+left of it.
+
+The structural levels read the fuzzy connectives with the Łukasiewicz operations
+their nodes are named after (see ``tnorm=`` of
+:func:`~unicode_logic_kit.eval.canonical.canonicalize`).
 
 An OPT-IN ``converses`` argument additionally lets a caller declare
 argument-permutation bridging axioms — e.g. ``LovedBy(x, y) ↔ Loves(y, x)`` —
 that the SOLVER level asserts as extra premises (see
 :mod:`unicode_logic_kit.eval.converses`). Only ``method="solver"``/``"auto"``
 ever honour it (a structural level would silently ignore a declared axiom it
-cannot consume, which is refused rather than allowed); the result is tagged
+cannot consume, which is refused rather than allowed). The declared predicates
+are known to be different relations, so the ``predicate_align`` rung of
+``"auto"`` never takes one of them for another symbol: with the declaration
+above, ``Loves(alice, bob)`` and ``LovedBy(alice, bob)`` are not matched by name.
+The result is tagged
 with its own ``method_used`` value, ``"solver_modulo_converses"``, never
 merged into plain ``"solver"`` so a consumer can always tell whether a
 verdict relied on caller-declared bridges. This kit's whole classical Z3
@@ -55,8 +69,9 @@ the exact rubric.
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import FrozenSet, Optional, Tuple
 
+from unicode_logic_kit._deadline import instant, remaining_ms
 from unicode_logic_kit.fol._msfl_nodes import sort_axioms
 from unicode_logic_kit.fol.nodes import (
     Node, Iff, Quantifier, SortedQuantifier,
@@ -113,7 +128,10 @@ class EquivalenceResult:
         model that satisfies ``¬(φ ↔ ψ)``), and
         ``{"kind": "kripke", "repr": …}`` for modal ones (the ``repr()`` of
         the Kripke countermodel :func:`~unicode_logic_kit.atp.modal_tableau.modal_countermodel`
-        found). Both are plain JSON-compatible dicts of strings, so the
+        found; ``None`` when the budget ended between the refutation and its
+        model). A logic that :func:`unicode_logic_kit.api.prove` decides gives the
+        countermodel of its verdict, or ``None`` when its backend has none.
+        All are plain JSON-compatible dicts of strings, so the
         whole ``EquivalenceResult`` — countermodel included — survives a
         ``pickle`` round-trip and a process boundary undisturbed (it is a
         frozen dataclass over ``Optional[bool]``/``str``/``dict`` fields
@@ -209,7 +227,36 @@ def _has_object_quantifier(node: Node) -> bool:
     return any(isinstance(n, (Quantifier, SortedQuantifier)) for n in node.walk())
 
 
-def _solver_tristate(f1: Node, f2: Node, timeout: int, frame: str, systems,
+def _budget(deadline: Optional[float]) -> int:
+    """The milliseconds left until ``deadline``, as the solvers take them (at least 1)."""
+    left = remaining_ms(deadline)
+    assert left is not None
+    return max(1, int(left))
+
+
+def _prove_tristate(f1: Node, f2: Node, logic: str, deadline: Optional[float],
+                    frame: str, systems):
+    """:func:`_solver_tristate` for a logic with a chain of its own in :func:`api.prove`.
+
+    Two formulas are equivalent when each follows from the other. Where the language has ``↔``
+    that is one question; the Lambek and the linear calculus have none, and get two.
+    """
+    from unicode_logic_kit import api
+
+    questions = ([(f2, [f1]), (f1, [f2])] if logic in ("lambek", "ill")
+                 else [(Iff(f1, f2), [])])
+    options = {"frame": frame, "systems": systems} if logic == "hybrid" else {}
+    for conclusion, premises in questions:
+        verdict = api.prove(conclusion, premises, logic=logic, timeout=_budget(deadline),
+                            **options)
+        if verdict.status == "refuted":
+            return False, verdict.countermodel, None
+        if verdict.status != "proved":
+            return None, None, verdict.detail
+    return True, None, None
+
+
+def _solver_tristate(f1: Node, f2: Node, deadline: Optional[float], frame: str, systems,
                      converse_axioms: tuple = ()):
     """Return ``(verdict, counterexample, reason)`` for genuine logical equivalence.
 
@@ -240,20 +287,25 @@ def _solver_tristate(f1: Node, f2: Node, timeout: int, frame: str, systems,
     (tri-state; a Kripke counter-model witnesses refutation); quantified or
     tableau-rejected modal formulas fall back to ``qml_equivalent`` — sound but
     bounded-incomplete, so its ``False`` is reported as ``None`` (not proven),
-    never as a refutation. ``converse_axioms`` has no modal route at all —
-    see the ``NotImplementedError`` below, raised before either modal branch
-    runs.
+    never as a refutation. Every other logic the kit tells from the syntax goes to
+    :func:`_prove_tristate`. ``converse_axioms`` has no route but the classical one —
+    see the ``NotImplementedError`` below, raised before any other branch runs.
+
+    ``deadline`` (an instant) is shared by every search started here.
     """
-    from unicode_logic_kit.atp.modal_tableau import has_modal
+    from unicode_logic_kit.api import _detect_logic
 
-    iff = Iff(f1, f2)
+    logic = _detect_logic(f1, [f2])
+    if logic != "fol" and converse_axioms:
+        raise NotImplementedError(
+            f"equivalent: converses is not supported for {logic} formulas "
+            "-- declared converse bridging axioms are only honoured by "
+            "the classical/MSFOL Z3 route")
+    if logic not in ("fol", "modal"):
+        return _prove_tristate(f1, f2, logic, deadline, frame, systems)
 
-    if has_modal(iff):
-        if converse_axioms:
-            raise NotImplementedError(
-                "equivalent: converses is not supported for modal formulas "
-                "-- declared converse bridging axioms are only honoured by "
-                "the classical/MSFOL Z3 route")
+    if logic == "modal":
+        iff = Iff(f1, f2)
         from unicode_logic_kit.fol.qml import qml_equivalent
 
         if not _has_object_quantifier(iff):
@@ -261,19 +313,21 @@ def _solver_tristate(f1: Node, f2: Node, timeout: int, frame: str, systems,
                 modal_decide, modal_countermodel,
             )
             try:
-                status = modal_decide(iff, frame=frame, systems=systems)
+                status = modal_decide(iff, frame=frame, systems=systems,
+                                      timeout=_budget(deadline))
             except NotImplementedError:
                 status = None                     # fragment the tableau rejects
             if status == "valid":
                 return True, None, None
             if status == "invalid":
-                cm = modal_countermodel(iff, frame=frame, systems=systems)
+                cm = modal_countermodel(iff, frame=frame, systems=systems,
+                                        timeout=_budget(deadline))
                 witness = {"kind": "kripke", "repr": repr(cm)} if cm is not None else None
                 return False, witness, None
             # "unknown" or rejected: fall through to the QML embedding.
         try:
             proved = qml_equivalent(f1, f2, frame=frame, systems=systems,
-                                    timeout=timeout)
+                                    timeout=_budget(deadline))
         except NotImplementedError as exc:
             return None, None, str(exc)
         return (True, None, None) if proved else (None, None, None)
@@ -292,7 +346,7 @@ def _solver_tristate(f1: Node, f2: Node, timeout: int, frame: str, systems,
     except NotImplementedError as exc:
         return None, None, str(exc)               # no Z3 image for this input: the refusal says why
     solver = Solver()
-    solver.set("timeout", timeout)
+    solver.set("timeout", _budget(deadline))
     solver.set("random_seed", 42)
     for axiom in sort_facts:
         solver.add(axiom)
@@ -310,7 +364,8 @@ def _solver_tristate(f1: Node, f2: Node, timeout: int, frame: str, systems,
 
 
 def _partial_credit(prediction: Node, reference: Node, verdict: Optional[bool],
-                    max_norm_distance: float):
+                    max_norm_distance: float,
+                    declared: FrozenSet[Tuple[str, int]] = frozenset()):
     """Return ``(partial_credit, partial_credit_components)`` for the rubric.
 
     ``verdict`` is the headline equivalence verdict for the call site — which,
@@ -320,22 +375,25 @@ def _partial_credit(prediction: Node, reference: Node, verdict: Optional[bool],
     ``.logically_equivalent``. See the ``EquivalenceResult`` docstring for the
     full rubric this implements; this function is deliberately dumb (no
     control flow beyond the ``verdict is True`` short-circuit) so the rubric
-    stays easy to audit against that docstring.
+    stays easy to audit against that docstring. ``declared`` are the predicates
+    of declared converses, which no alignment touches.
     """
     if verdict is True:
         return 1.0, None
 
     from .validate import is_wellformed
-    from .predicate_match import align_symbols, aligned_exact_match, _symbol_inventory
+    from .predicate_match import (
+        _predicate_vocabulary, _symbol_inventory, align_symbols, aligned_exact_match)
 
     s1 = is_wellformed(prediction) and is_wellformed(reference)
 
-    aligned = align_symbols(prediction, reference, max_norm_distance)
-    ap, af, ac = _symbol_inventory(aligned)
-    rp, rf, rc = _symbol_inventory(reference)
-    s2 = ap == rp and af == rf and ac == rc
+    aligned = align_symbols(prediction, reference, max_norm_distance, fixed=declared)
+    _ap, af, ac = _symbol_inventory(aligned)
+    _rp, rf, rc = _symbol_inventory(reference)
+    s2 = (_predicate_vocabulary(aligned) == _predicate_vocabulary(reference)
+          and af == rf and ac == rc)
 
-    s3 = aligned_exact_match(prediction, reference, max_norm_distance)
+    s3 = aligned_exact_match(prediction, reference, max_norm_distance, fixed=declared)
 
     s4 = verdict is True                       # never True here; see docstring
 
@@ -352,17 +410,19 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
 
     Args:
         prediction / reference: parsed formulas (any family the requested
-            level supports; the solver level covers classical FOL/MSFOL and
-            the modal family).
+            level supports; the solver level covers classical FOL/MSFOL,
+            the modal family, and the logics :func:`unicode_logic_kit.api.prove`
+            tells from the syntax: hybrid, counterfactual, Lambek, linear).
         method: one of ``"exact"``, ``"canonical"``, ``"predicate_align"``,
             ``"solver"``, ``"auto"``. ``auto`` runs the ladder cheapest-first
             and stops at the first ``True``; the solver only runs when the
             structural levels all fail.
-        timeout: solver budget in milliseconds.
+        timeout: the budget of the call in milliseconds, shared by every search
+            it starts; ``equivalent`` is ``None`` when it runs out.
         max_norm_distance: threshold for the ``predicate_align`` level (see
             :func:`~unicode_logic_kit.eval.predicate_match.align_symbols`).
         frame / systems: modal frame class and per-family systems, forwarded
-            to the modal deciders; ignored for classical formulas.
+            to the modal and hybrid deciders; ignored for every other logic.
         converses: an OPT-IN, default-``None`` sequence of
             :data:`~unicode_logic_kit.eval.converses.ConverseDeclaration`
             (``(a_key, b_key, permutation)`` triples — see that module) —
@@ -376,9 +436,11 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
             non-empty ``converses``, the axioms are asserted as extra
             premises and the result's ``method_used`` is
             ``"solver_modulo_converses"`` instead of ``"solver"`` — its own
-            category, never merged into plain solver verdicts. A modal
-            formula pair with non-empty ``converses`` raises
-            :class:`NotImplementedError` (no modal bridging route exists).
+            category, never merged into plain solver verdicts. Under ``"auto"``
+            the predicates of the declaration are not aligned with any other
+            name. A formula pair of a modal or another non-classical logic with
+            non-empty ``converses`` raises :class:`NotImplementedError` (no
+            bridging route exists there).
 
     Returns:
         An :class:`EquivalenceResult`. Note the asymmetry of the levels: the
@@ -393,7 +455,9 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
     from .canonical import exact_match
     from .predicate_match import aligned_exact_match
 
+    deadline = instant(timeout)
     axioms: tuple = ()
+    declared: FrozenSet[Tuple[str, int]] = frozenset()
     if converses:
         if method in ("exact", "canonical", "predicate_align"):
             raise ValueError(
@@ -402,7 +466,9 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
                 "converse axiom is honoured only by the solver level; a "
                 "structural method would silently ignore it")
         from .converses import converse_axioms as _converse_axioms
+        from .converses import declared_predicates
         axioms = _converse_axioms(converses)
+        declared = declared_predicates(converses)
 
     if method == "exact":
         eq = prediction == reference
@@ -422,9 +488,10 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
             aligned_equal=eq)
 
     if method == "solver":
-        verdict, cex, reason = _solver_tristate(prediction, reference, timeout, frame,
+        verdict, cex, reason = _solver_tristate(prediction, reference, deadline, frame,
                                                 systems, axioms)
-        pc, components = _partial_credit(prediction, reference, verdict, max_norm_distance)
+        pc, components = _partial_credit(prediction, reference, verdict, max_norm_distance,
+                                         declared)
         method_used = "solver_modulo_converses" if axioms else "solver"
         return EquivalenceResult(
             equivalent=verdict, method_used=method_used,
@@ -448,16 +515,18 @@ def equivalent(prediction: Node, reference: Node, *, method: str = "auto",
             syntax_equal=False, structurally_equal=True,
             partial_credit=1.0)
 
-    aligned_equal = aligned_exact_match(prediction, reference, max_norm_distance)
+    aligned_equal = aligned_exact_match(prediction, reference, max_norm_distance,
+                                        fixed=declared)
     if aligned_equal:
         return EquivalenceResult(
             equivalent=True, method_used="predicate_align",
             syntax_equal=False, structurally_equal=False, aligned_equal=True,
             partial_credit=1.0)
 
-    verdict, cex, reason = _solver_tristate(prediction, reference, timeout, frame,
+    verdict, cex, reason = _solver_tristate(prediction, reference, deadline, frame,
                                             systems, axioms)
-    pc, components = _partial_credit(prediction, reference, verdict, max_norm_distance)
+    pc, components = _partial_credit(prediction, reference, verdict, max_norm_distance,
+                                     declared)
     method_used = "solver_modulo_converses" if axioms else "solver"
     return EquivalenceResult(
         equivalent=verdict, method_used=method_used,

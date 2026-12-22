@@ -62,11 +62,15 @@ clauses = (to_clauses(parser.parse("∀x (Human(x) → Mortal(x))"))
 refute(clauses)   # → True   (the empty clause is derivable ⇒ jointly unsatisfiable)
 ```
 
+The union is safe for formulas with existentials too: a Skolem symbol of a call to `to_clauses` carries a mark of its formula (`_sk_3de5fc1ff204_0`), so two formulas never share one, and `refute(to_clauses(parse("∃x P(x)")) | to_clauses(parse("¬∀x P(x)")))` is `False`. Pass one shared list as `sk_counter` (`to_clauses(f, cursor)`, starting from `cursor = [0]`) to get the short names `_sk0`, `_sk1`, … instead; then every call of the union has to use it.
+
 ### Equality via paramodulation
 
 The resolution prover handles `=` with built-in paramodulation, reflexivity
 resolution, and demodulation — congruence, symmetry, and transitivity are
-provable without hand-supplied equality axioms. The rules are unconditionally
+provable without hand-supplied equality axioms. `s ≠ t` is read as `¬(s = t)`,
+by the prover and by its proof checker, so a counting quantifier gets its
+equality reasoning too. The rules are unconditionally
 sound; completeness for full equational logic is NOT claimed (this remains
 the didactic prover — external ATPs and Z3 are the heavy equipment). Every
 equality step appears in the proof object and is re-derived by the
@@ -437,6 +441,8 @@ from unicode_logic_kit.fol.tptp_input import parse_tptp
 # → ['∀x Agent(agent(x))', '∃x Agent(x)']
 ```
 
+The case of a name's first letter comes back too: the constant `Alice` is written `alice`, and the map says so (`{'Alice': 'alice'}`), as it records `{'hasChild': 'HasChild'}` for a predicate, which is the name the kit's own reader gives the word `hasChild`.
+
 For prover output that is plain text, `name_map.reverse_rendered()` gives tables keyed by the words actually written; no word is both a predicate and a term in them.
 
 The third row is deliberately different from the first two, for this release. Two legal names of one kind that fold together have always been refused, and that refusal predates the name map; it is kept so that no existing caller silently receives a symbol renamed behind its back, not because the two situations differ in principle. A problem with no clash at all is written byte-for-byte as before.
@@ -450,7 +456,7 @@ generate_tptp_problem_with_mapping([Atom("Likes", [Constant("gaseous")])],
 # 'gaseous' and 'Gaseous' would both render as the TPTP identifier 'gaseous' …
 ```
 
-`to_tptp_ncl` (NXF) has no name map to record a rename in, so it refuses the cross-kind case too, naming both kit symbols, and it refuses every sort named with a leading `$`. The TF0 map covers predicates and functions/constants, not sorts. A sort and a **constant** that render as one word cannot coexist (Vampire resolves the constant's name to the type and refuses the problem), which is why the second row of the table renames the constant. A sort and a **predicate** that render as one word are refused, which is the fourth row. Vampire and E would read `human: $tType` next to `human: human > $o`, but the kit defines a sort as the guard predicate of its name (`∀x:S φ` is `∀x (S(x) → φ)`, with `∃x S(x)` for the sort's non-emptiness and `S(c)` for each sorted constant `c:S`; that is what `to_z3`, the `fof` writer and the Prover9 writer do), so there `∃y:Car Car(y)` is valid. TF0 would declare the type `car` and an unrelated predicate `car`, and `∃y:Car Car(y)` is not a theorem of that problem: a prover answering over TF0 would answer another question than z3 does. Rename one of the two, or write the problem with the `fof` writer, which reads the sort as that predicate. (The TFA writer has no sorts and refuses a sorted node by name.) The `fof` writer applies the same reading across formulas: the guard `Foo` of `∀x:Foo P(x)` in one premise and a predicate `foo` in another are one TPTP word, and are refused like any other pair of one kind.
+`to_tptp_ncl` (NXF) has no name map to record a rename in, so it refuses the cross-kind case too, naming both kit symbols, and it refuses every sort that is no TPTP word (`Größe`, a name with a leading `$`) and two variables of a formula that are written as one (`x` and `X`). The TF0 map covers predicates and functions/constants, not sorts. A sort and a **constant** that render as one word cannot coexist (Vampire resolves the constant's name to the type and refuses the problem), which is why the second row of the table renames the constant. A sort and a **predicate** that render as one word are refused, which is the fourth row. Vampire and E would read `human: $tType` next to `human: human > $o`, but the kit defines a sort as the guard predicate of its name (`∀x:S φ` is `∀x (S(x) → φ)`, with `∃x S(x)` for the sort's non-emptiness and `S(c)` for each sorted constant `c:S`; that is what `to_z3`, the `fof` writer and the Prover9 writer do), so there `∃y:Car Car(y)` is valid. TF0 would declare the type `car` and an unrelated predicate `car`, and `∃y:Car Car(y)` is not a theorem of that problem: a prover answering over TF0 would answer another question than z3 does. Rename one of the two, or write the problem with the `fof` writer, which reads the sort as that predicate. (The TFA writer has no sorts and refuses a sorted node by name.) The `fof` writer applies the same reading across formulas: the guard `Foo` of `∀x:Foo P(x)` in one premise and a predicate `foo` in another are one TPTP word, and are refused like any other pair of one kind.
 
 **The TF0 route asks the question of `to_z3`, or refuses.** TF0 *types* things and the guard reading does not. A sorted constant `c:S` is declared `c: s` in TF0 and is a member of `S` in the `fof` text (the `sort_member_<i>` lines), so both say that `c` lies in `S`. The sort of a term that carries no annotation, however, is *inferred* in TF0 from where it is used (a term in an argument position that a `∀x:S` binds is an `S`), whereas the guard reading lets an unannotated constant or a function value be any element. The typed writer therefore refuses a problem whose TF0 text would ask a stronger question, and says why: a function value, or a constant that is annotated nowhere, that the typed text would put into a user sort; and a user sort together with an equation over a variable bound by an unsorted quantifier (an unsorted quantifier ranges over the whole universe, while TF0's `$i` is a type of its own, disjoint from the user sorts). With `tff=True` the backend reports `unknown` / `unsupported` with that reason; with `tff=None` the problem is written as an untyped `fof` problem and answered under the kit's definition, and the verdict's `detail` names the typed writer's message; `tff=False` writes `fof` directly. Measured with Vampire 5.0.1 and E 3.5.1 against `to_z3`:
 
@@ -868,7 +874,7 @@ print(fo.to_fitch())
 3 │ ∃x P(x)   ∃I 2 ['a']
 ```
 
-Like the resolution prover it is sound and, under its depth bound, incomplete: `find_fitch_proof` returning `None` means "no proof found within `max_depth`", never "not a theorem". Classical FOL only (the non-classical checkers above are verification-only).
+It is sound, and for a first-order problem incomplete under its bounds: `find_fitch_proof` returning `None` means "no proof found within `max_depth`", never "not a theorem". A propositional entailment that holds gets a proof at any `max_depth` (within the step budget), because a second, systematic search with a rule for every connective in both roles stands behind the goal-directed one; atoms are opaque letters there, `=` included. Input the rules have no symbol for is reduced first, and the proof then derives the reduced formula: `A ⊕ B` to `(A ∨ B) ∧ ¬(A ∧ B)`, `s ≠ t` to `¬(s = t)`, a counting quantifier to its expansion, and many-sorted input to its guard image with the `sort_axioms` as further premises. Classical FOL only (the non-classical checkers above are verification-only).
 
 ## Sequent calculus (Gentzen LK, incl. second-order)
 
@@ -1006,7 +1012,7 @@ tableau_closed([p("P"), p("¬P")])                 # → True (jointly unsatisfi
 tableau_model([p("P → Q"), p("P")])               # → {'P': True, 'Q': True}
 ```
 
-`tableau_model` returns a dict mapping each atom's key to its truth value, or `None` if every branch closes; the key is the atom's surface form with every constant written by its bare name (`P(a)` for the atom that prints as `P('a')`). A model that would hold two different atoms under one key (the numeral `1` and the constant named `1`, a free variable `x` and a constant named `x`: the formula texts `P(1)` and `P('1')`, `P(x)` and `P('x')` tell them apart, the keys do not) is refused by name with `NotImplementedError`. Modal formulas are routed to the labelled modal tableau (system **K** by default).
+`tableau_model` returns a dict mapping each atom's key to its truth value, or `None` if it found no model. It returns only a branch that is a model: one that respects `=` as identity (`alpha = beta, P(alpha), ¬P(beta)` gives `None`) and whose universals were instantiated at every term. `None` has two meanings, "unsatisfiable" and "a bound was reached first"; `tableau_closed(formulas)` is `True` only in the first case. A formula with a cardinality term `|{x : P(x)}|` is refused by name. The key is the atom's surface form with every constant written by its bare name (`P(a)` for the atom that prints as `P('a')`). A model that would hold two different atoms under one key (the numeral `1` and the constant named `1`, a free variable `x` and a constant named `x`: the formula texts `P(1)` and `P('1')`, `P(x)` and `P('x')` tell them apart, the keys do not) is refused by name with `NotImplementedError`. Modal formulas are routed to the labelled modal tableau (system **K** by default).
 
 **Bounds.** The search is a loop over an explicit stack of branches, so a branch is bounded by `max_steps` (default 20 000) and by an optional wall-clock `timeout` in milliseconds, never by Python's recursion limit: a valid chain of several thousand implications closes, and a branch that is too long is "not closed", never a `RecursionError`. First-order γ-instantiation is also bounded by `max_terms` (default 8). Through `api.prove` the answer is `unknown`, and its `detail` names the reason: `bound_hit` when a bound ended the search and `timeout` when the deadline did. A formula nested deeper than the recursive helpers that walk it can follow (about a thousand levels at the default recursion limit) ends a direct call as a bound does (`prove_tableau` gives `False`). The helpers of the proof checker follow fewer levels (a few hundred), and `check_tableau_proof` refuses a proof of a formula nested deeper than they can follow with `TableauCheckError`, not `RecursionError`. `api.prove` reads a formula that deep on a worker thread with a larger stack and decides it up to a nesting of about eight thousand levels; a deeper one gives `unknown` / `bound_hit` with the nesting depth named in the `detail`.
 
@@ -1020,7 +1026,7 @@ prove_tableau(chain, Atom("P6000", []))    # → True
 
 Many-sorted input is searched through its guard image (`to_fol`) together with `sort_axioms` as further formulas to refute, so `∀x:Human Mortal(x) ⊢ Mortal(socrates:Human)` is proved and `⊢ Mortal(socrates)` is not; the assignment `tableau_model` returns is over that image. A free variable is a parameter here too: `P(x) ⊢ P(x)` is proved and `P(x) ⊢ P(alpha)` is not. The truth constants close or drop a branch: `$false` and `¬$true` close it, `$true` and `¬$false` are dropped, and `check_tableau_proof` accepts those closures.
 
-**Countermodels from a failed refutation.** When `prove_tableau` is `False`, the open branch *is* the countermodel: run `tableau_model` on the premises together with the negated conclusion to read it off.
+**Countermodels from a failed refutation.** When `prove_tableau` is `False`, run `tableau_model` on the premises together with the negated conclusion: a dict it returns is a countermodel, read off an open branch, and `None` says that a bound ended the search or that the tableau rules alone do not see the contradiction (they have none for `=`).
 
 ```python
 prove_tableau([p("P")], p("Q"))            # → False (P does not entail Q)

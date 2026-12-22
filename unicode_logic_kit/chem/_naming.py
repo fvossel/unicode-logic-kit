@@ -85,6 +85,7 @@ part of the alias table below — an identity mapping would carry no
 information a lookup failure doesn't already convey by raising.
 """
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
@@ -147,7 +148,8 @@ CANONICAL_CHARGES: Tuple[int, ...] = (0, -1, 1)
 
 #: Concrete ring sizes ``mol.py`` exposes as their own unary predicate
 #: (``in_ring_of_size_3`` .. ``in_ring_of_size_8``), alongside the fully
-#: general ``in_ring`` (any size). Range chosen to cover the ring sizes that
+#: general ``in_ring`` (any size); a ring is one of the molecule's smallest
+#: rings, not any cycle of that length (see ``mol.py``). Range chosen to cover the ring sizes that
 #: actually recur in organic/bio-organic chemistry — cyclopropane through
 #: cyclooctane, which already includes every common aromatic and
 #: heteroaromatic ring (5- and 6-membered). A macrocycle bigger than 8 is
@@ -212,8 +214,68 @@ PAPER = NamingScheme(
     has_bond_to_name=None,
 )
 
-#: ``naming=`` argument -> scheme, consulted by ``mol.mol_to_structure``.
+#: ``naming=`` argument -> scheme, consulted by :func:`scheme_of`.
 SCHEMES: Dict[str, NamingScheme] = {"chemlog": CHEMLOG, "paper": PAPER}
+
+
+def scheme_of(naming: str, caller: str) -> NamingScheme:
+    """The scheme that ``naming=`` names, ``ValueError`` naming ``caller`` for any other value."""
+    scheme = SCHEMES.get(naming) if isinstance(naming, str) else None
+    if scheme is None:
+        raise ValueError(
+            f"{caller}: unknown naming={naming!r}, expected one of {sorted(SCHEMES)}")
+    return scheme
+
+
+def open_family_alias(name: str, source: NamingScheme, target: NamingScheme) -> Optional[str]:
+    """The name in ``target`` of a hydrogen-count or charge predicate that ``source`` calls
+    ``name``, or ``None`` when ``name`` is no such predicate.
+
+    The two families have a member for every number, and ``mol.py`` gives a molecule the member
+    it needs (``has_4_hs`` for methane), so no table lists them. Whether a name belongs to a
+    family is asked of the function that writes the names: the number in ``name`` has to give
+    ``name`` again (``has_04_hs`` is no name the builder writes).
+    """
+    number = re.search(r"\d+", name)
+    if number is None or not number.group().isascii():
+        return None
+    n = int(number.group())
+    for write, count in ((lambda s: s.hs_name, n), (lambda s: s.charge_name, n),
+                         (lambda s: s.charge_name, -n)):
+        if write(source)(count) == name:
+            return write(target)(count)
+    return None
+
+
+#: The predicates :mod:`unicode_logic_kit.chem.mol` computes, by arity (see that module's
+#: "Why five predicates are COMPUTED"): identical in both schemes.
+COMPUTED_ARITIES: Dict[str, int] = {
+    "in_ring": 1,
+    **{f"in_ring_of_size_{size}": 1 for size in RING_SIZE_FAMILY},
+    "aromatic": 1, "same_fragment": 2, "carbon_connected": 2,
+}
+
+
+def chemlog_predicate_groups() -> Dict[str, Tuple[str, ...]]:
+    """The vocabulary of :func:`chemlog_predicate_arities` by chemical role.
+
+    Every declared predicate is in exactly one group. Published as
+    :data:`unicode_logic_kit.chem.signature.CHEMLOG_GROUPS`, which whoever shows the
+    vocabulary reads, so that no second list of it is kept anywhere.
+    """
+    assert CHEMLOG.has_bond_to_name is not None
+    return {
+        "atom_types": tuple(ELEMENT_LETTERS.values()),
+        "any_atom": (ATOM_NAME,),
+        "hydrogen_count": tuple(CHEMLOG.hs_name(n) for n in CANONICAL_HS_RANGE),
+        "charge": tuple(CHEMLOG.charge_name(n) for n in CANONICAL_CHARGES),
+        "chirality": (CHIRAL_R_NAME, CHIRAL_S_NAME),
+        "bonds": (*(CHEMLOG.bond_type_names[kind] for kind in BOND_KINDS), BOND_SUPER_NAME,
+                  CHEMLOG.has_bond_to_name),
+        "molecule_global": (CHEMLOG.net_charge_neutral_name, NET_CHARGE_POSITIVE_NAME,
+                            NET_CHARGE_NEGATIVE_NAME),
+        "computed": tuple(COMPUTED_ARITIES),
+    }
 
 
 def chemlog_predicate_arities() -> Dict[str, int]:
@@ -227,32 +289,9 @@ def chemlog_predicate_arities() -> Dict[str, int]:
     :class:`~unicode_logic_kit.fol.signature.Signature` has no notion of
     "stored vs. computed", only "declared vs. not".
     """
-    out: Dict[str, int] = {}
-    for letter in ELEMENT_LETTERS.values():
-        out[letter] = 1
-    out[ATOM_NAME] = 1
-    for n in CANONICAL_HS_RANGE:
-        out[CHEMLOG.hs_name(n)] = 1
-    for n in CANONICAL_CHARGES:
-        out[CHEMLOG.charge_name(n)] = 1
-    out[CHIRAL_R_NAME] = 1
-    out[CHIRAL_S_NAME] = 1
-    for kind in BOND_KINDS:
-        out[CHEMLOG.bond_type_names[kind]] = 2
-    out[BOND_SUPER_NAME] = 2
-    assert CHEMLOG.has_bond_to_name is not None
-    out[CHEMLOG.has_bond_to_name] = 2
-    out[CHEMLOG.net_charge_neutral_name] = 0
-    out[NET_CHARGE_POSITIVE_NAME] = 0
-    out[NET_CHARGE_NEGATIVE_NAME] = 0
-    # computed
-    out["in_ring"] = 1
-    for size in RING_SIZE_FAMILY:
-        out[f"in_ring_of_size_{size}"] = 1
-    out["aromatic"] = 1
-    out["same_fragment"] = 2
-    out["carbon_connected"] = 2
-    return out
+    arity_of = {"bonds": 2, "molecule_global": 0}
+    return {name: COMPUTED_ARITIES.get(name, arity_of.get(group, 1))
+            for group, names in chemlog_predicate_groups().items() for name in names}
 
 
 def _build_chemlog_to_paper() -> Dict[str, str]:

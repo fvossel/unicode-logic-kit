@@ -224,19 +224,19 @@ def test_an_object_variable_named_like_a_fresh_world_no_longer_collides():
 def test_sanitizer_is_injective_on_the_user_mark_collision_qml_still_emits():
     """The collision the shim is still needed for. A user atom named like one of
     the embedding's own relations is renamed by fol.qml itself, by appending
-    U+00B7 ('R' -> 'R·'), and U+00B7 is no CASL identifier character: the stem
-    function folds it to '_', landing on 'R_'. A formula that ALSO contains a
-    user predicate literally named 'R_' therefore hands the shim two distinct
-    source names with one candidate, and they must stay two."""
+    U+00B7 ('R' -> 'R·'), and U+00B7 is no CASL identifier character. Without it the
+    name is 'R', which the relation has, so it becomes 'R' with a number. A formula that
+    ALSO contains a user predicate of that very spelling ('R_2') and one that is no CASL
+    word ('R_') hands the shim four distinct source names, and they must stay four."""
     parse = MSFLParser(modal=True).parse
-    f = parse("(R(alice) ∧ R_(alice)) → ◇(R(alice) ∧ R_(alice))")
+    f = parse("(R(alice) ∧ R_(alice) ∧ R_2(alice)) → ◇(R(alice) ∧ R_(alice) ∧ R_2(alice))")
     node = qml_validity_formula(f, mode="constant", frame="K")
     before = _predicate_names(node)
-    assert {"R·", "R_"} <= before             # qml emitted both
+    assert {"R", "R·", "R_", "R_2"} <= before             # qml emitted all of them
     san = sanitize_modal_identifiers(node)
     after = _predicate_names(san)
     assert len(after) == len(before), "two distinct names collapsed onto one"
-    assert "R_" in after                      # the already-legal name is untouched
+    assert {"R", "R_2"} <= after              # the already-legal names are untouched
     assert "R·" not in after
     assert all(_SIMPLE_ID_RE.fullmatch(n) for n in after)
 

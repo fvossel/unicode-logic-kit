@@ -31,14 +31,26 @@ Two independent tools, two independent soundness stories
     of its rules (duplicate conjuncts/disjuncts, ``t=t``, vacuous quantifiers,
     double negation) hold under ordinary classical FOL semantics — the
     ``removed``/`changed`` bookkeeping documents exactly what left the tree
-    and why. Its one semantics-DEPENDENT rule (``all_different=True``) removes
-    pairwise inequalities between separately ∃-bound variables under the
-    *specific, non-standard convention some model checkers adopt* —
-    separately introduced existential variables are already distinct —
-    which is NOT a theorem of ordinary FOL (a domain with one element makes
-    ``∃x∃y(x≠y)`` false there). ``all_different`` therefore defaults to
+    and why. ``all_different=True`` selects another semantics, the
+    *specific, non-standard convention some model checkers adopt*:
+    separately introduced existential variables are already distinct (exactly:
+    an ``∃`` takes an individual that no enclosing ``∃`` holds, see
+    :mod:`unicode_logic_kit.semantics.model_eval`). That is NOT a theorem of
+    ordinary FOL (a domain with one element makes ``∃x∃y(x≠y)`` false there),
+    and it moves the rules in both directions. A pairwise inequality between
+    separately ∃-bound variables says nothing and goes; but an ``∃`` whose
+    variable does not occur still demands ONE MORE individual, so ``∃x ∃y P(x)``
+    is false on a one-element domain and keeps its ``∃y``: a vacuous ``∃`` goes
+    only when no other ``∃`` encloses it or lies in its scope.
+    ``all_different`` therefore defaults to
     ``False``: soundness under standard semantics is the default, and that
     convention must be opted into explicitly, one call at a time.
+
+    A formula with a dependence atom or a slashed quantifier is read by TEAM
+    semantics, where ``∨`` splits the team: ``=(x) ∨ =(x)`` says "at most two
+    values" and ``=(x)`` "one value". Such an operand is never dropped as a
+    duplicate of ``∨`` (:func:`is_flat`), and a vacuous ``∃`` stays in front of a
+    slashed quantifier, whose choice may depend on it.
 
 ``count_from_existential_chain`` / ``expand_count``
     A structural equivalence, sound under ORDINARY FOL semantics (no flag,
@@ -69,7 +81,7 @@ from typing import Dict, List, Optional, Tuple
 from .nodes import (
     Node, Variable, Constant, Number, Atom, Not, And, Or, Quantifier, Count,
     Cardinality, SortedQuantifier, SortedCount, SortedCardinality, Lambda,
-    free_variables,
+    Dependence, SlashedExists, free_variables,
 )
 
 __all__ = [
@@ -235,14 +247,27 @@ def _describe_removed_conjunct(node: Node, all_different: bool) -> str:
             f"and hence already distinct): {node.to_unicode_str()}")
 
 
-def _dedupe_chain(parts: List[Node], op_glyph: str, removed: List[str]) -> List[Node]:
+def is_flat(node: Node) -> bool:
+    """Whether a team satisfies ``node`` iff each of its assignments does, as for every
+    first-order formula: ``node`` has no dependence atom and no slashed quantifier.
+
+    Only a flat formula is idempotent under the splitting ``∨`` of team semantics: the
+    team ``{x=0, x=1}`` satisfies ``=(x) ∨ =(x)`` (two constant halves) and not
+    ``=(x)``.
+    """
+    return not any(isinstance(n, (Dependence, SlashedExists)) for n in node.walk())
+
+
+def _dedupe_chain(parts: List[Node], cls, removed: List[str]) -> List[Node]:
     """Drop later occurrences of a structurally-identical operand (idempotence
-    of ∧/∨: ``φ op φ ≡ φ``) — valid regardless of ``op_glyph`` and regardless
-    of ``all_different``, so this runs unconditionally for both And and Or."""
+    of ∧/∨: ``φ op φ ≡ φ``) — valid regardless of ``all_different``. ``∧`` is
+    idempotent for every formula; ``∨`` for a flat one (:func:`is_flat`), so an
+    operand that is not flat stays as often as it occurs."""
+    op_glyph = "∧" if cls is And else "∨"
     seen = set()
     kept: List[Node] = []
     for part in parts:
-        if part in seen:
+        if part in seen and (cls is And or is_flat(part)):
             removed.append(
                 f"dropped duplicate {op_glyph}-operand (idempotence: "
                 f"φ {op_glyph} φ ≡ φ): {part.to_unicode_str()}"
@@ -308,17 +333,54 @@ _SINGLE_VAR_BINDER_FIELDS: Dict[type, Tuple[str, str]] = {
     SortedQuantifier: ("variable", "formula"),
     SortedCount: ("variable", "formula"),
     SortedCardinality: ("variable", "formula"),
+    SlashedExists: ("variable", "formula"),
     Lambda: ("param", "body"),
 }
 
 
+def _is_existential(n: Node) -> bool:
+    """Whether ``n`` introduces an individual by an existential quantifier (plain, sorted or
+    slashed; a counting quantifier has its own witnesses and does not count here)."""
+    return (isinstance(n, (Quantifier, SortedQuantifier)) and n.type in _EXISTS
+            or isinstance(n, SlashedExists))
+
+
+def _vacuous_exists_may_go(body: Node, below_exists: bool, all_different: bool) -> bool:
+    """Whether an ``∃`` without an occurrence of its variable in ``body`` says nothing.
+
+    In plain semantics it does not on a non-empty domain. Under ``all_different`` it takes
+    an individual no enclosing ``∃`` holds, and an ``∃`` in ``body`` must avoid the one it
+    takes: with either of them around it demands a larger domain. In front of a slashed
+    quantifier the variable can carry a value the slash hides, so ``∀x ∃z ∃y/{x} x = y``
+    holds and ``∀x ∃y/{x} x = y`` does not.
+    """
+    if any(isinstance(n, SlashedExists) for n in body.walk()):
+        return False
+    return not all_different or not (
+        below_exists or any(_is_existential(n) for n in body.walk()))
+
+
+def _simplify_chain(n: Node, cls, simplify) -> Tuple[List[Node], List[Node]]:
+    """The simplified operands of the ``cls``-chain ``n``, and the same list flattened once
+    more: an operand can become a chain of the same connective (``P ∧ ¬¬(P ∧ Q)``), and its
+    operands then belong to this one."""
+    parts = [simplify(p) for p in _flatten_chain(n, cls)]
+    return parts, [leaf for p in parts for leaf in _flatten_chain(p, cls)]
+
+
 def _simplify(n: Node, binders: Dict[str, str], all_different: bool,
-              removed: List[str]) -> Node:
+              removed: List[str], below_exists: bool = False) -> Node:
+    """Simplify ``n``. ``binders`` maps the variable names in scope to the kind of their
+    quantifier; ``below_exists`` says that an ``∃`` encloses ``n`` (of whatever name, so it
+    is not read off ``binders``, where an inner binder hides an outer one)."""
     if isinstance(n, (Variable, Constant, Number, Atom)):
         return n  # leaves/terms: none of the rules below rewrite term structure
 
+    def here(child: Node) -> Node:
+        return _simplify(child, binders, all_different, removed, below_exists)
+
     if isinstance(n, Not):
-        inner = _simplify(n.formula, binders, all_different, removed)
+        inner = here(n.formula)
         if isinstance(inner, Not):
             # ¬¬φ ≡ φ, unconditionally (classical double negation elimination).
             removed.append(
@@ -328,19 +390,17 @@ def _simplify(n: Node, binders: Dict[str, str], all_different: bool,
         return Not(inner)
 
     if isinstance(n, And):
-        raw = _flatten_chain(n, And)
-        parts = [_simplify(p, binders, all_different, removed) for p in raw]
-        kept = _dedupe_chain(parts, "∧", removed)
+        parts, flat = _simplify_chain(n, And, here)
+        kept = _dedupe_chain(flat, And, removed)
         kept = _filter_and_conjuncts(kept, all_different, binders, removed)
-        if kept == parts:
+        if kept == flat:
             return _rebuild_like(n, And, iter(parts))
         return _fold(And, kept)
 
     if isinstance(n, Or):
-        raw = _flatten_chain(n, Or)
-        parts = [_simplify(p, binders, all_different, removed) for p in raw]
-        kept = _dedupe_chain(parts, "∨", removed)
-        if kept == parts:
+        parts, flat = _simplify_chain(n, Or, here)
+        kept = _dedupe_chain(flat, Or, removed)
+        if kept == flat:
             return _rebuild_like(n, Or, iter(parts))
         return _fold(Or, kept)
 
@@ -353,12 +413,15 @@ def _simplify(n: Node, binders: Dict[str, str], all_different: bool,
             raise ValueError(f"simplify_for_checking: unknown quantifier type {n.type!r}")
         new_binders = dict(binders)
         new_binders[n.variable.name] = kind
-        body = _simplify(n.formula, new_binders, all_different, removed)
+        body = _simplify(n.formula, new_binders, all_different, removed,
+                         below_exists or kind == "exists")
         # ∃x φ ≡ φ / ∀x φ ≡ φ when x does not occur free in φ — valid because
         # this kit's semantics (like Count._expand's own '≥0' case) assumes a
         # NON-EMPTY domain throughout, so a quantifier that never inspects its
-        # variable is a no-op regardless of quantifier kind.
-        if n.variable.name not in {v.name for v in free_variables(body)}:
+        # variable is a no-op, unless it is an ∃ that demands more than that.
+        if n.variable.name not in {v.name for v in free_variables(body)} and (
+                kind == "forall"
+                or _vacuous_exists_may_go(body, below_exists, all_different)):
             removed.append(
                 f"dropped vacuous {n.type}{n.variable.name} ({n.variable.name} "
                 "does not occur free in the body; valid on a non-empty domain): "
@@ -395,15 +458,17 @@ def _simplify(n: Node, binders: Dict[str, str], all_different: bool,
             shadowed_binders = dict(binders)
             del shadowed_binders[bound_name]
 
+    below = below_exists or _is_existential(n)
     new_kwargs = {}
     for f in fields(n):
         val = getattr(n, f.name)
         field_binders = shadowed_binders if f.name == shadow_field else binders
         if isinstance(val, Node):
-            new_kwargs[f.name] = _simplify(val, field_binders, all_different, removed)
+            new_kwargs[f.name] = _simplify(val, field_binders, all_different, removed, below)
         elif isinstance(val, (list, tuple)):
             new_kwargs[f.name] = type(val)(
-                _simplify(c, field_binders, all_different, removed) if isinstance(c, Node) else c
+                _simplify(c, field_binders, all_different, removed, below)
+                if isinstance(c, Node) else c
                 for c in val
             )
         else:
@@ -417,11 +482,13 @@ def simplify_for_checking(formula: Node, *, all_different: bool = False) -> Simp
 
     Args:
         formula: any :class:`Node`.
-        all_different: if ``True``, ALSO remove pairwise inequalities between
-            separately ∃-bound variables (see
-            :func:`_is_redundant_all_diff_ne`). This is sound only under the
-            model checker's own "separately introduced existential variables
-            are already distinct" convention, NOT under standard FOL
+        all_different: if ``True``, read ``formula`` under the model checker's own
+            "separately introduced existential variables are already distinct"
+            convention: pairwise inequalities between separately ∃-bound
+            variables are removed too (see :func:`_is_redundant_all_diff_ne`),
+            and an ``∃`` whose variable does not occur stays when it is nested
+            with another ``∃``, since it demands one more individual. The result
+            is equivalent under that convention, NOT under standard FOL
             semantics — leave it ``False`` (the default) unless the
             downstream checker actually implements that convention.
 

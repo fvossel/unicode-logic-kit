@@ -383,13 +383,17 @@ def _term_base_case(base: str) -> str:
 class TptpNameMap:
     """The renamings :func:`_sanitize_for_tptp` chose for one problem.
 
-    ``predicate`` and ``term`` are original-kit-name -> raw-token dicts (the
-    exact string substituted into the sanitised AST, BEFORE ``Node.to_tptp``'s
-    own fold) for the predicate namespace and the shared function/constant
+    ``predicate`` and ``term`` are original-kit-name -> token dicts for the
+    predicate namespace and the shared function/constant
     namespace respectively — mirroring the two-namespace split
-    :func:`_check_no_symbol_collisions` already uses. An original name that
-    was already TPTP-legal maps to itself (see :class:`_Renamer`), so
-    :meth:`reverse` inverts cleanly even for untouched names.
+    :func:`_check_no_symbol_collisions` already uses. The token is the name that
+    :func:`~unicode_logic_kit.fol.tptp_input.parse_tptp_formula` gives the symbol
+    when it reads the written text back: a word with a capital first letter for a
+    predicate and with a small one for a function or constant, whatever the original
+    had, because the text is folded to a TPTP lower word. So a TPTP-legal name maps to
+    itself only when it has that case already; the constant ``Alice`` is written
+    ``alice`` and recorded as ``{"Alice": "alice"}``, the predicate ``hasChild`` as
+    ``{"hasChild": "HasChild"}``, and :meth:`reverse` restores both.
 
     A function/constant whose rendered name equals a predicate's (the class
     ``Agent`` and the role function ``agent``) is recorded here too, under
@@ -598,7 +602,13 @@ def _sanitize_for_tptp(formulas: List[Node],
     terms.finalize()
     sanitised = [_sanitize_node_for_tptp(f, predicates, terms, uninterpreted_arithmetic)
                  for f in formulas]
-    mapping = TptpNameMap(predicate=predicates.mapping, term=terms.mapping, numerals=numerals)
+    # The formulas keep a legal name as it is (its text does not depend on the case of its
+    # first letter, and the collision check of the writers names it as the caller wrote it);
+    # the map records what the text reads back as.
+    mapping = TptpNameMap(
+        predicate={name: _predicate_base_case(token) for name, token in predicates.mapping.items()},
+        term={name: _term_base_case(token) for name, token in terms.mapping.items()},
+        numerals=numerals)
     return sanitised, mapping
 
 
@@ -653,7 +663,9 @@ def _separate_term_names(formulas: List[Node], mapping: TptpNameMap,
     def render(token: str) -> str:
         return tptp_fold_first_letter(constant_name_to_ascii(token))
 
-    predicate_names = {tptp_fold_first_letter(s) for s in sort_names}
+    # A map that comes from another text (``to_tstp(name_map=...)``) commits to words this
+    # text need not contain; none of them may be given to another symbol.
+    predicate_names = {tptp_fold_first_letter(s) for s in (*sort_names, *mapping.predicate.values())}
     tokens = set()
     for formula in formulas:
         for node in formula.walk():
@@ -672,7 +684,7 @@ def _separate_term_names(formulas: List[Node], mapping: TptpNameMap,
     if not clashing:
         return formulas, mapping
 
-    taken = predicate_names | {render(t) for t in tokens}
+    taken = predicate_names | {render(t) for t in tokens} | {render(t) for t in mapping.term.values()}
     replacement = {t: _separated_term_token(t, taken, render) for t in clashing}
     original_of = {token: original for original, token in mapping.term.items()}
     term = dict(mapping.term)

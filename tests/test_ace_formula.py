@@ -20,8 +20,10 @@ from unicode_logic_kit.ace import (
     AceUnsupportedError, ace_drs_to_formula, ace_to_formula, ape_available,
     map_ace_drs, parse_ape_drs,
 )
+from unicode_logic_kit.ace.mapping import _number_constant
 from unicode_logic_kit.drt import drs_to_fol
 from unicode_logic_kit.eval.equivalence import equivalent
+from unicode_logic_kit.fol.nodes import Atom, Constant, Number
 
 live = pytest.mark.skipif(not ape_available(),
                           reason="no APE binary reachable")
@@ -179,9 +181,17 @@ def test_formula_route_agrees_with_the_drs_route(row):
     translation) over one shared atomic-condition table — Z3 must find
     them equivalent. The mapping tests weld the DRS route to Attempto's
     TPTP, so all three agree pairwise."""
+    def as_in_a_drs(node):
+        # a DRS condition holds no numeral, so the DRS route writes the constant c_30 for 30
+        if isinstance(node, Atom):
+            return Atom(node.predicate, tuple(
+                Constant(_number_constant(t.value)) if isinstance(t, Number) else t
+                for t in node.args))
+        return node.map_children(as_in_a_drs)
+
     via_formula = ace_drs_to_formula(parse_ape_drs(row["drs"])).formula
     via_drs = drs_to_fol(map_ace_drs(parse_ape_drs(row["drs"])).drs)
-    assert equivalent(via_formula, via_drs).equivalent, row["tag"]
+    assert equivalent(as_in_a_drs(via_formula), via_drs, method="solver").equivalent, row["tag"]
 
 
 def test_the_three_way_slice_is_not_vacuous():

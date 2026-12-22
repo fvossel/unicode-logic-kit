@@ -29,7 +29,7 @@ MSFLParser(lambek=True)                      # Lambek calculus (• \ /)
 | `second_order=True` | second-order | sorted second-order | second-order modal | sorted second-order modal |
 | `third_order=True` | third-order | sorted third-order | third-order modal | sorted third-order modal |
 
-A mode reads a formula of a mode it contains as the same formula: a modal formula is also a second-order modal one, and a second-order modal formula is also a third-order modal one. Two things do not carry over. The sort discipline: a sorted mode refuses an unsorted binder, and an unsorted mode has no sort annotation. And the typing of the third order, which reads a predicate name over the whole formula: two binders of one name at two arities, `(∀P P(a)) ∧ (∃P P(a, b))`, are two variables at second order and a conflict at third (see {doc}`third-order`).
+A mode reads a formula of a mode it contains as the same formula: a modal formula is also a second-order modal one, and a second-order modal formula is also a third-order modal one. Two things do not carry over. The sort discipline: a sorted mode refuses an unsorted binder, and an unsorted mode has no sort annotation. And the typing of the third order, which gives a free predicate name one arity in the whole formula: `P(a) ∧ P(a, b)` is a formula at second order and a conflict at third (see {doc}`third-order`).
 
 | `many_sorted` | `fuzzy` | Mode | Quantifiers | Constants | Connectives |
 |---|---|---|---|---|---|
@@ -528,6 +528,9 @@ parser.parse("λx. P(x)")
 # → Lambda(param=LambdaVar(name='x'), body=Atom(predicate='P', args=(LambdaVar(name='x'),)))
 
 parser.parse("λfoo. P(foo)")
+# → Lambda(param=LambdaVar(name='foo'), body=Atom(predicate='P', args=(LambdaVar(name='foo'),)))
+
+parser.parse("λfoo. P('foo')")   # in quotes: the constant foo, not the parameter
 # → Lambda(param=LambdaVar(name='foo'), body=Atom(predicate='P', args=(Constant(name='foo'),)))
 
 parser.parse("λP. P(x)")   # P used in predicate position
@@ -757,7 +760,7 @@ except ParsingError as e:
 # → ParsingError: SYNTAX_ERROR: Incomplete formula - the input end
 ```
 
-The **no-mixing rule** — same-level connectives `∧ ∨ ⊕` cannot be combined without explicit parentheses — surfaces as a `NamingError`, because the offending connective is rejected by the lexer at the point where mixing would begin. The message carries a hint naming the rule:
+The **no-mixing rule** — same-level connectives `∧ ∨ ⊕ Ⓒ` cannot be combined without explicit parentheses — surfaces as a `NamingError`, because the offending connective is rejected by the lexer at the point where mixing would begin. The message carries a hint naming the rule:
 
 ```python
 from unicode_logic_kit import MSFLParser, NamingError
@@ -767,7 +770,7 @@ try:
     parser.parse("P(x) ∧ Q(x) ∨ R(x)")    # raises — ∧ and ∨ mixed without parens
 except NamingError as e:
     print(str(e))
-# → SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), and exclusive or (⊕) without parentheses
+# → SYNTAX_ERROR: Unexpected character '∨' at position 13 after closing parenthesis ')'. Hint: Cannot mix conjunction (∧), disjunction (∨), exclusive or (⊕), and contrast (Ⓒ) without parentheses
 ```
 
 Parenthesising the mixed group resolves it; the resulting AST reflects the chosen grouping:

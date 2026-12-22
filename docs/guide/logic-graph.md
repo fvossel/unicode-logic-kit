@@ -72,7 +72,7 @@ A separate premise is read the same way under every polarity. For an entailment 
 | Edge | From → to | Guarantee | Side axioms | Options | Refuses, or note |
 | --- | --- | --- | --- | --- | --- |
 | `standard_translation` | `modal` → `fol` | faithful | frame conditions of every relation the image mentions, and the membership `∀v0 S(c, v0)` of every sorted constant `c:S` of the formula | `frame`, `systems`, `temporal_closure` | `Until`/`Since` (not first-order definable), quantifiers (use `qml`), equality atoms, a frame system with no first-order condition (`GL`, `S4.1`, `Grz`) |
-| `qml_translate` | `qml` → `fol` | faithful | the World/Object sort discipline, the domain regime of `mode=`, the frame conditions, the membership of every sorted constant in its sort at every world | `mode`, `frame`, `systems`, `bridges`, `temporal_closure` | `Until`/`Since`, the `↓` binder, `@` and nominals, a frame system with no first-order condition |
+| `qml_translate` | `qml` → `fol` | faithful | the World/Object sort discipline, the domain regime of `mode=`, the frame conditions, the type of every free term of the image (`World(w)`, `Object(c)` of a constant `c`), the membership of every sorted constant in its sort at every world | `mode`, `frame`, `systems`, `bridges`, `temporal_closure` | `Until`/`Since`, the `↓` binder, `@` and nominals, a frame system with no first-order condition |
 | `to_fol` | `msfol` → `fol` | faithful | one non-emptiness sentence per sort, one membership atom `S(c)` per sorted constant `c:S` (without it the image forgets that `c` is in `S`); with `signature=`, one inclusion per declared subsort edge | `signature` | no restriction; the axioms are the point |
 | `to_msfol` | `fuzzy` → `msfol` | **lossy** | none | none | not truth-preserving: weak and strong conjunction get the same image, so it is sound only on crisp `{0,1}` valuations |
 | `drs_to_fol` | `drs` → `fol` | faithful | none | none | a DRS is a closed box, so the image is a sentence with no free anchor |
@@ -164,7 +164,7 @@ for frame in ("K", "T", "S4"):
 
 `□P → P` is valid exactly on reflexive frames. The three images are the same formula; `T` and `S4` supply the reflexivity axiom as a premise, and `K` supplies nothing.
 
-`Sentence.to(label)` is the same conversion by label, and `LOGICS` maps every label (`"fol"`, `"msfol"`, `"modal"`, `"qml"`, `"alc"`, `"drs"`, `"team"`, `"eso"`, `"fuzzy"`) to its logic value. Converting to the logic a sentence is already in returns the sentence unchanged.
+`Sentence.to(label)` is the same conversion by label, and `LOGICS` maps every label (`"fol"`, `"msfol"`, `"modal"`, `"qml"`, `"alc"`, `"drs"`, `"team"`, `"eso"`, `"fuzzy"`) to its logic value. Converting to the logic a sentence is already in returns the sentence unchanged, and takes no options: the frame of an image was chosen when the image was made.
 
 ### Options are routed, never ignored
 
@@ -204,7 +204,7 @@ The first list asks the Barcan formula under constant and under varying domains:
 
 ### `api.translate` and the registry
 
-`api.translate(term, source, target)` returns a `TranslationResult` with the same information as a `Sentence` (`result`, `axioms`, `guarantee`, `path`, `lossy`, `note`), and `to_dict()` gives the JSON form. Options are keyword arguments and are routed exactly as for a logic value; `api.translate` is a thin wrapper over `DEFAULT_REGISTRY.translate(term, source, target, **options)`.
+`api.translate(term, source, target)` returns a `TranslationResult` with the same information as a `Sentence` (`result`, `axioms`, `guarantee`, `path`, `lossy`, `note`), and `to_dict()` gives the JSON form. Options are keyword arguments and are routed exactly as for a logic value; `api.translate` is a thin wrapper over `DEFAULT_REGISTRY.translate(term, source, target, **options)`. `axioms=` takes premises in the source logic that go with the term, as the axioms of a `Sentence` do: they come back translated, first in `axioms`, and with the side conditions of their own.
 
 ```python
 r = api.translate(f, "msfol", "fol")
@@ -232,15 +232,21 @@ except TypeError as exc:
 # → own constructors and pass the union of the .axioms as premises.
 ```
 
-A path whose later edge cannot express an earlier edge's side axiom is refused outright. The reflexivity axiom `∀v0 R(v0, v0)` that the frame `T` adds on `modal → fol` is not in the image of `fol → drs` (a universal needs an implication body there), so the composition cannot answer the question and says so:
+The axioms of a sentence cross a path with its term, and an edge that cannot express one of them refuses the conversion outright. `∃x (Farmer(x) ∧ Runs(x))` has a discourse representation, but the premise `∀x Farmer(x)` is not in the image of `drs → fol` (a universal needs an implication body there), so the pair cannot be converted:
 
 ```python
+from unicode_logic_kit.logic import Sentence
+
+p = MSFLParser()
+farmers = Sentence(p.parse("∃x (Farmer(x) ∧ Runs(x))"), "fol", axioms=(p.parse("∀x Farmer(x)"),))
 try:
-    MODAL(m.parse("□P")).to("drs", frame="T")
+    farmers.to("drs")
 except ValueError as exc:
     print(fill(str(exc), 88))
-# → translate: edge 'fol_to_drs' cannot carry a side axiom of an earlier edge on
-# → 'modal'→'drs'; this path cannot answer the question for this term
+# → translate: edge 'fol_to_drs' cannot carry an axiom that goes with the term on
+# → 'fol'→'drs'; this path cannot answer the question for this term (fol_to_drs: a universal
+# → without an implication body (got Atom) — no box exports to ∀ without →, so this formula
+# → is not in the standard translation's image)
 ```
 
 `api.prove` accepts a `Sentence` in `fol` or `msfol` and unwraps it with its axioms. A `Sentence` in any other logic is refused by name:
@@ -294,11 +300,12 @@ registry.register(Comorphism(name="second", source="b", target="c",
 registry.register(Comorphism(name="third", source="c", target="d",
                              apply=lambda term: f"d({term})"))      # declares nothing
 r = registry.translate("x", "a", "c")
-(r.result, r.axioms, r.guarantee)  # → ('c(b(x))', ('c(ax(x))', 'bx(b(x))'), 'validity')
+(r.result, r.guarantee)  # → ('c(b(x))', 'validity')
+r.axioms  # → ('c(ax(x))', 'bx(b(x))', 'bx(ax(x))')
 print(registry.translate("x", "a", "d").guarantee)  # → None
 ```
 
-Side axioms accumulate along a path. The first edge's axiom `ax(x)` is a term of `b`, so the second edge translates it (`c(ax(x))`), and the second edge adds its own, computed from the term it was handed (`bx(b(x))`). The path's guarantee is the weaker of the two declared ones, and a path through the third edge, which declares nothing, has none. An edge that sets `lossy=True` and no guarantee ends up with the guarantee `None`, not `"lossy"`; setting `lossy=True` together with a stronger guarantee raises when the edge is built.
+Side axioms accumulate along a path. The first edge's axiom `ax(x)` is a term of `b`, so the second edge translates it (`c(ax(x))`), and the second edge adds its own for each of the two terms that cross it: `bx(b(x))` for the image of `x`, and `bx(ax(x))` for the axiom, which needs its side conditions as much as the term does (an axiom `∀x:Human Q(x)` says that some `Human` is `Q` only where `Human` is not empty). An edge whose side conditions depend on what stands together (a frame condition that links two relations, one name for the free world) declares `together=`, a function that joins two source terms, and the terms of one question then cross it as one. The path's guarantee is the weaker of the two declared ones, and a path through the third edge, which declares nothing, has none. An edge that sets `lossy=True` and no guarantee ends up with the guarantee `None`, not `"lossy"`; setting `lossy=True` together with a stronger guarantee raises when the edge is built.
 
 ## Frame conditions for every relation
 

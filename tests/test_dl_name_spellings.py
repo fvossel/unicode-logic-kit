@@ -37,7 +37,7 @@ tokenizers of the two readers, never read off the printers.
 
 import ast
 import inspect
-import textwrap
+import re
 
 import pytest
 
@@ -55,7 +55,8 @@ OWL = "http://www.w3.org/2002/07/owl#"
 
 MANCHESTER_KEYWORDS = ["and", "or", "not", "some", "only", "min", "max", "exactly", "value", "Self",
                        "inverse", "SubClassOf", "EquivalentTo", "SubPropertyOf", "Characteristics",
-                       "InverseOf", "DisjointWith", "Domain", "Range", "SubClassOf:", "Domain:"]
+                       "InverseOf", "DisjointWith", "Domain", "Range", "SubClassOf:", "Domain:",
+                       "integer", "decimal", "float", "string"]
 TOP_AND_BOTTOM = ["owl:Thing", "owl:Nothing", f"{OWL}Thing", f"{OWL}Nothing"]
 HAS_NO_SCHEME_AND_A_BRACKET = ["a(b", "a)b", "a{b", "a}b", "a[b", "a]b", "a,b"]
 
@@ -401,21 +402,48 @@ def test_functional_style_a_data_layer_with_odd_names_round_trips(prop, datatype
     assert parse_owl_functional(to_owl_functional(tbox, abox)) == (tbox, abox)
 
 
-def test_the_keyword_set_covers_every_keyword_the_class_expression_reader_dispatches_on():
-    # The writer brackets a bare name that is one of these. A keyword added to the
-    # reader and not to the set would be written bare, and read as the keyword.
-    words = set()
-    for function in (owl_functional._Parser.parse_class_expression, owl_functional._Parser._parse_data_range,
-                     owl_functional._Parser._parse_object_property_expression,
-                     owl_functional._Parser._skip_leading_annotations):
-        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                # a keyword is CamelCase; the token types the parser compares are ALL CAPS
-                if node.value[:1].isupper() and node.value.isidentifier() and node.value != node.value.upper():
-                    words.add(node.value)
-    assert words, "the scan found no keyword at all"
-    assert words <= owl_functional._NAME_KEYWORDS, sorted(words - owl_functional._NAME_KEYWORDS)
+def _words_of_the_functional_style_reader():
+    """Every CamelCase word that stands as a string anywhere in the reader's module: the
+    keys of its tables, the words it compares a token with, and the axiom keywords."""
+    words = {node.value for node in ast.walk(ast.parse(inspect.getsource(owl_functional)))
+             if isinstance(node, ast.Constant) and isinstance(node.value, str)
+             and re.fullmatch(r"[A-Z][a-z]+[A-Za-z]*", node.value)}
+    # a word of each group the reader looks for, so the scan is known to see them
+    assert {"ObjectUnionOf", "DataOneOf", "ObjectHasSelf", "ObjectInverseOf", "Annotation",
+            "ObjectPropertyChain", "SubClassOf", "Prefix"} <= words
+    return sorted(words)
+
+
+@pytest.mark.parametrize("word", _words_of_the_functional_style_reader())
+def test_a_name_spelled_like_any_word_of_the_reader_round_trips_in_every_position(word):
+    # The reader dispatches on words, so a bare name spelled like one can be taken for the
+    # keyword. The document names the word in every position a name can stand in, the
+    # first argument of every kind of axiom among them, and has to read back as itself.
+    tbox, abox = dl.TBox(), dl.ABox()
+    named = dl.Atomic(word)
+    tbox.add(named, Z).add(Z, named).add(dl.And(named, Z), dl.Or(Z, named))
+    tbox.add(dl.Exists(word, named), dl.AtMost(2, word, named)).add(Z, dl.HasValue(word, word))
+    tbox.add_role_inclusion(word, "r").add_role_inclusion("r", word)
+    tbox.add_role_inclusion(dl.InverseRole(word), "r")
+    tbox.add_role_chain([word, "r"], "s").add_role_chain(["r", word], word)
+    tbox.add_disjoint_roles(word, "r").add_inverse_roles(word, "r")
+    for characteristic in ("transitive", "symmetric", "asymmetric", "reflexive", "irreflexive",
+                           "functional", "inverse_functional"):
+        getattr(tbox, f"add_{characteristic}_role")(word)
+    tbox.add_role_domain(word, named).add_role_range(word, named)
+    abox.assert_concept(word, named).assert_role(word, "b", word).assert_negative_role("b", word, word)
+    abox.assert_distinct(word, "b").assert_same("c", word)
+    assert parse_owl_functional(to_owl_functional(tbox, abox)) == (tbox, abox)
+
+    data, facts = dl.TBox(), dl.ABox()                # a data property is no object property
+    datatype = dl.Datatype(word)
+    data.add(Z, dl.DataExists(word, datatype)).add(Z, dl.DataAtLeast(2, word, datatype))
+    data.add_data_property_inclusion(word, "d").add_disjoint_data_properties(word, "d")
+    data.add_functional_data_property(word).add_data_property_domain(word, Z)
+    data.add_data_property_range(word, dl.DataComplementOf(datatype))
+    data.add_datatype_definition(word, dl.DataOneOf((dl.Literal("5", "xsd:integer"),)))
+    facts.assert_data("a", word, dl.Literal("x", word))
+    assert parse_owl_functional(to_owl_functional(data, facts)) == (data, facts)
 
 
 # --------------------------------------------------------------------------- #
@@ -425,7 +453,7 @@ def test_the_keyword_set_covers_every_keyword_the_class_expression_reader_dispat
 ADVERSARIAL_NAMES = (
     MANCHESTER_KEYWORDS + TOP_AND_BOTTOM + HAS_NO_SCHEME_AND_A_BRACKET + BUILTIN_DATATYPE_NAMES + [
         f"<{OWL}Thing>", "xsd:integer", "rdfs:Literal", "a b", "A and B", "a>b", "a<b", 'a"b', "a=b", "a.b", "a:", "", "3",
-        "_:x", "a\tb", "http://x.org/a", "http://x.org/a,b", "<http://x.org/a>", "urn:x", "x:y", "1.5", "-3",
+        "_:x", "a#b", "#", "#a", "ex:a#b", "http://x.org/a#b", "a\tb", "http://x.org/a", "http://x.org/a,b", "<http://x.org/a>", "urn:x", "x:y", "1.5", "-3",
         "1e5", "0x10", "A not B", "r some B", "r value a", "ObjectUnionOf", "ObjectOneOf", "Annotation",
         "DataOneOf", "ObjectInverseOf", "Declaration", "a⊓b", "¬a", "⊤", "⊥", "∃", "a⁻", "≥", "x⊑y", "A.B",
         "owl:topObjectProperty", "owl:bottomObjectProperty", "=", "≠",

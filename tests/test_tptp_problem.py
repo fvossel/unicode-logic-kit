@@ -249,10 +249,17 @@ class TestR1NoChangeForAlreadyLegalNames:
             [], Atom("P", [Constant(name)]))
         assert mapping.term[name] == name
 
-    @pytest.mark.parametrize("name", ["Human", "Mortal", "hasBond", "BDouble"])
+    @pytest.mark.parametrize("name", ["Human", "Mortal", "BDouble"])
     def test_predicate_names_are_identity_mapped(self, name):
         _, mapping = generate_tptp_problem_with_mapping([], Atom(name, [_A]))
         assert mapping.predicate[name] == name
+
+    def test_a_legal_name_in_the_other_case_is_written_as_before_and_mapped_to_what_it_reads_back_as(self):
+        # hasBond(Alice) is written hasBond(alice), as Node.to_tptp writes it, and that text
+        # reads back as HasBond(alice): these are the keys the way back needs.
+        text, mapping = generate_tptp_problem_with_mapping([], Atom("hasBond", [Constant("Alice")]))
+        assert "hasBond(alice)" in text
+        assert (mapping.predicate, mapping.term) == ({"hasBond": "HasBond"}, {"Alice": "alice"})
 
     def test_single_letter_constant_is_not_touched(self):
         # A single-letter constant is legal TPTP (lower_word: [a-z][...]*)

@@ -28,6 +28,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from ..fol._fol_nodes import kit_name_of_z3_symbol, z3_variable_name
 from ..fol._msfl_nodes import sort_axioms
 from ..fol.nodes import Node, Z3Env
+from ._deep import reads_deep_formulas
 from z3 import Solver, sat, unsat, Not
 
 
@@ -138,6 +139,7 @@ def _add_sort_axioms(solver: Solver, *formulas: Node, env: Optional[Z3Env] = Non
         solver.add(axiom.to_z3(env) if env is not None else axiom.to_z3())
 
 
+@reads_deep_formulas
 def is_satisfiable(formula: Node, timeout: int = 10000) -> bool:
     """Return True if the formula has a model (Z3 reports sat).
 
@@ -156,6 +158,7 @@ def is_satisfiable(formula: Node, timeout: int = 10000) -> bool:
     return solver.check() == sat
 
 
+@reads_deep_formulas
 def is_valid(formula: Node, timeout: int = 10000) -> bool:
     """Return True if the formula is valid, i.e. its negation is unsatisfiable.
 
@@ -179,6 +182,7 @@ def is_valid(formula: Node, timeout: int = 10000) -> bool:
     return solver.check() == unsat
 
 
+@reads_deep_formulas
 def get_model(formula: Node, timeout: int = 10000):
     """Return a satisfying assignment as a dict, or None if unsat/unknown.
 

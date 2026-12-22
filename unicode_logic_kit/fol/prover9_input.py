@@ -165,6 +165,17 @@ a given input means). Only the 3-argument ``op(...)`` form is read; Prover9's
 2-argument ``op(type, symbol)`` shorthand (valid only for ``type="ordinary"``)
 is a malformed-arity refusal here.
 
+Commands: outside a list a Prover9 file holds commands, not formulas. This reader reads
+``set`` / ``clear`` / ``assign`` and the term orderings (``lex``, ``function_order``,
+``predicate_order``), which steer the search and say nothing about the formulas, ``op`` as
+above, and the conditional input ``if(NAME). … end_if.`` as Prover9 does: a block
+``if(Prover9).`` belongs to the file and a block ``if(Mace4).`` is skipped (files saved by
+the Prover9 GUI hold their options in such blocks). Every other command (``redeclare``,
+``skolem``, ``assoc_comm``, a list of another kind such as ``list(weights)``) is refused by
+name. The kit also reads a bare formula outside a list, which Prover9 does not; a statement
+that calls a command word there is that command and never such a formula. Inside a list
+the same words are ordinary names.
+
 Public API: :func:`parse_prover9` (a single formula; a trailing ``.`` is accepted).
 """
 
@@ -1128,18 +1139,34 @@ def _transform_tree(tree, transformer):
 # it ends no statement (LADR reads quoted text raw). A quote is a pair; an odd number of them is refused.
 _P9_COMMENT_RE = re.compile(r'("[^"]*")|%[^\r\n]*')
 _P9_STATEMENT_RE = re.compile(r'(?:"[^"]*"|[^."])*(?:\.[0-9](?:"[^"]*"|[^."])*)*\.', re.DOTALL)
-# A top-level directive is ``set``/``clear``/``assign``/``op`` applied with parens.
-_P9_DIRECTIVES = frozenset({"set", "clear", "assign", "op"})
+# A top-level directive is one of these applied with parens. All but ``op`` steer the search
+# and are skipped.
+_P9_DIRECTIVES = frozenset({
+    "set", "clear", "assign", "op", "lex", "function_order", "predicate_order"})
+#: The commands of a Prover9 file this reader does not read, and what each one is.
+_P9_OTHER_COMMANDS = {
+    "redeclare": "it gives an operator another spelling, which this reader's grammar has not",
+    "skolem": "it declares symbols as Skolem symbols",
+    "assoc_comm": "it makes a function associative and commutative, which no formula says",
+    "commutative": "it makes a function commutative, which no formula says",
+    "list": "it opens a list that does not hold formulas (weights, actions, ...)",
+    "terms": "it opens a list of terms",
+    "clauses": "it opens a list of clauses; this reader reads formulas(...) lists",
+}
+#: ``if(NAME)`` opens a block for the program of that name, and which names Prover9 itself
+#: includes and leaves out.
+_P9_CONDITION_RE = re.compile(r"^if\s*\(\s*\"?([A-Za-z_][A-Za-z0-9_]*)\"?\s*\)$")
+_P9_PROGRAMS = {"Prover9": True, "Mace4": False}
 _P9_HEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _P9_FORMULAS_RE = re.compile(r"^formulas\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$")
-_P9_FORMULAS_CALL_RE = re.compile(r"^formulas\s*\(")
+
 _P9_VARIABLE_FLAG_RE = re.compile(r"^(set|clear)\s*\(\s*prolog_style_variables\s*\)$")
 
 
-def _formulas_header_arguments(body: str) -> int:
-    """The number of arguments of ``body`` when it is ONE call ``formulas( ... )`` that ends
+def _call_arguments(body: str) -> int:
+    """The number of arguments of ``body`` when it is ONE call ``name( ... )`` that ends
     with the statement, else ``0`` (a call whose parenthesis is never closed counts as ``1``: it is
-    a header that is not well formed).
+    a command or header that is not well formed).
 
     A list header has exactly one argument, so INSIDE a list a statement that is a call of
     ``formulas`` with two or more is an atom (``formulas(alpha, beta)``, which Prover9 reads there
@@ -1149,7 +1176,7 @@ def _formulas_header_arguments(body: str) -> int:
     (Prover9 stops at it with "Unrecognized command or list"; :func:`_statement_kind`). Quoted
     symbols and nested parentheses are skipped when the arguments are counted.
     """
-    start = _P9_FORMULAS_CALL_RE.match(body)
+    start = _P9_HEAD_RE.match(body)
     if start is None:
         return 0
     depth, arguments, quoted = 0, 1, False
@@ -1172,21 +1199,64 @@ def _formulas_header_arguments(body: str) -> int:
 
 def _statement_kind(body: str, in_list: bool) -> str:
     """What one statement of a file is: ``"directive"`` (``set``, ``clear``, ``assign``,
-    ``op`` outside every list), ``"header"`` (``formulas(NAME)``, the call with ONE argument; also
+    ``op``, a term ordering outside every list), ``"if"`` and ``"end_if"`` (conditional input
+    outside every list), ``"unread command"`` (another command of Prover9 outside every
+    list), ``"header"`` (``formulas(NAME)``, the call with ONE argument; also
     a call with more arguments outside every list, which is a header that is not well formed),
     ``"end"`` (``end_of_list``) or ``"formula"`` (inside a list ``formulas(alpha, beta)`` is one:
     an atom)."""
     head_m = _P9_HEAD_RE.match(body)
     head = head_m.group(1) if head_m else None
-    if not in_list and head in _P9_DIRECTIVES:
-        return "directive"
+    if not in_list:
+        if head in _P9_DIRECTIVES:
+            return "directive"
+        if body == "end_if":
+            return "end_if"
+        # A bare formula may start with such a word too (``list(a) -> p``): the command is
+        # the statement that is one call of it.
+        if (head == "if" or head in _P9_OTHER_COMMANDS) and _call_arguments(body):
+            return "if" if head == "if" else "unread command"
     if head == "formulas":
-        arguments = _formulas_header_arguments(body)
+        arguments = _call_arguments(body)
         if arguments == 1 or (arguments > 1 and not in_list):
             return "header"
     if body == "end_of_list":
         return "end"
     return "formula"
+
+
+def _included_statements(statements: list) -> list:
+    """``statements`` without the conditional input Prover9 leaves out, and without the
+    ``if(...)`` / ``end_if`` commands themselves (see the module docstring)."""
+    kept, in_list = [], False
+    condition = None                    # the program of the open block
+    for body in statements:
+        kind = _statement_kind(body, in_list)
+        if kind == "if":
+            name = _P9_CONDITION_RE.match(body)
+            if name is None or name.group(1) not in _P9_PROGRAMS:
+                raise Prover9ParsingError(
+                    f"SYNTAX_ERROR: the conditional input {body!r} is not supported: this "
+                    "reader knows the programs Prover9 and Mace4")
+            if condition is not None:
+                raise Prover9ParsingError(
+                    f"SYNTAX_ERROR: {body!r} inside a block 'if({condition})' that is still "
+                    "open: nested conditional input is not supported")
+            condition = name.group(1)
+            continue
+        if kind == "end_if":
+            if condition is None:
+                raise Prover9ParsingError("SYNTAX_ERROR: 'end_if.' without an open 'if(...)'")
+            condition = None
+            continue
+        if kind in ("header", "end"):
+            in_list = kind == "header"
+        if condition is None or _P9_PROGRAMS[condition]:
+            kept.append(body)
+    if condition is not None:
+        raise Prover9ParsingError(
+            f"SYNTAX_ERROR: 'if({condition})' is not closed by 'end_if.'")
+    return kept
 
 
 def _prolog_style_of(statements: list) -> bool:
@@ -1214,7 +1284,8 @@ def _prolog_style_of(statements: list) -> bool:
 def parse_prover9_problem(text: str) -> list:
     """Parse a whole Prover9 / LADR input file into a list of :class:`Prover9Formula`.
 
-    Reads ``set`` / ``clear`` / ``assign`` directives (recognised and skipped),
+    Reads ``set`` / ``clear`` / ``assign`` directives and term orderings (recognised and
+    skipped), the conditional input ``if(NAME). … end_if.`` as Prover9 does,
     ``op(precedence, type, symbol)`` directives (recognised and, when the
     declared operator is genuinely new, applied to every formula parsed after
     it — see the module docstring's "op(...) declarations" section for exactly
@@ -1252,8 +1323,9 @@ def parse_prover9_problem(text: str) -> list:
     Raises:
         Prover9ParsingError: if the text is not a well-formed Prover9 problem (within
             the supported subset; an individual formula is parsed by
-            :func:`parse_prover9`), or an ``op(...)`` directive is malformed or
-            refused.
+            :func:`parse_prover9`), an ``op(...)`` directive is malformed or
+            refused, or the file uses a command this reader does not read (see the
+            module docstring).
     """
     stripped = _P9_COMMENT_RE.sub(lambda m: m.group(1) or "", text)
     if stripped.count('"') % 2:
@@ -1269,6 +1341,7 @@ def parse_prover9_problem(text: str) -> list:
         body = match.group(0).strip()[:-1].strip()   # drop the terminating '.'
         if body:
             statements.append(body)
+    statements = _included_statements(statements)
     prolog_style = _prolog_style_of(statements)
     records = []
     role = None          # the open formulas(...) list name, or None at top level
@@ -1283,6 +1356,11 @@ def parse_prover9_problem(text: str) -> list:
                 active_ops = active_ops + tuple(new_ops)
                 _build_custom_grammar(active_ops)  # validates now; result is cached
             continue                                  # top-level flag/op directive: skip
+        if kind == "unread command":
+            command = _P9_HEAD_RE.match(body).group(1)
+            raise Prover9ParsingError(
+                f"SYNTAX_ERROR: the Prover9 command {body!r} is not supported by this reader: "
+                f"{_P9_OTHER_COMMANDS[command]}")
         if kind == "header":
             list_m = _P9_FORMULAS_RE.match(body)
             if not list_m:

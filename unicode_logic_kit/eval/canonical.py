@@ -14,7 +14,13 @@ difference:
       renamed to a deterministic scheme (``q0``, ``q1``, … — a single lowercase
       letter plus digits, which is a valid VARIABLE token and therefore
       round-trips through the parser; underscores are deliberately avoided
-      because they do not round-trip). The rename is capture-safe.
+      because they do not round-trip). The rename is capture-safe. In IF logic a
+      binder that takes the name of a variable in scope is not renamed apart from
+      it: it OVERWRITES the value, and a slashed quantifier below it could see the
+      old one if it had a name of its own (``∀x ∃y (x = y ∧ ∀x ∃z/{y} z = y)`` is
+      false over two individuals, and true with ``∀u`` for the second ``∀x``). Such
+      a binder keeps sharing the name, so two formulas match only when they
+      overwrite the same variables.
 
   (b) COMMUTATIVITY + ASSOCIATIVITY of the commutative connectives: classical
       And, Or, Iff, Xor and fuzzy WeakConjunction, WeakDisjunction,
@@ -25,14 +31,20 @@ difference:
       so ``P(alice) ∧ P(bob)`` keeps both — are de-duplicated (``P ∧ P`` → ``P``)
       ONLY for the IDEMPOTENT connectives — classical And/Or and fuzzy WeakConjunction (min)
       / WeakDisjunction (max), where ``a ⋆ a ≡ a`` makes removal
-      equivalence-preserving. The remaining commutative connectives are NOT
+      equivalence-preserving. Under team semantics ``∨`` splits the team, and
+      ``a ∨ a ≡ a`` holds only for an operand without a dependence atom and without
+      a slashed quantifier (``=(x) ∨ =(x)`` says "at most two values", ``=(x)`` "one
+      value"), so a disjunct that has one stays as often as it occurs. The remaining commutative connectives are NOT
       idempotent (``P ⊕ P ≡ ⊥``, ``P ↔ P ≡ ⊤``, and the Łukasiewicz strong
       conjunction/disjunction t-norm/t-conorm), so their repeated operands are
       kept intact; only flatten + sort applies to them. Implies and
       LukImplication are NOT commutative, so their operand order is preserved.
 
   (c) DOUBLE NEGATION: ``Not(Not(x))`` → ``x`` and ``LukNegation(LukNegation(x))``
-      → ``x`` (Łukasiewicz negation is involutive: 1−(1−x)=x).
+      → ``x`` (Łukasiewicz negation is involutive: 1−(1−x)=x). The graded evaluators
+      also read the fuzzy connectives with the Gödel and the product t-norm, whose
+      negation is not involutive (``¬¬0.5`` is 1 there): with ``tnorm=`` naming one of
+      them a double fuzzy negation is kept.
 
 It does NOT perform distributivity, CNF/DNF conversion, or any full
 logical-equivalence decision. ``canonicalize`` is a normal form for EXACTLY the
@@ -49,7 +61,8 @@ REQUIRED INVARIANTS (each is exercised by tests/test_canonical.py):
      ``canonicalize(f)``.
   P4 comm/assoc-invariance: reordering or reassociating the operands of the
      commutative connectives does not change the result.
-  P5 double-negation: ``canonicalize(¬¬f) == canonicalize(f)``.
+  P5 double-negation: ``canonicalize(¬¬f) == canonicalize(f)`` (for a fuzzy ``¬``: with
+     a t-norm whose negation is involutive, as the default is).
 
 Implementation note on the alpha-vs-sort ordering interplay: the operand sort
 key must be invariant under bound-variable renaming, otherwise sorting and
@@ -71,7 +84,8 @@ value. Two operands that differ in any of them are two operands, never one.
 
 Which binders are encoded by position (and so renamed by the final pass, P3):
 Quantifier, SortedQuantifier, Lambda, Count, Cardinality, SortedCount,
-SortedCardinality and SlashedExists (with the names of its slash set). Which are
+SortedCardinality and SlashedExists (with the names of its slash set; in the scope of
+IF logic also with the variable the binder overwrites, see (a)). Which are
 encoded by NAME: every other binder — SecondOrderQuantifier (its bound predicate
 name is an ordinary field) and the hybrid binder Down (its bound state variable is
 a Nominal, recorded by its name) — and any binder added to the kit later until it
@@ -82,7 +96,7 @@ extend to them.
 """
 
 import dataclasses
-from typing import Any, List
+from typing import Any, FrozenSet, List, NamedTuple, Tuple, Type
 
 from unicode_logic_kit.fol.nodes import (
     Node, Variable,
@@ -95,6 +109,8 @@ from unicode_logic_kit.fol.nodes import (
     Lambda, LambdaVar,
     free_variables,
 )
+from unicode_logic_kit.fol.simplify_check import is_flat
+from unicode_logic_kit.semantics.tnorm import get_tnorm
 
 
 # Commutative connective classes: associative + commutative, so their operand
@@ -116,10 +132,28 @@ _COMMUTATIVE = (
 #   StrongConjunction       (⊗): x⊗x = max{0,2x−1} ≢ x
 # Removing a duplicate from any of these would change the truth value, breaking
 # the equivalence-preservation invariant P1.
+# (∨ is idempotent only for a FLAT operand. Under team semantics it splits the team, and an
+# operand with a dependence atom or a slashed quantifier may hold of two parts of a team and not
+# of the team: =(x) ∨ =(x) says "at most two values" and =(x) "one value".)
 _IDEMPOTENT = (And, Or, WeakConjunction, WeakDisjunction)
 
-# Involutive negations: ``op(op(x)) == x``.
-_INVOLUTIVE_NEG = (Not, LukNegation)
+
+def _sees_overwritten(binder: Node) -> bool:
+    """Whether the value that ``binder`` overwrites can matter: a slashed quantifier is in it.
+
+    The witness of ``∃z/{y}`` may depend on every variable in scope outside the slash, used
+    or not, and does not see the value that ``z`` had before. Under any other formula of the
+    kit the truth of a body depends on its free variables alone, and an overwritten value is
+    gone for good.
+    """
+    return any(isinstance(n, SlashedExists) for n in binder.walk())
+
+
+# Involutive negations: ``op(op(x)) == x``. LukNegation is one when its t-norm says so.
+def _involutive_negations(tnorm: str) -> tuple:
+    """The negation classes ``op`` with ``op(op(x)) == x`` when fuzzy nodes are read by ``tnorm``."""
+    neg = get_tnorm(tnorm).neg
+    return (Not, LukNegation) if neg(neg(0.5)) == 0.5 else (Not,)
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +207,19 @@ def _fresh_canonical_name(counter: list, avoid) -> str:
     return name
 
 
+def _canonical_variable(binder: Node, name: str, var_env: dict, counter: list,
+                        avoid) -> Variable:
+    """The canonical variable of ``binder``, which binds ``name``.
+
+    A new name, except where the binder overwrites a variable that is in scope and a slashed
+    quantifier below could tell: then the binder goes on sharing the (canonical) name of the
+    variable it overwrites.
+    """
+    if (name in var_env or name in avoid) and _sees_overwritten(binder):
+        return var_env.get(name, Variable(name))
+    return Variable(_fresh_canonical_name(counter, avoid))
+
+
 def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> Node:
     """Recurse, rewriting bound occurrences per the two environments.
 
@@ -189,13 +236,13 @@ def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> No
         return lam_env.get(node.name, node)
 
     if isinstance(node, Quantifier):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return Quantifier(node.type, fresh, _alpha(node.formula, inner, lam_env, counter, avoid))
 
     if isinstance(node, SortedQuantifier):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return SortedQuantifier(
@@ -213,28 +260,28 @@ def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> No
     # additionally carries the op code and the symbolic bound n, both copied
     # verbatim — neither contains a variable). They rename like a quantifier.
     if isinstance(node, Count):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return Count(node.op, node.n, fresh,
                      _alpha(node.formula, inner, lam_env, counter, avoid))
 
     if isinstance(node, Cardinality):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return Cardinality(fresh, _alpha(node.formula, inner, lam_env, counter, avoid))
 
     # The sorted counterparts bind a Variable too; the sort string is copied verbatim.
     if isinstance(node, SortedCount):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return SortedCount(node.op, node.n, fresh, node.sort,
                            _alpha(node.formula, inner, lam_env, counter, avoid))
 
     if isinstance(node, SortedCardinality):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         inner = dict(var_env)
         inner[node.variable.name] = fresh
         return SortedCardinality(fresh, node.sort,
@@ -245,7 +292,7 @@ def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> No
     # binders' canonical renames (looked up in var_env), so alpha-variant slash
     # annotations canonicalize identically.
     if isinstance(node, SlashedExists):
-        fresh = Variable(_fresh_canonical_name(counter, avoid))
+        fresh = _canonical_variable(node, node.variable.name, var_env, counter, avoid)
         slashed = tuple(var_env[n].name if n in var_env else n
                         for n in node.slashed)
         inner = dict(var_env)
@@ -262,6 +309,13 @@ def _alpha(node: Node, var_env: dict, lam_env: dict, counter: list, avoid) -> No
 # ---------------------------------------------------------------------------
 # Structural canonicalization (comm/assoc/dedupe/double-negation)
 # ---------------------------------------------------------------------------
+
+class _Reading(NamedTuple):
+    """What the structural pass needs to know about the whole formula."""
+
+    free: FrozenSet[str]                        #: the names free in it
+    involutive: Tuple[Type[Node], ...]          #: the negations that cancel in pairs
+
 
 def _flatten(node: Node, cls: type) -> List[Node]:
     """Collect the operands of a maximal same-class commutative chain.
@@ -281,7 +335,7 @@ def _flatten(node: Node, cls: type) -> List[Node]:
     return out
 
 
-def _canon_operands(node: Node, cls: type, levels: dict) -> List[Node]:
+def _canon_operands(node: Node, cls: type, levels: dict, reading: _Reading) -> List[Node]:
     """Return the canonicalized operands of a commutative ``cls`` group.
 
     Flattens the raw chain, canonicalizes each operand (threading the enclosing
@@ -295,7 +349,7 @@ def _canon_operands(node: Node, cls: type, levels: dict) -> List[Node]:
     """
     out: List[Node] = []
     for raw in _flatten(node, cls):
-        canon = _structural(raw, levels)
+        canon = _structural(raw, levels, reading)
         if isinstance(canon, cls):
             out.extend(_flatten(canon, cls))
         else:
@@ -354,7 +408,7 @@ def _loose_fields(node: Node, skip: tuple = ()) -> List[str]:
     return tokens
 
 
-def _sort_key(operand: Node, levels: dict) -> tuple:
+def _sort_key(operand: Node, levels: dict, free: FrozenSet[str]) -> tuple:
     """Deterministic sort key, invariant under bound-variable renaming AND under
     commutative reordering of sibling operands, and equal for two operands ONLY
     when they are the same formula up to the names of their bound variables.
@@ -376,6 +430,11 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
         index assigned in binder-encounter order;
       * a genuinely free variable is encoded by its name (such variables are not
         renamed by canonicalize, so the name is already stable).
+
+    A binder that overwrites a variable in scope above a slashed quantifier is a different
+    formula from one that does not (see :func:`_sees_overwritten`), so the variable it
+    overwrites is encoded as well, in the same way; ``free`` is the set of names free in the
+    whole formula, which are in scope everywhere.
 
     Because the key depends on no renamable name, the ordering is identical
     across passes (P2) and identical for any alpha-variant of the input (P3).
@@ -404,6 +463,16 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
     detail: List[str] = []
     local_depth = [0]  # monotonic binder counter; immune to shadowing
 
+    def overwritten(binder: Node, local: dict) -> List[str]:
+        name = binder.variable.name
+        if not _sees_overwritten(binder):
+            return []
+        if name in local:
+            return [f"overwrites b{local[name]}"]
+        if name in levels:
+            return [f"overwrites L{levels[name]}"]
+        return [f"overwrites v:{name}"] if name in free else []
+
     def rec(n: Node, local: dict) -> None:
         cls_name = type(n).__name__
         if isinstance(n, (Variable, LambdaVar)):
@@ -426,6 +495,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             sort = getattr(n, "sort", "")
             skeleton.append(f"Q{n.type}:{sort}")
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula")))
             rec(n.formula, inner)
             return
@@ -446,6 +516,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             # the key stays invariant under bound-variable renaming (P3).
             skeleton.append(f"CNT{n.op}:{n.n.value}")
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula")))
             detail.append(f"n={_plain(n.n.value)}")
             rec(n.formula, inner)
@@ -456,6 +527,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             local_depth[0] += 1
             skeleton.append("CARD")
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula")))
             rec(n.formula, inner)
             return
@@ -466,6 +538,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             # op, n AND sort are all significant and non-renamable.
             skeleton.append(f"SCNT{n.op}:{n.n.value}:{n.sort}")
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula")))
             detail.append(f"n={_plain(n.n.value)}")
             rec(n.formula, inner)
@@ -476,6 +549,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             local_depth[0] += 1
             skeleton.append(f"SCARD:{n.sort}")
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula")))
             rec(n.formula, inner)
             return
@@ -496,6 +570,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
             local_depth[0] += 1
             skeleton.append("SLEX:" + ",".join(enc))
             detail.append(cls_name)
+            detail.extend(overwritten(n, local))
             detail.extend(_loose_fields(n, ("variable", "formula", "slashed")))
             detail.append(f"slashed#{len(enc)}")
             detail.extend(enc)
@@ -532,7 +607,7 @@ def _sort_key(operand: Node, levels: dict) -> tuple:
 # name-based capture entirely.
 
 
-def _structural(node: Node, levels: dict) -> Node:
+def _structural(node: Node, levels: dict, reading: _Reading) -> Node:
     """Apply comm/assoc/dedupe and double-negation, bottom-up.
 
     ``levels`` maps each variable bound by an ENCLOSING binder to that binder's
@@ -544,17 +619,17 @@ def _structural(node: Node, levels: dict) -> Node:
     commutative groups are flattened, their operands sorted by ``_sort_key`` and
     (for the idempotent connectives only) de-duplicated, and the group is rebuilt
     left-folded. Bound-variable renaming is deferred to a single final pass (see
-    ``canonicalize``).
+    ``canonicalize``). ``reading`` says what holds of the whole formula.
     """
     # Double negation: collapse op(op(x)) for the involutive negations.
-    for neg_cls in _INVOLUTIVE_NEG:
+    for neg_cls in reading.involutive:
         if isinstance(node, neg_cls) and isinstance(node.formula, neg_cls):
-            return _structural(node.formula.formula, levels)
+            return _structural(node.formula.formula, levels, reading)
 
     if isinstance(node, _COMMUTATIVE):
         cls = type(node)
-        operands = _canon_operands(node, cls, levels)
-        operands.sort(key=lambda op: _sort_key(op, levels))
+        operands = _canon_operands(node, cls, levels, reading)
+        operands.sort(key=lambda op: _sort_key(op, levels, reading.free))
         if isinstance(node, _IDEMPOTENT):
             # Dedupe operands ONLY for the idempotent connectives (∧ ∨ and fuzzy
             # min/max), where P ⋆ P ≡ P makes removal equivalence-preserving.
@@ -566,8 +641,8 @@ def _structural(node: Node, levels: dict) -> Node:
             seen: set = set()
             deduped: List[Node] = []
             for op in operands:
-                key = _sort_key(op, levels)
-                if key not in seen:
+                key = _sort_key(op, levels, reading.free)
+                if key not in seen or (cls is Or and not is_flat(op)):
                     seen.add(key)
                     deduped.append(op)
             operands = deduped
@@ -585,54 +660,58 @@ def _structural(node: Node, levels: dict) -> Node:
     if isinstance(node, Quantifier):
         inner = dict(levels)
         inner[node.variable.name] = next_level
-        return Quantifier(node.type, node.variable, _structural(node.formula, inner))
+        return Quantifier(node.type, node.variable, _structural(node.formula, inner, reading))
     if isinstance(node, SortedQuantifier):
         inner = dict(levels)
         inner[node.variable.name] = next_level
         return SortedQuantifier(node.type, node.variable, node.sort,
-                                _structural(node.formula, inner))
+                                _structural(node.formula, inner, reading))
     if isinstance(node, Lambda):
         inner = dict(levels)
         inner[_scope_name(node.param)] = next_level
-        return Lambda(node.param, _structural(node.body, inner))
+        return Lambda(node.param, _structural(node.body, inner, reading))
     if isinstance(node, Count):
         inner = dict(levels)
         inner[node.variable.name] = next_level
         return Count(node.op, node.n, node.variable,
-                     _structural(node.formula, inner))
+                     _structural(node.formula, inner, reading))
     if isinstance(node, Cardinality):
         inner = dict(levels)
         inner[node.variable.name] = next_level
-        return Cardinality(node.variable, _structural(node.formula, inner))
+        return Cardinality(node.variable, _structural(node.formula, inner, reading))
     if isinstance(node, SortedCount):
         inner = dict(levels)
         inner[node.variable.name] = next_level
         return SortedCount(node.op, node.n, node.variable, node.sort,
-                           _structural(node.formula, inner))
+                           _structural(node.formula, inner, reading))
     if isinstance(node, SortedCardinality):
         inner = dict(levels)
         inner[node.variable.name] = next_level
         return SortedCardinality(node.variable, node.sort,
-                                 _structural(node.formula, inner))
+                                 _structural(node.formula, inner, reading))
     if isinstance(node, SlashedExists):
         inner = dict(levels)
         inner[node.variable.name] = next_level
         return SlashedExists(node.variable, node.slashed,
-                             _structural(node.formula, inner))
+                             _structural(node.formula, inner, reading))
 
     # Any other node (Implies, LukImplication, Not/LukNegation without a nested
     # negation, Contrast, Measure, atoms, terms, Application): keep its shape,
     # recursing structurally into the children. Operand order of the
     # non-commutative connectives is thereby preserved.
-    return node.map_children(lambda c: _structural(c, levels))
+    return node.map_children(lambda c: _structural(c, levels, reading))
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def canonicalize(node: Node) -> Node:
+def canonicalize(node: Node, *, tnorm: str = "lukasiewicz") -> Node:
     """Return the canonical form of ``node`` (see the module docstring).
+
+    ``tnorm`` is the t-norm the fuzzy connectives of ``node`` are read with (as for
+    :func:`~unicode_logic_kit.semantics.fuzzy.evaluate`): it decides whether a double fuzzy
+    negation cancels, and matters for no other formula.
 
     The result is logically equivalent to ``node`` (P1) and quotients out
     exactly alpha-renaming (P3), commutativity/associativity (P4), operand
@@ -644,10 +723,13 @@ def canonicalize(node: Node) -> Node:
     single ``_alpha_normalize`` pass assigns canonical bound-variable names over
     the now-stable structure.
     """
-    return _alpha_normalize(_structural(node, {}))
+    reading = _Reading(frozenset(v.name for v in free_variables(node)),
+                       _involutive_negations(tnorm))
+    return _alpha_normalize(_structural(node, {}, reading))
 
 
-def exact_match(pred: Node, ref: Node, canonical: bool = True) -> bool:
+def exact_match(pred: Node, ref: Node, canonical: bool = True, *,
+                tnorm: str = "lukasiewicz") -> bool:
     """Return whether ``pred`` matches ``ref``.
 
     When ``canonical`` is True (the default), the comparison is up to canonical
@@ -656,8 +738,9 @@ def exact_match(pred: Node, ref: Node, canonical: bool = True) -> bool:
     operands, and double negation do not cause a mismatch. When ``canonical`` is
     False, the comparison is raw structural equality (``pred == ref``); because
     the nodes are frozen and hashable with tuple-normalized argument lists, this
-    already ignores list-vs-tuple construction but nothing else.
+    already ignores list-vs-tuple construction but nothing else. ``tnorm`` is that of
+    :func:`canonicalize`.
     """
     if canonical:
-        return canonicalize(pred) == canonicalize(ref)
+        return canonicalize(pred, tnorm=tnorm) == canonicalize(ref, tnorm=tnorm)
     return pred == ref

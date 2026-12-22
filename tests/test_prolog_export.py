@@ -352,7 +352,7 @@ def test_formula_to_prolog_program_splits_on_the_outer_conjunction():
     from unicode_logic_kit.fol.nodes import free_variables
     a = Variable("a")
     fact = Atom("Carbon", [Constant("c1")])
-    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Atomic", [a])))
+    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Organic", [a])))
     program_text = formula_to_prolog_program(And(fact, rule))
 
     lines = program_text.splitlines()
@@ -366,7 +366,7 @@ def test_formula_to_prolog_program_splits_on_the_outer_conjunction():
 def test_formula_to_prolog_program_also_accepts_a_plain_iterable():
     a = Variable("a")
     fact = Atom("Carbon", [Constant("c1")])
-    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Atomic", [a])))
+    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Organic", [a])))
     from_and = formula_to_prolog_program(And(fact, rule))
     from_list = formula_to_prolog_program([fact, rule])
     assert from_and == from_list
@@ -380,7 +380,7 @@ def test_formula_to_prolog_program_names_which_clause_failed():
     fact = Atom("Fact", [Constant("a")])
     bad = Atom("lowercase", [Constant("x")])
     a = Variable("a")
-    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Atomic", [a])))
+    rule = Quantifier("∀", a, Implies(Atom("Carbon", [a]), Atom("Organic", [a])))
 
     with pytest.raises(PrologExportError) as excinfo:
         formula_to_prolog_program([fact, bad, rule])
@@ -641,3 +641,28 @@ def test_a_real_swipl_confirms_the_naf_disagreement_case(tmp_path):
     out = _run_swipl_query(
         full_program, "(p(a) -> writeln(yes) ; writeln(no))", tmp_path)
     assert out.splitlines()[:1] == ["yes"]
+
+
+@pytest.mark.skipif(_SWIPL is None, reason="swipl not found on PATH or in WSL")
+def test_a_real_swipl_agrees_on_a_variable_that_only_the_negated_goal_uses(tmp_path):
+    """``Person(x) ∧ ¬∃y Parent(x, y) → Childless(x)`` with the complete facts person(a),
+    person(b), parent(a, b): a has a child and b has none, so childless is exactly b."""
+    x, y = Variable("x"), Variable("y")
+    node = Implies(
+        And(Not(Quantifier("∃", y, Atom("Parent", [x, y]))), Atom("Person", [x])),
+        Atom("Childless", [x]))
+    clause = formula_to_prolog_clause(node, negation_as_failure="classical")
+    out = _run_swipl_query(
+        "person(a).\nperson(b).\nparent(a, b).\n" + clause,
+        "findall(X, childless(X), Xs), writeln(Xs)", tmp_path)
+    assert out.splitlines()[:1] == ["[b]"]
+
+
+@pytest.mark.skipif(_SWIPL is None, reason="swipl not found on PATH or in WSL")
+def test_a_real_swipl_reads_an_escaped_name_as_the_name(tmp_path):
+    """A line feed, a tab, a control character, a quote and a backslash in a name."""
+    name = "a\n\t\x01'\\b"
+    fact = formula_to_prolog_clause(Atom("P", [Constant(name)]))
+    out = _run_swipl_query(
+        fact, "p(X), atom_codes(X, Codes), writeln(Codes)", tmp_path)
+    assert out.splitlines()[:1] == ["[97,10,9,1,39,92,98]"]

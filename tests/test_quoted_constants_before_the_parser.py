@@ -88,7 +88,7 @@ class TestTheLatexReaderRefusesAQuote:
     @pytest.mark.parametrize("text, what_the_substitutions_make_of_it", [
         ("P('John  Doe')", "P('John Doe')"),       # two spaces collapse to one
         ("P('a\\_b')", "P('a_b')"),                 # \_ becomes _
-        ("P('f{x}')", "P('fx')"),                   # braces are stripped
+        ("P('f{x}')", "P('f x')"),                  # braces between two names are a space
     ])
     def test_control_without_the_refusal_the_name_would_change(
             self, monkeypatch, text, what_the_substitutions_make_of_it):
@@ -506,61 +506,65 @@ class TestTranslate:
 
 
 class TestTheTextTheOtherToolsCanRead:
-    """``_text_of`` renders a translated node as text another tool can read, as
+    """``_readable_texts`` renders a translated node as text another tool can read, as
     the same formula. Each way out of it is reached by a node a translation can
     hold, so none of the code is dead."""
 
-    def test_a_constant_of_a_one_letter_name_reads_back_as_itself_at_the_first_spelling(self, tools):
+    def test_a_constant_of_a_one_letter_name_reads_back_as_itself_at_the_first_spelling(self):
         node = Atom("P", [Constant("a")])
-        text = tools._text_of(node)
-        assert text == "P('a')"
-        assert api.parse_any(text).formula == node
+        written = api._readable_texts([node])
+        assert written.texts == ("P('a')",) and written.notes() == {}
+        assert api.parse_any(written.texts[0]).formula == node
 
-    def test_a_constant_of_an_upper_case_name_reads_back_as_itself(self, tools):
+    def test_a_constant_of_an_upper_case_name_reads_back_as_itself(self):
         node = Atom("P", [Constant("Alice"), Constant("John Doe")])
-        text = tools._text_of(node)
-        assert text == "P('Alice', 'John Doe')"
-        assert api.parse_any(text).formula == node
+        written = api._readable_texts([node])
+        assert written.texts == ("P('Alice', 'John Doe')",) and written.notes() == {}
+        assert api.parse_any(written.texts[0]).formula == node
 
-    def test_a_bound_variable_named_like_a_constant_is_renamed_to_read_back(self, tools):
+    def test_a_bound_variable_named_like_a_constant_is_renamed_to_read_back(self):
         # ∀hasChild is refused (a binder is one letter and digits). Renamed to
-        # q0, the formula is the same formula up to the name of the binder.
+        # q0, the formula is the same formula up to the name of the binder, so
+        # there is nothing to tell the reader.
         h = Variable("hasChild")
-        node = Quantifier("∀", h, Atom("P", [h]))
-        assert tools._text_of(node) == "∀q0 P(q0)"
+        written = api._readable_texts([Quantifier("∀", h, Atom("P", [h]))])
+        assert written.texts == ("∀q0 P(q0)",) and written.notes() == {}
 
-    def test_a_free_variable_named_like_a_constant_is_printed_as_it_is(self, tools):
-        # No spelling reads back as the same formula (the text reads as the
-        # constant hasChild, and alpha-renaming leaves a free name alone), so
-        # the first spelling that parses at all is returned.
+    def test_a_free_variable_named_like_a_constant_gets_a_name_that_is_a_variable(self):
+        # The printing reads as the constant hasChild, which is another formula
+        # (P(hasChild) is about one individual, the free variable about any), so
+        # the text has a variable name in its place and says which.
         node = Atom("P", [Variable("hasChild")])
-        text = tools._text_of(node)
-        assert text == "P(hasChild)"
-        assert api.parse_any(text).formula == Atom("P", [Constant("hasChild")])
+        written = api._readable_texts([node])
+        assert written.texts == ("P(v0)",)
+        assert written.notes() == {"renamed": {"v0": "hasChild"}}
+        assert api.parse_any(written.texts[0]).formula == Atom("P", [Variable("v0")])
 
-    def test_the_renamed_spelling_wins_when_only_it_parses(self, tools):
-        # The binder makes the first spelling unreadable; the second reads, as
-        # a formula whose free name is a constant now, which is the best there is.
+    def test_only_the_free_name_is_reported_when_a_binder_is_renamed_with_it(self):
         h = Variable("hasChild")
         node = Quantifier("∀", h, Atom("P", [h, Variable("other")]))
         assert api.parse_any(node.to_unicode_str()).ok is False
-        assert tools._text_of(node) == "∀q0 P(q0, other)"
+        written = api._readable_texts([node])
+        # hasChild is met first and becomes v0, other becomes v1
+        assert written.texts == ("∀v0 P(v0, v1)",)
+        assert written.notes() == {"renamed": {"v1": "other"}}
 
-    def test_a_predicate_that_starts_in_lower_case_is_printed_as_it_is(self, tools):
-        # hasChild(x, x) reads as a function application, which is no formula,
-        # and no renaming of a variable changes that.
+    def test_a_predicate_that_starts_in_lower_case_gets_a_predicate_name(self):
+        # hasChild(x, x) reads as a function application, which is no formula.
         x = Variable("x")
         node = Atom("hasChild", [x, x])
         assert api.parse_any(node.to_unicode_str()).ok is False
-        assert tools._text_of(node) == "hasChild(x, x)"
+        written = api._readable_texts([node])
+        assert written.texts == ("HasChild(x, x)",)
+        assert written.notes() == {"renamed": {"HasChild": "hasChild"}}
 
     @pytest.mark.parametrize("name, fragment", [
         ("a\nb", "'a\\nb'"),
         ("", "''"),
     ])
-    def test_a_constant_that_has_no_text_is_refused_by_name(self, tools, name, fragment):
+    def test_a_constant_that_has_no_text_is_refused_by_name(self, name, fragment):
         with pytest.raises(ValueError) as caught:
-            tools._text_of(Atom("P", [Constant(name)]))
+            api._readable_texts([Atom("P", [Constant(name)])])
         assert fragment in str(caught.value)
 
 

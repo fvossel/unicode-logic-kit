@@ -131,7 +131,7 @@ kleene_value(p.parse("∀x (P(x) → Q(x))"),
 
 ### Common errors
 
-`kleene_value` is strict about its inputs, which catches typos early. A missing atom key raises `KeyError`; a quantifier without a domain, or a valuation entry that is not one of `{0.0, 0.5, 1.0}`, raises `ValueError`; and a Łukasiewicz/sorted/lambda/modal node — which has no strong-Kleene reading — raises `NotImplementedError`.
+`kleene_value` is strict about its inputs, which catches typos early. A missing atom key raises `KeyError`; a quantifier without a domain, or a valuation entry that is not one of `{0.0, 0.5, 1.0}`, raises `ValueError`; and a Łukasiewicz/sorted/lambda/modal node — which has no strong-Kleene reading — raises `NotImplementedError`. So does an identity (`a = b`, `a ≠ b`) or an atom over a cardinality term, here and in every decision procedure of this page: a valuation gives each atom a value of its own, no term is interpreted, and `a = a` would come out not valid. Decide identity with `api.prove`.
 
 ```python
 kleene_value(p.parse("P ∧ Q"), {"P": 1.0})    # raises KeyError: no value for 'Q'
@@ -150,7 +150,7 @@ kleene_value(ms.parse("P(alice:Human)"), {"P(alice)": 1.0})
 
 ## Truth tables: `truth_table`
 
-`truth_table(formula, logic=...)` enumerates every assignment of a quantifier-free formula's atoms; the truth constants `⊤` and `⊥` are no atoms, get no column, and are `1` and `0` in every row. The same strong-Kleene tables back all three logics; they differ only in the value set and the designated set. `classical` (the **default**) uses `{0, 1}` designating `{1}`; `K3` uses `{0, ½, 1}` designating `{1}`; `LP` uses `{0, ½, 1}` designating `{½, 1}`. `.render()` returns a GitHub-flavoured Markdown table (deterministic row order, values descending `1, ½, 0`).
+`truth_table(formula, logic=...)` enumerates every assignment of a quantifier-free formula's atoms; the truth constants `⊤` and `⊥` are no atoms, get no column, and are `1` and `0` in every row. An identity (`a = b`, `a ≠ b`) or a cardinality term is no letter either: its truth is fixed by the individuals it speaks of, so it is refused with a `ValueError` like a quantified formula. The same strong-Kleene tables back all three logics; they differ only in the value set and the designated set. `classical` (the **default**) uses `{0, 1}` designating `{1}`; `K3` uses `{0, ½, 1}` designating `{1}`; `LP` uses `{0, ½, 1}` designating `{½, 1}`. `.render()` returns a GitHub-flavoured Markdown table (deterministic row order, values descending `1, ½, 0`).
 
 ```python
 from unicode_logic_kit import MSFLParser, truth_table
@@ -348,7 +348,7 @@ kleene_value(p.parse("P(x)"), {"P(x)": 0.5})                           # → 0.5
 
 ## Finite matrices: `semantics.matrix`
 
-New in 0.9.0, `unicode_logic_kit.semantics.matrix` makes the matrix schema first-class, so *any* finite many-valued logic can be evaluated and decided — not just the hard-wired `{0, ½, 1}`. A `TruthMatrix` is a set of values, a designated subset, and a table per connective. The decision procedures mirror the three-valued ones: `matrix_value`, `matrix_is_valid`, `matrix_is_satisfiable`, `matrix_entails`. All of these — and the shipped matrices below — are also re-exported at the package top level.
+New in 0.9.0, `unicode_logic_kit.semantics.matrix` makes the matrix schema first-class, so *any* finite many-valued logic can be evaluated and decided — not just the hard-wired `{0, ½, 1}`. A `TruthMatrix` is a set of values, a designated subset, and a table per connective. The decision procedures mirror the three-valued ones: `matrix_value`, `matrix_is_valid`, `matrix_is_satisfiable`, `matrix_entails`; each takes a `TruthMatrix` or the name of a shipped one (`matrix_is_valid(formula, "LP")`). All of these — and the shipped matrices below — are also re-exported at the package top level.
 
 `TruthMatrix.from_functions` materialises a matrix from value-level operations. `impl` defaults to the material conditional `¬a ∨ b`; the biconditional is `(a→b) ∧ (b→a)` and exclusive-or is `¬(a↔b)`. Every operation is checked to land back in the value set, so a malformed table is caught at build time. `∀` / `∃` fold `conj` / `disj` over a finite `domain` (a generalised min / max), so no separate quantifier tables are needed.
 

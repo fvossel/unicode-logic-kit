@@ -10,7 +10,7 @@ Hand-checked contracts, each pinned to why the expected value is correct:
 * ``atp.protocol._binary_version`` — the shared ``<binary> --version``
   primitive Vampire/Prover9/E/Zipperposition all call through — spawns a
   subprocess AT MOST ONCE per ``(command, use_wsl)`` pair for the life of
-  the process, exactly mirroring ``atp.eprover_backend._DISCOVERY_CACHE``'s
+  the process, exactly mirroring ``atp.protocol._WSL_BINARY_CACHE``'s
   own memoization test (``test_discovery_miss_is_cached_and_unavailable``);
   a FAILED lookup is cached too (never retried).
 * Each external backend's own ``solver_version()`` override is wired to the
@@ -96,7 +96,7 @@ class _FakeRun:
         self.calls = []
         self.stdins = []
 
-    def __call__(self, cmd, capture_output=True, text=True, timeout=None, stdin=None):
+    def __call__(self, cmd, capture_output=True, text=True, timeout=None, stdin=None, **decoding):
         self.calls.append(tuple(cmd))
         # The probe never lets the tool read this process's standard input.
         self.stdins.append(stdin)
@@ -118,8 +118,8 @@ class _FakeRun:
 @pytest.fixture()
 def fresh_version_cache(monkeypatch):
     """Reset atp.protocol's process-local version cache for test isolation
-    (mirrors test_eprover_zipperposition.py's ``monkeypatch.setattr(eb,
-    "_DISCOVERY_CACHE", {})`` — a different cache answering a different
+    (mirrors test_eprover_zipperposition.py's ``monkeypatch.setattr(protocol,
+    "_WSL_BINARY_CACHE", {})`` — a different cache answering a different
     question, see _binary_version's own docstring for why they are kept
     separate, but the same "start every test from empty" discipline)."""
     monkeypatch.setattr(proto, "_VERSION_CACHE", {})
@@ -193,26 +193,16 @@ def test_binary_version_nonzero_exit_returns_none_even_with_text(
     assert len(fake.calls) == 1
 
 
-def test_binary_version_decode_error_returns_none_instead_of_raising(
+def test_a_banner_with_a_byte_that_is_no_utf_8_is_read_with_the_byte_replaced(
         fresh_version_cache, monkeypatch):
-    """review-confirmed regression: with ``text=True``,
-    ``subprocess.run`` decodes the child's stdout/stderr under the
-    process's default text encoding and raises ``UnicodeDecodeError`` (a
-    ``ValueError`` subclass) when a tool's ``--version`` banner contains
-    bytes that are not valid under it — e.g. a build that writes its
-    banner in a locale-specific 8-bit encoding. Before this fix that
-    exception propagated straight out of ``_binary_version`` and then out
-    of ``decide()`` (see the decide()-level regression tests below),
-    contradicting this function's own "nothing here ever raises" contract
-    -- it must degrade to None exactly like any other lookup failure."""
-    fake = _FakeRun({("fake-tool", "--version"):
-                     UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1,
-                                        "invalid start byte")})
+    """The output of every tool is decoded as UTF-8 with undecodable bytes
+    replaced (``atp._process.run_tool``): a build that writes its banner in a
+    locale-specific 8-bit encoding neither raises out of ``_binary_version``
+    (and of ``decide()``, see below) nor loses the rest of the line."""
+    fake = _FakeRun({("fake-tool", "--version"): (b"Tool 1.2 \xff\n", b"")})
     monkeypatch.setattr(subprocess, "run", fake)
-    assert proto._binary_version("fake-tool", False) is None
-    assert len(fake.calls) == 1
-    # and the miss is cached like any other failure
-    assert proto._binary_version("fake-tool", False) is None
+    assert proto._binary_version("fake-tool", False) == "Tool 1.2 \ufffd"
+    assert proto._binary_version("fake-tool", False) == "Tool 1.2 \ufffd"
     assert len(fake.calls) == 1
 
 
@@ -266,21 +256,18 @@ def test_prover9_decide_carries_solver_version_into_the_verdict(fresh_version_ca
 
 
 def test_prover9_decide_survives_a_version_probe_decode_error(fresh_version_cache, monkeypatch):
-    """Same review-confirmed regression as Vampire's/E's, for Prover9Backend's
-    own version probe right before its try/except: a ``UnicodeDecodeError``
-    out of the ``-h`` probe must not propagate out of ``decide()``."""
+    """The same for Prover9Backend's own version probe: a banner that is not UTF-8
+    must not make ``decide()`` raise."""
     monkeypatch.setenv("UFK_PROVER9", "fake-prover9-b")
     monkeypatch.delenv("UFK_PROVER9_WSL", raising=False)
-    fake = _FakeRun({("fake-prover9-b", "-h"):
-                     UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1,
-                                        "invalid start byte")})
+    fake = _FakeRun({("fake-prover9-b", "-h"): (b"Prover9 (64) version 2026-8A \xff\n", b"")})
     monkeypatch.setattr(subprocess, "run", fake)
     import unicode_logic_kit.atp.prover9_entailment as p9
     monkeypatch.setattr(p9, "check_logical_entailment", lambda *a, **kw: True)
 
     v = get_backend("prover9").decide(_GOAL, _PREMISES)   # must not raise
     assert v.status == "proved"
-    assert v.solver_version is None
+    assert v.solver_version == "Prover9 (64) version 2026-8A \ufffd"
 
 
 def test_vampire_solver_version_wired_to_binary_version_and_wsl_flag(fresh_version_cache, monkeypatch):
@@ -312,18 +299,12 @@ def test_vampire_decide_carries_solver_version_into_the_verdict(fresh_version_ca
 
 def test_vampire_decide_survives_a_version_probe_decode_error(
         fresh_version_cache, monkeypatch):
-    """review-confirmed regression, reproduced end-to-end: before the
-    ``_binary_version`` fix above, a ``UnicodeDecodeError`` out of the
-    ``--version`` subprocess call propagated straight out of
-    ``VampireBackend.decide()`` (the lookup runs BEFORE decide()'s own
-    try/except), crashing a call that should have produced a definitive
-    Verdict. A genuinely valid entailment must still come back PROVED,
-    with solver_version degraded to None rather than the call raising."""
+    """End to end: a banner that is not UTF-8 does not reach the caller of
+    ``decide()`` as an exception (the lookup runs BEFORE decide()'s own
+    try/except). A genuinely valid entailment still comes back PROVED."""
     monkeypatch.setenv("UFK_VAMPIRE", "fake-vampire3")
     monkeypatch.delenv("UFK_VAMPIRE_WSL", raising=False)
-    fake = _FakeRun({("fake-vampire3", "--version"):
-                     UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1,
-                                        "invalid start byte")})
+    fake = _FakeRun({("fake-vampire3", "--version"): (b"Vampire 4.8 \xff\n", b"")})
     monkeypatch.setattr(subprocess, "run", fake)
 
     canned = {"status": "proved", "reason": None, "szs_status": "Theorem",
@@ -334,7 +315,7 @@ def test_vampire_decide_survives_a_version_probe_decode_error(
 
     v = get_backend("vampire").decide(_GOAL, _PREMISES)   # must not raise
     assert v.status == "proved"
-    assert v.solver_version is None
+    assert v.solver_version == "Vampire 4.8 \ufffd"
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +324,7 @@ def test_vampire_decide_survives_a_version_probe_decode_error(
 
 @pytest.fixture()
 def fresh_discovery_and_version_caches(monkeypatch):
-    monkeypatch.setattr(eb, "_DISCOVERY_CACHE", {})
+    monkeypatch.setattr(proto, "_WSL_BINARY_CACHE", {})
     monkeypatch.setattr(proto, "_VERSION_CACHE", {})
 
 
@@ -384,14 +365,10 @@ def test_eprover_decide_carries_solver_version_into_the_verdict(
 
 def test_eprover_decide_survives_a_version_probe_decode_error(
         fresh_discovery_and_version_caches, monkeypatch):
-    """Same review-confirmed regression as Vampire's, for the shared
-    ``_TptpSzsBackend.decide()`` path E/Zipperposition go through: a
-    ``UnicodeDecodeError`` out of the ``--version`` probe must not
-    propagate out of ``decide()``."""
+    """The same for the shared ``_TptpSzsBackend.decide()`` path that E and
+    Zipperposition go through."""
     monkeypatch.setenv("UFK_EPROVER_CMD", "fake-eprover4")
-    fake = _FakeRun({("fake-eprover4", "--version"):
-                     UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1,
-                                        "invalid start byte")})
+    fake = _FakeRun({("fake-eprover4", "--version"): (b"E 3.5.1 \xff\n", b"")})
     monkeypatch.setattr(subprocess, "run", fake)
     monkeypatch.setattr(
         eb, "_run_tptp_prover",
@@ -400,7 +377,7 @@ def test_eprover_decide_survives_a_version_probe_decode_error(
 
     v = get_backend("eprover").decide(_GOAL, _PREMISES)   # must not raise
     assert v.status == "proved"
-    assert v.solver_version is None
+    assert v.solver_version == "E 3.5.1 \ufffd"
 
 
 def test_eprover_version_probe_is_memoized_across_repeated_calls(
