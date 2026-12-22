@@ -24,7 +24,7 @@ tom("∀P (Pos(P) → □Pos(P))")
 tom("∀P ∀x (Ess(P, x) ↔ P(x) ∧ ∀Q (Q(x) → □∀y (P(y) → Q(y))))")
 ```
 
-The third-order modes are their base modes over a widened argument layer: `third_order` accepts what `second_order` accepts plus predicate arguments, and `third_order` + `modal` accepts the whole modal family the same way; the one difference is the typing below, which reads names globally. Each of the two also takes `many_sorted=True` (see "Sorted individuals" below). They do not combine with `second_order` (which they contain) or with fuzziness.
+The third-order modes are their base modes over a widened argument layer: `third_order` accepts what `second_order` accepts plus predicate arguments, and `third_order` + `modal` accepts the whole modal family the same way; the one difference is the typing below, which reads a free name over the whole formula. Each of the two also takes `many_sorted=True` (see "Sorted individuals" below). They do not combine with `second_order` (which they contain) or with fuzziness.
 
 `api.parse_any` tries the **classical** one after `fol`, `modal` and `second_order` and before `dependence` and the sorted, fuzzy, linear and Lambek modes: it is served by the same LALR table as `second_order`, so the only inputs it newly accepts are the ones with a predicate really standing in an argument slot, and nothing previously detected as something else moves. The modal one is deliberately off the ladder — it inherits `modal`'s Earley table, and with a second-order binder also available `∀ P(x)` parses there as `∀P` over the nominal `x` instead of failing, as it does in every other dialect. Reach it explicitly with `MSFLParser(third_order=True, modal=True)`.
 
@@ -65,7 +65,9 @@ p("Meta(Pos) ∧ Pos(G)")
 # predicates of properties (fourth order or higher). …
 ```
 
-The analysis reads names globally, so a name bound by two quantifiers has to be typed alike in both: `(∀Z Z(G)) ∧ (∃Z Z(a))` is refused like the mixed slot above, and `(∀P P(a)) ∧ (∃P P(a, b))` like two arities, which `second_order=True` accepts.
+A free name is one symbol in the whole formula. A bound one is a variable of its quantifier, and each quantifier is typed on its own: `(∀Z Z(G)) ∧ (∃Z Z(a))` and `(∀P P(a)) ∧ (∃P P(a, b))` parse, as `second_order=True` parses the second. `analyse_signatures` answers by name, though, so for a formula whose quantifiers give one name two typings it raises the same errors instead of letting one of them speak for the other; `fol._ho_nodes.rename_predicates_apart` gives every quantifier a name of its own first.
+
+The arity a parsed `∀Phi` / `∃Phi` carries is the one this analysis finds, and the evidence may stand outside its scope: in `(∀Phi Positive(Phi)) → (Positive(R) ∧ R(a, b))` it is 2.
 
 One thing *is* defaulted, and reported: a property slot no evidence reaches gets arity 1, because argument position is what makes it a property slot at all and arity 0 would silently retype it as a predicate over propositions. Which slots were guessed is in `Signatures.defaulted`, and the Isabelle exporters print them as a comment in the emitted theory.
 

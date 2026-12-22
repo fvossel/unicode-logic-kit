@@ -14,7 +14,7 @@ from ._fol_nodes import (
 from ._modal_nodes import resolve_agent_variables
 from ._so_nodes import ConflictingArityError  # re-exported for callers/tests
 from ._ho_nodes import (  # PredicateTerm/MixedSlotError re-exported for callers
-    PredicateTerm, MixedSlotError, analyse_signatures,
+    PredicateTerm, MixedSlotError, SecondOrderQuantifier, settle_predicate_arities,
 )
 from .naming import NamingError, ParsingError
 from .spans import (
@@ -350,7 +350,8 @@ def _assemble_transformer(registry_mode: str) -> LambdaTransformer:
 #
 # TWO id()-keyed dicts are built (id_extent, id_head) — see spans.py's
 # build_span_map docstring for why id() is fine here: it is a transient,
-# same-call-only bookkeeping device, never exposed past this transform. Once
+# same-call-only bookkeeping device, never exposed past this transform, and
+# each table keeps the nodes it names alive (_SpanTable). Once
 # the whole tree has been transformed, MSFLParser.parse_with_spans turns
 # these into the PATH-keyed, spec-correct SpanMap it actually returns.
 #
@@ -438,6 +439,23 @@ _INFIX_TERM_GLYPH = {
 }
 
 
+class _SpanTable(dict):
+    """``id(node) -> spans.Span`` that keeps every node it records alive.
+
+    An ``id()`` names an object only while the object lives. A handler may drop a node again (the leaf
+    that spelled a function name, the source of a sorted constant), and the id of a dead node is given
+    to a later one, which would then be found under a span that is not its own.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._nodes: list = []
+
+    def record(self, node, span) -> None:
+        self._nodes.append(node)
+        self[id(node)] = span
+
+
 class _SpanCapturingTransform:
     """Mixin: record precise (extent, head) spans for every Node a rule/token
     handler builds, keyed transiently by id() — see the module comment above
@@ -455,8 +473,8 @@ class _SpanCapturingTransform:
     def __init__(self, text: str, registry_mode: str, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._span_text = text
-        self.id_extent: dict = {}
-        self.id_head: dict = {}
+        self.id_extent = _SpanTable()
+        self.id_head = _SpanTable()
 
         # Registry-driven lookup tables, built once per transformer instance
         # from this mode's ParserOps: which rule aliases are same-level folds
@@ -488,7 +506,7 @@ class _SpanCapturingTransform:
         if not isinstance(result, Node):
             return result
         if not tree.meta.empty:
-            self.id_extent[id(result)] = span_from_meta(tree.meta, text)
+            self.id_extent.record(result, span_from_meta(tree.meta, text))
         self._assign_head(alias, tree, children, result)
         return result
 
@@ -496,8 +514,8 @@ class _SpanCapturingTransform:
         result = super()._call_userfunc_token(token)
         if isinstance(result, Node):
             span = span_from_token(token, self._span_text)
-            self.id_extent[id(result)] = span
-            self.id_head[id(result)] = span  # a leaf term IS its own head
+            self.id_extent.record(result, span)
+            self.id_head.record(result, span)  # a leaf term IS its own head
         return result
 
     # -- head-span derivation, per rule shape ----------------------------
@@ -515,14 +533,14 @@ class _SpanCapturingTransform:
             # Token in children[0] (no per-token handler turns it into a Node).
             tok = children[0]
             if isinstance(tok, Token):
-                self.id_head[id(result)] = span_from_token(tok, text)
+                self.id_head.record(result, span_from_token(tok, text))
             return
 
         if alias in ("true_", "false_"):
             # The glyph ``⊤`` / ``⊥`` is the whole atom, so its head is its extent.
             extent = self.id_extent.get(id(result))
             if extent is not None:
-                self.id_head[id(result)] = extent
+                self.id_head.record(result, extent)
             return
 
         if alias in ("const_", "number_"):
@@ -531,8 +549,8 @@ class _SpanCapturingTransform:
             tok = children[0]
             if isinstance(tok, Token):
                 span = span_from_token(tok, text)
-                self.id_extent[id(result)] = span
-                self.id_head[id(result)] = span
+                self.id_extent.record(result, span)
+                self.id_head.record(result, span)
             return
 
         if alias == "function_":
@@ -542,9 +560,9 @@ class _SpanCapturingTransform:
             # function's head.
             head_src = children[0]
             if isinstance(head_src, Node) and id(head_src) in self.id_extent:
-                self.id_head[id(result)] = self.id_extent[id(head_src)]
+                self.id_head.record(result, self.id_extent[id(head_src)])
             elif isinstance(head_src, Token):
-                self.id_head[id(result)] = span_from_token(head_src, text)
+                self.id_head.record(result, span_from_token(head_src, text))
             return
 
         if alias == "quantifier_":
@@ -566,13 +584,13 @@ class _SpanCapturingTransform:
             if le is not None and re_ is not None:
                 found = _safe_find_glyph(text, le.end, re_.start, self._binary_glyph[alias])
                 if found is not None:
-                    self.id_head[id(result)] = make_span(text, *found)
+                    self.id_head.record(result, make_span(text, *found))
             return
 
         spec = OPERATORS.get(type(result).__name__)
         if spec is not None and spec.fixity == "prefix" and not tree.meta.empty:
             s = tree.meta.start_pos
-            self.id_head[id(result)] = make_span(text, s, s + len(spec.unicode))
+            self.id_head.record(result, make_span(text, s, s + len(spec.unicode)))
             return
         # Any other alias (agent_prefix, binders outside quantifier_/count_,
         # lambda_/application_, out-of-fragment term forms, …): no rule here,
@@ -585,7 +603,7 @@ class _SpanCapturingTransform:
         text = self._span_text
         ve = self.id_extent.get(id(var_node))
         if isinstance(symbol_tok, Token) and ve is not None:
-            self.id_head[id(result)] = make_span(text, symbol_tok.start_pos, ve.end)
+            self.id_head.record(result, make_span(text, symbol_tok.start_pos, ve.end))
 
     # -- same-level operator-chain folding, WITH span bookkeeping ---------
 
@@ -642,7 +660,7 @@ class _SpanCapturingTransform:
             node = node_cls(node, items[j + 1])
             gspan = glyph_spans[j]
             if gspan is not None:
-                self.id_head[id(node)] = make_span(text, *gspan)
+                self.id_head.record(node, make_span(text, *gspan))
             if outer_start is None:
                 continue  # no rule meta at all (should not happen) -> extent left to fill_gap_spans
             if j == n - 2:
@@ -652,7 +670,7 @@ class _SpanCapturingTransform:
             else:
                 end = None
             if end is not None:
-                self.id_extent[id(node)] = make_span(text, outer_start, end)
+                self.id_extent.record(node, make_span(text, outer_start, end))
         return node
 
 
@@ -684,8 +702,8 @@ class _SpanLambdaTransformer(_SpanCapturingTransform, LambdaTransformer):
         elif isinstance(param_source, Token):
             span = span_from_token(param_source, self._span_text)
         if span is not None and isinstance(result, Lambda):
-            self.id_extent[id(result.param)] = span
-            self.id_head[id(result.param)] = span  # leaf: head == extent
+            self.id_extent.record(result.param, span)
+            self.id_head.record(result.param, span)  # leaf: head == extent
         return result
 
 
@@ -851,6 +869,9 @@ class MSFLParser:
         # See _parse_tree for how the two are combined.
         self._earley_parser = _cached_parser(registry_mode, "earley") if self._hybrid else None
         self._transformer = _assemble_transformer(registry_mode)
+        # Whether the mode has ``∀P`` / ``∃P`` (every mode from the second order on).
+        self._types_predicates = any(op.node_class is SecondOrderQuantifier
+                                     for op in parser_ops_for_mode(registry_mode))
         self._registry_mode = registry_mode  # parse_with_spans re-derives its own transformer from this
 
     def _parse_tree(self, text: str):
@@ -980,12 +1001,12 @@ class MSFLParser:
                 # A free epistemic/doxastic agent variable (K_a) denotes a named agent;
                 # only an agent bound by an enclosing quantifier stays a variable.
                 ast = resolve_agent_variables(ast)
-            if self._mode in _THIRD_ORDER_MODES:
+            if self._types_predicates:
                 # Well-typedness of the argument layer is a parse-time
-                # question here: the grammar admits both an individual and
-                # a property in the same slot, and only the signature
+                # question at third order: the grammar admits both an individual
+                # and a property in the same slot, and only the signature
                 # analysis can see that one predicate got both.
-                analyse_signatures([ast])
+                ast = settle_predicate_arities(ast, third_order=self._mode in _THIRD_ORDER_MODES)
             return ast
         except UnexpectedCharacters as e:
             raise NamingError(self._error_parser(e), e, text, mode=self._mode)
@@ -1044,8 +1065,11 @@ class MSFLParser:
                 post_ast = resolve_agent_variables(ast)
                 spans = project_spans(ast, post_ast, spans)
                 ast = post_ast
-            if self._mode in _THIRD_ORDER_MODES:
-                analyse_signatures([ast])
+            if self._types_predicates:
+                post_ast = settle_predicate_arities(
+                    ast, third_order=self._mode in _THIRD_ORDER_MODES)
+                spans = project_spans(ast, post_ast, spans)
+                ast = post_ast
             return SpannedFormula(ast, spans)
         except UnexpectedCharacters as e:
             raise NamingError(self._error_parser(e), e, text, mode=self._mode)
