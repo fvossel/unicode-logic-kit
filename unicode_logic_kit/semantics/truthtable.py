@@ -16,10 +16,10 @@ Each distinct atom (by surface form — ``P`` and ``P(a)`` are different columns
 propositional variable, except the nullary atoms ``$true`` and ``$false`` (``⊤`` and
 ``⊥``): those are the constants truth and falsity, they get no column, and their
 value is ``1`` and ``0`` in every row. Quantified formulas have no finite truth table
-and are rejected, and so is a counting quantifier or a cardinality term
-(``|{x : φ}| ≥ 2``), which ranges over a domain as well. An identity atom is a column
-like any other: the table shows the propositional abstraction, in which ``a = a`` is
-a letter. A column is named by the text the atom prints as, so two different
+and are rejected, and so are a counting quantifier, a cardinality term
+(``|{x : φ}| ≥ 2``) and an identity (``a = b``, ``a ≠ b``): a column is a letter that is
+true in some rows and false in others, and the truth of these is fixed by the individuals
+they speak of (``a = a`` would be no tautology). A column is named by the text the atom prints as, so two different
 atoms that print alike (the numeral ``1`` and a constant named ``1``, a free variable
 ``x`` and a constant named ``x``) would be one column: such a formula is refused by name,
 and so is a sorted constant (``alice:Human``), whose sort is a fact that a truth table
@@ -38,7 +38,7 @@ from ..fol.nodes import Node, Atom, Count, Quantifier, SortedCount, SortedQuanti
 from ..fol._atom_keys import AtomKeys, atom_key
 from ..fol._so_nodes import SecondOrderQuantifier
 from ..fol._truth_constants import truth_value as _truth_value
-from ._modal_reject import holds_cardinality
+from ._modal_reject import reject_cardinality, reject_equality
 from .manyvalued import _kleene_value, DESIGNATED
 from .._deadline import time_limited
 
@@ -63,7 +63,8 @@ _RANGING = (Quantifier, SortedQuantifier, Count, SortedCount, SecondOrderQuantif
 def _collect_atoms(formula: Node) -> List[str]:
     """Return the distinct atom surface-forms in ``formula``, in first-occurrence order.
 
-    Raises ValueError on a quantified formula (no finite truth table exists).
+    Raises ValueError on a quantified formula (no finite truth table exists), and on an
+    identity or a cardinality term (no letter, so no column).
     """
     if isinstance(formula, _RANGING):
         raise ValueError(
@@ -78,11 +79,14 @@ def _collect_atoms(formula: Node) -> List[str]:
             raise ValueError(
                 "truth_table: quantified formulas have no finite truth table."
             )
-        if holds_cardinality(node):
-            raise ValueError(
-                f"truth_table: the atom {node.to_unicode_str()!r} holds a cardinality, which "
-                "counts over a domain, so it is no propositional letter and has no finite "
-                "truth table; use the finite model finder or an evaluator instead.")
+        reject_cardinality(node, "truth_table", "a truth table", error=ValueError)
+        reject_equality(
+            node, "truth_table", "a truth table",
+            atom_reading="an atom is a column of the table, true in some rows and false in "
+                         "others",
+            consequence="so 'a = a' would be no tautology and 'a = b ∧ a ≠ b' satisfiable",
+            instead="Decide a formula with equations with api.prove / api.countermodel.",
+            error=ValueError)
         if isinstance(node, Atom):
             if _truth_value(node) is not None:
                 return              # `$true` / `$false` are constants, not columns
