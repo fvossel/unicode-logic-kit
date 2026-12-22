@@ -24,6 +24,9 @@ otherwise).
   (NOT equivalence-preserving).
 - ``is_horn`` — True iff the clausal form (skolemise → drop ∀ → CNF) consists of
   Horn clauses (each clause has at most one positive literal).
+
+``to_pnf``, ``to_cnf`` and ``to_dnf`` name the bound variables ``v0``, ``v1``, … in the
+order of the prefix, so each of them returns its own output unchanged.
 """
 
 from .nodes import (
@@ -202,27 +205,51 @@ def _gensym(base: str, counter: list, used: set) -> str:
 
 def to_pnf(node: Node) -> Node:
     """Return the prenex normal form: quantifier prefix over a quantifier-free
-    NNF matrix, with all bound variables standardised apart."""
+    NNF matrix, with all bound variables standardised apart: ``v0``, ``v1``, … in the
+    order of the prefix, skipping every name the formula has for something else."""
     _reject_fuzzy(node, "to_pnf")
     nnf = _nnf(to_fol(node))
-    std = _standardize(nnf, [0], _all_names(nnf))
-    prefix, matrix = _prenex_split(std)
+    prefix, matrix = _prenex_split(_standardize(nnf))
     for qtype, qvar in reversed(prefix):
         matrix = Quantifier(qtype, qvar, matrix)
     return matrix
 
 
-def _standardize(n: Node, counter: list, used: set) -> Node:
-    """Rename every bound variable to a globally unique fresh name."""
+def _standardize(n: Node) -> Node:
+    """Rename every bound variable to a name of its own.
+
+    The names must not depend on the names they replace, or a second pass would move
+    ``∀v0 P(v0)`` on to ``∀v1 P(v1)``. So every binder first gets a placeholder that no
+    parsed name looks like, which frees all the old names, and the placeholders are then
+    numbered in the order of the binders.
+    """
+    placeholders: list = []
+    apart = _with_placeholders(n, placeholders, _all_names(n))
+    taken = _all_names(apart) - set(placeholders)
+    counter = [0]
+    final = {name: Variable(_gensym("v", counter, taken)) for name in placeholders}
+
+    def renumber(m: Node) -> Node:
+        if isinstance(m, Variable):
+            return final.get(m.name, m)
+        return m.map_children(renumber)
+
+    return renumber(apart) if placeholders else apart
+
+
+def _with_placeholders(n: Node, placeholders: list, used: set) -> Node:
+    """Rename every bound variable to a fresh ``v_N``, noted in ``placeholders`` in the
+    order of the binders."""
     if isinstance(n, Quantifier):
-        fresh = Variable(_gensym("v", counter, used))
+        fresh = Variable(_gensym("v_", [len(placeholders)], used))
+        placeholders.append(fresh.name)
         body = _rename(n.formula, n.variable, fresh)
-        return Quantifier(n.type, fresh, _standardize(body, counter, used))
+        return Quantifier(n.type, fresh, _with_placeholders(body, placeholders, used))
     if isinstance(n, (And, Or)):
-        return type(n)(_standardize(n.left, counter, used),
-                       _standardize(n.right, counter, used))
+        return type(n)(_with_placeholders(n.left, placeholders, used),
+                       _with_placeholders(n.right, placeholders, used))
     if isinstance(n, Not):
-        return Not(_standardize(n.formula, counter, used))
+        return Not(_with_placeholders(n.formula, placeholders, used))
     return n  # Atom
 
 
@@ -462,17 +489,18 @@ def _subst_term(n: Node, varname: str, term: Node) -> Node:
 def is_horn(node: Node) -> bool:
     """Return True iff node's clausal form consists of Horn clauses.
 
-    Syntactic/clausal definition: skolemise, drop the universal prefix, put the
-    matrix into CNF, split into clauses, and check that every clause has at most
-    one positive literal.
+    Clausal definition: skolemise, drop the universal prefix, put the matrix into CNF,
+    split into clauses, and check that every clause has at most one positive literal.
+    The clauses are those the resolution prover works on
+    (:func:`~unicode_logic_kit.atp.resolution.to_clauses`): SETS of literals, so ``P ∨ P``
+    is the clause ``{P}``, and the truth constants are no letters: ``⊥`` in a clause says
+    nothing, and a clause with ``⊤`` is true and gone. The check is about the form, not
+    about equivalence: ``P ∨ ¬P ∨ Q`` has two positive literals and is not Horn, although
+    it is valid.
     """
-    sk = skolemize(node)
-    _, matrix = _prenex_split(sk)
-    cnf = _cnf(matrix)
-    for clause in _clauses(cnf):
-        if sum(1 for lit in clause if isinstance(lit, Atom)) > 1:
-            return False
-    return True
+    from ..atp.resolution import to_clauses      # atp builds on this module
+    return all(sum(isinstance(literal, Atom) for literal in clause) <= 1
+               for clause in to_clauses(node))
 
 
 def _conjuncts(n: Node) -> list:

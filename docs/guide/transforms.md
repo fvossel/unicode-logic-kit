@@ -80,11 +80,15 @@ to_pnf(p.parse("∀x ∃y ∀z R(x, y, z) → ∃w S(w)")).to_unicode_str()
 
 ### CNF / DNF are idempotent
 
-Re-running the pass on its own output is a no-op (the result is already in the target shape).
+Re-running the pass on its own output is a no-op (the result is already in the target shape, and the bound variables are numbered in the order of the prefix whatever they were called before).
 
 ```python
 cnf = to_cnf(p.parse("P ∨ (Q ∧ R)"))
 to_cnf(cnf).to_unicode_str() == cnf.to_unicode_str()    # → True
+
+cnf = to_cnf(p.parse("∀x ∃y (P(x) ∨ (Q(y) ∧ R(x, y)))"))
+cnf.to_unicode_str()                                    # → '∀v0 ∃v1 ((P(v0) ∨ Q(v1)) ∧ (P(v0) ∨ R(v0, v1)))'
+to_cnf(cnf) == cnf                                      # → True
 ```
 
 ### Skolemization: constants vs. functions
@@ -135,7 +139,7 @@ to_tseitin_cnf(p.parse("∀x P(x)"))    # raises ValueError: only quantifier-fre
 
 ### Horn check
 
-`is_horn()` reports whether a formula's clausal form consists of Horn clauses — each clause has at most one positive literal. The formula is skolemised, its universal prefix dropped, and the matrix put into CNF before the clauses are checked.
+`is_horn()` reports whether a formula's clausal form consists of Horn clauses — each clause has at most one positive literal. The formula is skolemised, its universal prefix dropped, and the matrix put into CNF before the clauses are checked. A clause is a set of literals over the predicate letters, as for the resolution prover: a repeated literal counts once, `⊥` in a clause says nothing, and a clause with `⊤` is dropped.
 
 ```python
 from unicode_logic_kit import MSFLParser, is_horn
@@ -146,6 +150,7 @@ is_horn(p.parse("P → (Q ∧ R)"))              # → True   (splits into two H
 is_horn(p.parse("P → (Q ∨ R)"))              # → False  (clause has two positive literals)
 is_horn(p.parse("P(a)"))                     # → True   (a unit fact is a Horn clause)
 is_horn(p.parse("¬P ∨ ¬Q"))                  # → True   (a goal clause: zero positive literals)
+is_horn(p.parse("P → Q ∨ ⊥"))                # → True   (the clause {¬P, Q})
 
 is_horn(p.parse("(P → Q) ∧ (Q → R)"))           # → True
 is_horn(p.parse("¬Bird(x) ∨ Flies(x)"))        # → True
