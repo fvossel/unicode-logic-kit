@@ -12,6 +12,7 @@ end.
 
 import threading
 import time
+from contextvars import ContextVar
 
 import pytest
 
@@ -138,3 +139,44 @@ def test_an_interpreter_that_cannot_interrupt_a_thread_runs_the_function_to_its_
     monkeypatch.setattr(_deadline, "_CAN_INTERRUPT", False)
     # the deadline has passed long before the function ends, and the function is not cut off
     assert _deadline.run_until(_deadline.instant(1), lambda: time.sleep(0.05) or "done") == (True, "done")
+
+
+# ---------------------------------------------------------------------------------------------
+# Context variables: what a function had set when it was cut off is set for nobody else
+# ---------------------------------------------------------------------------------------------
+
+def test_a_function_that_is_cut_off_leaves_no_context_variable_set():
+    mark = ContextVar("mark", default=False)
+
+    def search():
+        mark.set(True)                          # cut off before a `try: ... finally: reset`
+        while True:
+            pass
+
+    assert _deadline.run_until(_deadline.instant(50), search) == (False, None)
+    assert mark.get() is False
+
+
+def test_the_text_of_an_atom_is_the_same_after_a_search_was_cut_off():
+    # The printer writes a constant bare while it builds the key of an atom, and a context
+    # variable says so. P of the constant a is "P('a')"; "P(a)" is P of the variable a.
+    from unicode_logic_kit.fol import _msfl_nodes
+    from unicode_logic_kit.fol.nodes import Atom, Constant
+
+    def search():
+        _msfl_nodes._BARE_CONSTANTS.set(True)
+        while True:
+            pass
+
+    atom = Atom("P", (Constant("a"),))
+    assert _deadline.run_until(_deadline.instant(50), search) == (False, None)
+    assert atom.to_unicode_str() == "P('a')"
+
+
+def test_a_function_under_a_limit_sees_the_context_of_its_caller():
+    mark = ContextVar("mark", default="outside")
+    token = mark.set("caller")
+    try:
+        assert _deadline.run_until(_deadline.instant(60_000), mark.get) == (True, "caller")
+    finally:
+        mark.reset(token)

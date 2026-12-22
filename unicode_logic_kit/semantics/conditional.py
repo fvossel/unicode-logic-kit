@@ -93,12 +93,12 @@ Public API: :class:`CounterfactualModel`, :func:`cf_satisfies`, :func:`would`,
 
 from dataclasses import dataclass
 from itertools import product
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple
 
 from ..fol.nodes import Node, Atom, Not, And, Or, Xor, Implies, Iff, Would, Might
-from ..fol._atom_keys import AtomKeys, find_key, refuse_sorted_constant
+from ..fol._atom_keys import AtomKeys, find_key
 from ..fol._truth_constants import truth_value as _truth_value
-from ._modal_reject import reject_equality, reject_equality_in
+from ._modal_reject import reject_cardinality, reject_equality
 from .._deadline import time_limited
 
 
@@ -159,19 +159,6 @@ def _reject_equality_atom(node: Node, caller: str) -> None:
     reject_equality(node, caller, _EQUALITY_ROUTE,
                     atom_reading=_EQUALITY_ATOM_READING,
                     instead=_EQUALITY_INSTEAD)
-
-
-def _reject_equality_everywhere(formula: Node, caller: str) -> None:
-    """The whole-tree scan the search entry points run before searching.
-
-    Not left to :func:`cf_satisfies` reaching the atom: the search short-circuits
-    (``a = b ∨ ¬(a = b)`` is decided by the valuation of one key, whichever way it
-    goes), and a formula whose countermodel is found before the identity atom is
-    ever evaluated would come back with a verdict that never looked at it.
-    """
-    reject_equality_in(formula, caller, _EQUALITY_ROUTE,
-                       atom_reading=_EQUALITY_ATOM_READING,
-                       instead=_EQUALITY_INSTEAD)
 
 
 def _reject_free_variable_atom(atom: Atom) -> None:
@@ -251,52 +238,67 @@ def cf_satisfies(formula: Node, model: CounterfactualModel, world: Any) -> bool:
             silently reinterpreted, and a first-order atom is rejected rather than
             silently read as one opaque proposition (matching
             ``hol.isabelle_conditional``).
+        NotImplementedError: on an atom this semantics cannot read as a proposition of
+            its own (an identity, a cardinality, a sorted constant), and on two different
+            atoms with one key (``P`` of the numeral ``1`` and of a constant named
+            ``1``), which one entry of the valuation could not tell apart. The whole
+            formula is read before anything is evaluated, so an operator that is decided
+            by one side does not hide the other.
     """
+    _letters(formula, "cf_satisfies")
+    # The key first, then the text of the atom as a formula, so a valuation keyed either way
+    # is read.
+    return _holds(formula, model, world, lambda atom, w: find_key(
+        model.valuation.get(w, frozenset()), atom) is not None)
+
+
+#: Whether an atom is true at a world.
+_TrueAt = Callable[[Atom, Any], bool]
+
+
+def _holds(formula: Node, model: CounterfactualModel, world: Any, true_at: _TrueAt) -> bool:
+    """The evaluation of :func:`cf_satisfies`, for a formula whose atoms :func:`_letters`
+    has accepted; ``true_at`` reads one atom off the valuation."""
     if isinstance(formula, Atom):
         constant = _truth_value(formula)
         if constant is not None:
             return constant         # `$true` / `$false`: the same at every world
-        _reject_equality_atom(formula, "cf_satisfies")
-        _reject_free_variable_atom(formula)
-        refuse_sorted_constant(formula, "cf_satisfies")
-        # The key first, then the text of the atom as a formula, so a valuation keyed either
-        # way is read.
-        return find_key(model.valuation.get(world, frozenset()), formula) is not None
+        return true_at(formula, world)
     if isinstance(formula, Not):
-        return not cf_satisfies(formula.formula, model, world)
+        return not _holds(formula.formula, model, world, true_at)
     if isinstance(formula, And):
-        return (cf_satisfies(formula.left, model, world)
-                and cf_satisfies(formula.right, model, world))
+        return (_holds(formula.left, model, world, true_at)
+                and _holds(formula.right, model, world, true_at))
     if isinstance(formula, Or):
-        return (cf_satisfies(formula.left, model, world)
-                or cf_satisfies(formula.right, model, world))
+        return (_holds(formula.left, model, world, true_at)
+                or _holds(formula.right, model, world, true_at))
     if isinstance(formula, Xor):
-        return (cf_satisfies(formula.left, model, world)
-                != cf_satisfies(formula.right, model, world))
+        return (_holds(formula.left, model, world, true_at)
+                != _holds(formula.right, model, world, true_at))
     if isinstance(formula, Implies):
-        return ((not cf_satisfies(formula.left, model, world))
-                or cf_satisfies(formula.right, model, world))
+        return ((not _holds(formula.left, model, world, true_at))
+                or _holds(formula.right, model, world, true_at))
     if isinstance(formula, Iff):
-        return (cf_satisfies(formula.left, model, world)
-                == cf_satisfies(formula.right, model, world))
+        return (_holds(formula.left, model, world, true_at)
+                == _holds(formula.right, model, world, true_at))
     if isinstance(formula, Would):
-        return _would_holds(model, world, formula.left, formula.right)
+        return _would_holds(model, world, formula.left, formula.right, true_at)
     if isinstance(formula, Might):
         # The dual ¬(A □→ ¬B). Note this makes ◇→ vacuously FALSE exactly where
         # □→ is vacuously true (no antecedent-world in any sphere).
-        return not _would_holds(model, world, formula.left, Not(formula.right))
+        return not _would_holds(model, world, formula.left, Not(formula.right), true_at)
     raise TypeError(
         f"conditional: formula must be propositional or a counterfactual, got "
         f"{type(formula).__name__}.")
 
 
 def _would_holds(model: CounterfactualModel, world: Any,
-                 antecedent: Node, consequent: Node) -> bool:
+                 antecedent: Node, consequent: Node, true_at: _TrueAt) -> bool:
     """The Lewis sphere condition for ``antecedent □→ consequent`` at ``world``."""
     for sphere in model.sphere_system(world):
-        a_worlds = [w for w in sphere if cf_satisfies(antecedent, model, w)]
+        a_worlds = [w for w in sphere if _holds(antecedent, model, w, true_at)]
         if a_worlds:
-            return all(cf_satisfies(consequent, model, w) for w in a_worlds)
+            return all(_holds(consequent, model, w, true_at) for w in a_worlds)
     return True                                  # no antecedent-world anywhere → vacuous
 
 
@@ -315,27 +317,27 @@ def would(model: CounterfactualModel, world: Any,
     ``centering="none"`` countermodel from :func:`cf_countermodel` exhibits; the
     ``centering="weak"`` default of :func:`cf_valid` excludes it.
     """
-    return _would_holds(model, world, antecedent, consequent)
+    return cf_satisfies(Would(antecedent, consequent), model, world)
 
 
 def might(model: CounterfactualModel, world: Any,
           antecedent: Node, consequent: Node) -> bool:
     """Return whether ``world ⊨ antecedent ◇→ consequent`` — the dual ``¬(A □→ ¬B)``."""
-    return not _would_holds(model, world, antecedent, Not(consequent))
+    return cf_satisfies(Might(antecedent, consequent), model, world)
 
 
 # --------------------------------------------------------------------------- #
 # Bounded countermodel search / validity over Lewis sphere models.
 # --------------------------------------------------------------------------- #
 
-def _atom_keys(formula: Node) -> Tuple[str, ...]:
-    """The distinct atom keys (the text of each atom with every constant written by its
-    name) of ``formula``, sorted.
+def _letters(formula: Node, caller: str) -> Dict[Atom, str]:
+    """The atoms of ``formula`` that a valuation decides, each with its key (the text of the
+    atom with every constant written by its name).
 
-    Rejects identity atoms and free-variable atoms upfront (same contract as
-    :func:`cf_satisfies`), so ``cf_countermodel`` / ``cf_valid`` fail fast instead
-    of mid-enumeration — and, for identity, instead of returning a verdict the
-    search reached without reading the atom as identity at all.
+    Refuses every atom this semantics cannot read as a proposition of its own — an identity,
+    a cardinality, a free variable — before anything is evaluated or searched. Not left to
+    the evaluation reaching the atom: it short-circuits, and a formula whose value is settled
+    before the identity atom is read would come back with a verdict that never looked at it.
 
     A letter is named by the text its atom prints as, so two different atoms that print
     alike (the numeral ``1`` and a constant named ``1``) would be one letter and the
@@ -343,16 +345,17 @@ def _atom_keys(formula: Node) -> Tuple[str, ...]:
     and so is a sorted constant, whose sort is a fact the sphere models have no
     statement of.
     """
-    atom_keys = AtomKeys("cf_countermodel", "refuse")
-    keys = set()
+    atom_keys = AtomKeys(caller, "refuse")
+    letters: Dict[Atom, str] = {}
     for n in formula.walk():
         if isinstance(n, Atom):
             if _truth_value(n) is not None:
                 continue            # constants are not varied
-            _reject_equality_atom(n, "cf_countermodel")
+            _reject_equality_atom(n, caller)
+            reject_cardinality(n, caller, _EQUALITY_ROUTE)
             _reject_free_variable_atom(n)
-            keys.add(atom_keys.key(n))
-    return tuple(sorted(keys))
+            letters[n] = atom_keys.key(n)
+    return letters
 
 
 def _centering_ok(spheres: Iterable[FrozenSet[Any]], world: Any,
@@ -472,8 +475,8 @@ def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
 
     EXHAUSTIVE search over every Lewis sphere model with ``|W| ≤ max_worlds`` that
     satisfies ``centering``: every valuation of the formula's atoms and every
-    admissible nested sphere system around every world. The failure check *is*
-    :func:`cf_satisfies`, so a non-None result definitively refutes validity **over
+    admissible nested sphere system around every world. The failure check is the evaluation
+    of :func:`cf_satisfies`, so a non-None result definitively refutes validity **over
     that class** — the countermodel is verified by construction.
 
     Args:
@@ -488,7 +491,7 @@ def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
 
     Raises:
         ValueError: on an unknown ``centering`` level.
-        TypeError: on a free-variable atom (via :func:`_atom_keys`).
+        TypeError, NotImplementedError: on an atom :func:`cf_satisfies` refuses.
 
     The space is exponential: ``2^(n·a)`` valuations times ``c(n)ⁿ`` sphere
     assignments for ``n`` worlds and ``a`` atoms, where ``c(n)`` is the per-world
@@ -503,7 +506,8 @@ def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
     check_centering(centering)
     if max_worlds is None:
         max_worlds = DEFAULT_MAX_WORLDS[centering]
-    atoms = _atom_keys(formula)
+    letters = _letters(formula, "cf_countermodel")
+    atoms = tuple(sorted(set(letters.values())))
     for n in range(1, max_worlds + 1):
         worlds = tuple(range(n))
         chain_options = [list(_sphere_chains(w, worlds, centering)) for w in worlds]
@@ -513,12 +517,16 @@ def cf_countermodel(formula: Node, max_worlds: Optional[int] = None, *,
                              if bits[w * len(atoms) + j])
                 for w in worlds
             } if atoms else {w: frozenset() for w in worlds}
+
+            def true_at(atom: Atom, world: Any, table=valuation) -> bool:
+                return letters[atom] in table[world]
+
             for chains in product(*chain_options):
                 model = CounterfactualModel(
                     worlds, valuation,
                     {w: chains[w] for w in worlds})
                 for w in worlds:
-                    if not cf_satisfies(formula, model, w):
+                    if not _holds(formula, model, w, true_at):
                         return (model, w)
     return None
 

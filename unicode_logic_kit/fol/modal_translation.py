@@ -139,7 +139,7 @@ from .frames import (
 )
 from ..semantics._modal_reject import (
     FUZZY_TYPES, LAMBDA_TYPES,
-    reject_equality, reject_fuzzy, reject_lambda,
+    reject_cardinality, reject_equality, reject_fuzzy, reject_lambda,
 )
 
 # Accessibility predicate names (the contract with the matching Tarski
@@ -195,8 +195,10 @@ _EQUALITY_INSTEAD = ("Use unicode_logic_kit.fol.qml (quantified modal logic, "
                      "formula with identity.")
 
 
-def _reject_equality(formula: Node) -> None:
-    """:func:`reject_equality` with this route's wording (check-and-raise)."""
+def _reject_fixed_atom(formula: Node) -> None:
+    """Refuse an atom whose truth the domain fixes: an identity, or one that holds a
+    cardinality term (with the world appended, ``|{x : P(x)}| ≥ 0`` would be a letter)."""
+    reject_cardinality(formula, "standard_translation", _EQUALITY_ROUTE)
     reject_equality(formula, "standard_translation", _EQUALITY_ROUTE,
                     atom_reading=_EQUALITY_ATOM_READING,
                     instead=_EQUALITY_INSTEAD)
@@ -352,7 +354,7 @@ def _translate(formula: Node, world: Node, fresh: _FreshWorlds,
     if isinstance(formula, Atom):
         if truth_value(formula) is not None:
             return formula      # `$true` / `$false` are the same at every world: no world argument
-        _reject_equality(formula)
+        _reject_fixed_atom(formula)
         return Atom(_user_predicate(formula.predicate),
                     (*(fresh.term(arg) for arg in formula.args), world))
 

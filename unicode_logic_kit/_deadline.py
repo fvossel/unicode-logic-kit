@@ -22,7 +22,9 @@ things they share.
   conversion that blows up exponentially is cut off within a few milliseconds of the deadline
   and costs nothing before it. A call into C code (a long ``itertools`` step, a solver) is not
   interrupted until it returns, and a function must be safe to abandon half-way: it may build
-  data of its own but must not leave a shared structure half-written.
+  data of its own but must not leave a shared structure half-written. The function runs in a
+  copy of the context, so a context variable it had set when it was cut off (between ``set``
+  and the ``try`` that resets it there is an instant, too) is set for nobody else.
 
 **When the interruption can arrive.** An asynchronous exception is delivered at whatever
 bytecode the thread executes next, so the helper decides, for every instant of a call, whether
@@ -56,7 +58,7 @@ import functools
 import inspect
 import threading
 import time
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from typing import Any, Callable, List, Optional, Tuple, Type, TypeVar
 
 try:
@@ -219,6 +221,8 @@ def run_until(deadline: Optional[float], function: Callable[[], T]) -> Tuple[boo
 
     ``function`` must be safe to abandon half-way (see the module docstring), and must not catch
     ``BaseException``. An exception that ``function`` raises on its own propagates unchanged.
+    Under a limit it runs in a copy of the context (:func:`contextvars.copy_context`): it sees
+    the context variables of the caller, and what it sets ends with it.
     """
     if deadline is None or not _CAN_INTERRUPT:
         return True, function()
@@ -237,7 +241,7 @@ def run_until(deadline: Optional[float], function: Callable[[], T]) -> Tuple[boo
             try:
                 timer.start()                           # cannot post yet: the call is not armed
                 if cutoff.arm():
-                    value = function()
+                    value = copy_context().run(function)
                     finished = True
             finally:
                 cutoff.disarm()

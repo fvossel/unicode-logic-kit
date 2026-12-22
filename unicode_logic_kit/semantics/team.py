@@ -277,6 +277,7 @@ def _team_sat(formula: Node, structure: Structure, team: Team) -> bool:
     raise _fragment_error(formula)
 
 
+@time_limited
 def team_satisfies(structure: Structure, team: Iterable[Mapping[str, Any]],
                    formula: Node) -> bool:
     """Return whether ``team`` satisfies ``formula`` in ``structure``.
